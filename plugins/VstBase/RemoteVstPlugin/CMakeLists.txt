@@ -48,6 +48,7 @@ add_executable(${EXE_NAME} WIN32
 if(IS_WIN)
 	target_link_libraries(${EXE_NAME} ole32)
 else()
+	target_sources(${EXE_NAME} PRIVATE ../X11EditorWindow.cpp)
 	target_link_libraries(${EXE_NAME} dl X11)
 endif()
 if(NOT WIN32)

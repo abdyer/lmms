@@ -42,46 +42,24 @@
 
 #ifdef LMMS_BUILD_LINUX
 
-#ifndef O_BINARY
-#define O_BINARY 0
-#endif
-
 #ifdef LMMS_HAVE_SCHED_H
 #include <sched.h>
 #endif
 
-#ifndef NATIVE_LINUX_VST
+#ifdef _WIN32
 #include <wine/exception.h>
 #endif
 
 #endif // LMMS_BUILD_LINUX
 
-#ifndef NATIVE_LINUX_VST
+#ifdef _WIN32
 #define USE_WS_PREFIX
 #include <windows.h>
 #else
 #include <dlfcn.h>
 #include <pthread.h>
-#include <X11/X.h>
-#include <X11/Xlib.h>
-#include <X11/Xos.h>
-#include <X11/Xutil.h>
-#include <X11/Xatom.h>
-#include <sstream>
-#include <time.h>
 
-// https://stackoverflow.com/questions/22476110/c-compiling-error-including-x11-x-h-x11-xlib-h
-#undef Bool
-#undef CursorShape
-#undef Expose
-#undef KeyPress
-#undef KeyRelease
-#undef FocusIn
-#undef FocusOut
-#undef FontChange
-#undef None
-#undef Status
-#undef Unsorted
+#include "NativeEditorWindow.h"
 #endif
 
 #include <mutex>
@@ -135,7 +113,7 @@ class RemoteVstPlugin;
 
 lmms::RemoteVstPlugin * __plugin = nullptr;
 
-#ifndef NATIVE_LINUX_VST
+#ifdef _WIN32
 HWND __MessageHwnd = nullptr;
 DWORD __processingThreadId = 0;
 #else
@@ -345,11 +323,11 @@ public:
 	}
 
 	inline void queueMessage( const message & m ) {
-#ifdef NATIVE_LINUX_VST
+#ifndef _WIN32
 		pthread_mutex_lock(&message_mutex);
 #endif
 		m_messageList.push( m );
-#ifdef NATIVE_LINUX_VST
+#ifndef _WIN32
 		pthread_mutex_unlock(&message_mutex);
 #endif
 	}
@@ -366,11 +344,11 @@ public:
 
 	void idle();
 	void processUIThreadMessages();
-#ifdef NATIVE_LINUX_VST
-	void sendX11Idle();
+#ifndef _WIN32
+	void sendIdle();
 #endif
 
-#ifndef NATIVE_LINUX_VST
+#ifdef _WIN32
 	static DWORD WINAPI processingThread( LPVOID _param );
 #else
 	static void * processingThread( void * _param );
@@ -378,13 +356,13 @@ public:
 	
 	static bool setupMessageWindow();
 	
-#ifndef NATIVE_LINUX_VST
+#ifdef _WIN32
 	static DWORD WINAPI guiEventLoop();
 #else
 	void guiEventLoop();
 #endif
 	
-#ifndef NATIVE_LINUX_VST
+#ifdef _WIN32
 	static LRESULT CALLBACK wndProc( HWND hwnd, UINT uMsg,
 					WPARAM wParam, LPARAM lParam );
 #endif
@@ -434,23 +412,38 @@ private:
 		return 0;
 	}
 
+	bool hasEditorWindow() const
+	{
+#ifdef _WIN32
+		return m_window != nullptr;
+#else
+		return m_editor.exists();
+#endif
+	}
+
+	bool isEditorVisible() const
+	{
+#ifdef _WIN32
+		return m_window && IsWindowVisible(m_window);
+#else
+		return m_editor.exists() && m_editor.isVisible();
+#endif
+	}
+
 
 	std::string m_shortName;
 
-#ifndef NATIVE_LINUX_VST
+#ifdef _WIN32
 	HINSTANCE m_libInst;
 #else
 	void* m_libInst = nullptr;
 #endif
 
 	AEffect * m_plugin;
-#ifndef NATIVE_LINUX_VST
+#ifdef _WIN32
 	HWND m_window = nullptr;
 #else
-	Window m_window = 0;
-	Display* m_display = nullptr;
-	Atom m_wmDeleteMessage;
-	bool m_x11WindowVisible = false;
+	NativeEditorWindow m_editor;
 #endif
 	intptr_t m_windowID;
 	int m_windowWidth;
@@ -461,7 +454,7 @@ private:
 
 	bool m_processing;
 
-#ifdef NATIVE_LINUX_VST
+#ifndef _WIN32
 	pthread_mutex_t message_mutex = PTHREAD_MUTEX_INITIALIZER;
 	bool m_shouldQuit = false;
 #endif
@@ -546,7 +539,7 @@ RemoteVstPlugin::~RemoteVstPlugin()
 
 	if( m_libInst != nullptr )
 	{
-#ifndef NATIVE_LINUX_VST
+#ifdef _WIN32
 		FreeLibrary( m_libInst );
 #else
 		dlclose(m_libInst);
@@ -576,11 +569,7 @@ bool RemoteVstPlugin::processMessage( const message & _m )
 			return true;
 
 		case IdToggleUI:
-#ifndef NATIVE_LINUX_VST
-			if( m_window && IsWindowVisible( m_window ) )
-#else
-			if (m_window && m_x11WindowVisible)
-#endif
+			if (isEditorVisible())
 			{
 				hideEditor();
 			}
@@ -592,11 +581,7 @@ bool RemoteVstPlugin::processMessage( const message & _m )
 			return true;
 
 		case IdIsUIVisible:
-#ifndef NATIVE_LINUX_VST
-			bool visible = m_window && IsWindowVisible( m_window );
-#else
-			bool visible = m_window && m_x11WindowVisible;
-#endif
+			bool visible = isEditorVisible();
 			sendMessage( message( IdIsUIVisible )
 						 .addInt( visible ? 1 : 0 ) );
 			return true;
@@ -604,7 +589,7 @@ bool RemoteVstPlugin::processMessage( const message & _m )
 	}
 	else if (EMBED && _m.id == IdShowUI)
 	{
-#ifndef NATIVE_LINUX_VST
+#ifdef _WIN32
 		ShowWindow( m_window, SW_SHOWNORMAL );
 		UpdateWindow( m_window );
 #endif
@@ -706,13 +691,13 @@ bool RemoteVstPlugin::processMessage( const message & _m )
 
 		case IdIdle:
 		{
-#ifdef NATIVE_LINUX_VST
+#ifndef _WIN32
 			idle();
 #endif
 			break;
 		}
 		
-#ifdef NATIVE_LINUX_VST
+#ifndef _WIN32
 		case IdQuit:
 		{
 			m_shouldQuit = true;
@@ -793,12 +778,12 @@ static void close_check( FILE* fp )
 
 void RemoteVstPlugin::initEditor()
 {
-	if( HEADLESS || m_window || !( m_plugin->flags & effFlagsHasEditor ) )
+	if (HEADLESS || hasEditorWindow() || !(m_plugin->flags & effFlagsHasEditor))
 	{
 		return;
 	}
 
-#ifndef NATIVE_LINUX_VST
+#ifdef _WIN32
 	HMODULE hInst = GetModuleHandle( nullptr );
 	if( hInst == nullptr )
 	{
@@ -855,24 +840,7 @@ void RemoteVstPlugin::initEditor()
 #endif
 
 #else
-	Atom prop_atom, val_atom;
-
-	if (m_display == nullptr)
-	{
-		m_display = XOpenDisplay(nullptr);
-	}
-	m_window = XCreateSimpleWindow(m_display, DefaultRootWindow(m_display), 0, 0, 400, 400, 0, 0, 0);
-
-	m_wmDeleteMessage = XInternAtom(m_display, "WM_DELETE_WINDOW", false);
-	XSetWMProtocols(m_display, m_window, &m_wmDeleteMessage, 1);
-
-	// make tool window
-	prop_atom = XInternAtom(m_display, "_NET_WM_WINDOW_TYPE", False);
-	val_atom = XInternAtom(m_display, "_NET_WM_WINDOW_TYPE_DIALOG", False);
-	XChangeProperty(m_display, m_window, prop_atom, XA_ATOM, 32, PropModeReplace, (unsigned char *)&val_atom, 1);
-
-	// change name
-	XStoreName(m_display, m_window, pluginName());
+	m_editor.create(pluginName());
 
 	ERect* er = nullptr;
 	pluginDispatch(effEditGetRect, 0, 0, &er);
@@ -883,38 +851,28 @@ void RemoteVstPlugin::initEditor()
 		m_windowWidth = er->right - er->left;
 		assert(er->bottom > er->top);
 		m_windowHeight = er->bottom - er->top;
-		XResizeWindow(m_display, m_window,
-			static_cast<unsigned int>(m_windowWidth), static_cast<unsigned int>(m_windowHeight));
+		m_editor.resize(m_windowWidth, m_windowHeight);
 	}
 
-	XMapWindow(m_display, m_window);
-	XFlush(m_display);
+	m_editor.show();
 
-	pluginDispatch(effEditOpen, 0, (intptr_t) m_display, (void*) m_window);
+	pluginDispatch(effEditOpen, 0, m_editor.openValue(), m_editor.openHandle());
+	m_editor.editorOpened();
 
-	XSelectInput(m_display, m_window, SubstructureNotifyMask | ButtonPressMask | ButtonReleaseMask
-			| ButtonMotionMask | ExposureMask | KeyPressMask);
-	
 	pluginDispatch(effEditTop);
-	m_x11WindowVisible = true;
-#endif // NATIVE_LINUX_VST
+#endif // _WIN32
 }
 
 
 
 
 void RemoteVstPlugin::showEditor() {
-	if( !EMBED && !HEADLESS && m_window )
+	if (!EMBED && !HEADLESS && hasEditorWindow())
 	{
-#ifndef NATIVE_LINUX_VST
+#ifdef _WIN32
 		ShowWindow( m_window, SW_SHOWNORMAL );
 #else
-		if (!m_x11WindowVisible)
-		{
-			XMapWindow(m_display, m_window);
-			XFlush(m_display);
-			m_x11WindowVisible = true;
-		}
+		m_editor.show();
 #endif
 	}
 }
@@ -923,17 +881,12 @@ void RemoteVstPlugin::showEditor() {
 
 
 void RemoteVstPlugin::hideEditor() {
-	if( !EMBED && !HEADLESS && m_window )
+	if (!EMBED && !HEADLESS && hasEditorWindow())
 	{
-#ifndef NATIVE_LINUX_VST
+#ifdef _WIN32
 		ShowWindow( m_window, SW_HIDE );
 #else
-		if (m_x11WindowVisible)
-		{
-			XUnmapWindow(m_display, m_window);
-			XFlush(m_display);
-			m_x11WindowVisible = false;
-		}
+		m_editor.hide();
 #endif
 	}
 }
@@ -943,23 +896,18 @@ void RemoteVstPlugin::hideEditor() {
 
 void RemoteVstPlugin::destroyEditor()
 {
-	if( !m_window )
+	if (!hasEditorWindow())
 	{
 		return;
 	}
 
 	pluginDispatch( effEditClose );
-#ifndef NATIVE_LINUX_VST
+#ifdef _WIN32
 	// Destroying the window takes some time in Wine 1.8.5
 	DestroyWindow( m_window );
 	m_window = nullptr;
 #else
-	if (m_display)
-	{
-		XCloseDisplay(m_display);
-	}
-	m_display = nullptr;
-	m_window = 0;
+	m_editor.destroy();
 #endif
 }
 
@@ -968,7 +916,7 @@ void RemoteVstPlugin::destroyEditor()
 
 bool RemoteVstPlugin::load( const std::string & _plugin_file )
 {
-#ifndef NATIVE_LINUX_VST
+#ifdef _WIN32
 	if ((m_libInst = LoadLibraryW(toWString(_plugin_file).get())) == nullptr)
 	{
 		DWORD error = GetLastError();
@@ -984,7 +932,7 @@ bool RemoteVstPlugin::load( const std::string & _plugin_file )
 #endif
 
 	using mainEntryPointer = AEffect* (VST_CALL_CONV*) (audioMasterCallback);
-#ifndef NATIVE_LINUX_VST
+#ifdef _WIN32
 	mainEntryPointer mainEntry = (mainEntryPointer)
 				GetProcAddress( m_libInst, "VSTPluginMain" );
 	if( mainEntry == nullptr )
@@ -1757,7 +1705,7 @@ int RemoteVstPlugin::updateInOutCount()
 		return 1;
 	}
 	
-#ifndef NATIVE_LINUX_VST
+#ifdef _WIN32
 	if( GetCurrentThreadId() == __processingThreadId )
 #else
 	if( pthread_equal(pthread_self(), __processingThreadId) )
@@ -1848,10 +1796,10 @@ intptr_t RemoteVstPlugin::hostCallback( AEffect * _effect, int32_t _opcode,
 			SHOW_CALLBACK ("amc: audioMasterIdle\n" );
 			// call application idle routine (this will
 			// call effEditIdle for all open editors too)
-#ifndef NATIVE_LINUX_VST
+#ifdef _WIN32
 			PostMessage( __MessageHwnd, WM_USER, static_cast<WPARAM>(GuiThreadMessage::GiveIdle), 0 );
 #else
-			__plugin->sendX11Idle();
+			__plugin->sendIdle();
 #endif
 			return 0;
 
@@ -2028,13 +1976,13 @@ intptr_t RemoteVstPlugin::hostCallback( AEffect * _effect, int32_t _opcode,
 		case audioMasterSizeWindow:
 		{
 			SHOW_CALLBACK( "amc: audioMasterSizeWindow\n" );
-			if( __plugin->m_window == 0 )
+			if (!__plugin->hasEditorWindow())
 			{
 				return 0;
 			}
 			__plugin->m_windowWidth = _index;
 			__plugin->m_windowHeight = _value;
-#ifndef NATIVE_LINUX_VST
+#ifdef _WIN32
 			HWND window = __plugin->m_window;
 			DWORD dwStyle = GetWindowLongPtr( window, GWL_STYLE );
 			RECT windowSize = { 0, 0, (int) _index, (int) _value };
@@ -2045,8 +1993,7 @@ intptr_t RemoteVstPlugin::hostCallback( AEffect * _effect, int32_t _opcode,
 					SWP_NOACTIVATE | SWP_NOMOVE |
 					SWP_NOOWNERZORDER | SWP_NOZORDER );
 #else
-			XResizeWindow(__plugin->m_display, __plugin->m_window, (int) _index, (int) _value);
-			XFlush(__plugin->m_display);
+			__plugin->m_editor.resize(static_cast<int>(_index), static_cast<int>(_value));
 #endif
 			__plugin->sendMessage(
 				message( IdVstPluginEditorGeometry ).
@@ -2161,10 +2108,10 @@ intptr_t RemoteVstPlugin::hostCallback( AEffect * _effect, int32_t _opcode,
 		case audioMasterUpdateDisplay:
 			SHOW_CALLBACK( "amc: audioMasterUpdateDisplay\n" );
 			// something has changed, update 'multi-fx' display
-#ifndef NATIVE_LINUX_VST
+#ifdef _WIN32
 			PostMessage( __MessageHwnd, WM_USER, static_cast<WPARAM>(GuiThreadMessage::GiveIdle), 0 );
 #else
-			__plugin->sendX11Idle();
+			__plugin->sendIdle();
 #endif
 			return 0;
 
@@ -2206,7 +2153,7 @@ void RemoteVstPlugin::idle()
 		return;
 	}
 	setProcessing( true );
-	if (!HEADLESS && m_window)
+	if (!HEADLESS && hasEditorWindow())
 	{
 		pluginDispatch( effEditIdle );
 	}
@@ -2222,53 +2169,53 @@ void RemoteVstPlugin::idle()
 void RemoteVstPlugin::processUIThreadMessages()
 {
 	setProcessing( true );
-#ifdef NATIVE_LINUX_VST
+#ifndef _WIN32
 	pthread_mutex_lock(&message_mutex);
 #endif
 	
 	size_t size = m_messageList.size();
 	
-#ifdef NATIVE_LINUX_VST
+#ifndef _WIN32
 	pthread_mutex_unlock(&message_mutex);
 #endif
 
 	while( size )
 	{
 		
-#ifdef NATIVE_LINUX_VST
+#ifndef _WIN32
 		pthread_mutex_lock(&message_mutex);
 #endif
 
 		message m = m_messageList.front();
 
-#ifdef NATIVE_LINUX_VST
+#ifndef _WIN32
 		pthread_mutex_unlock(&message_mutex);
 #endif
 		
 		processMessage( m );
 		
-#ifdef NATIVE_LINUX_VST
+#ifndef _WIN32
 		pthread_mutex_lock(&message_mutex);
 #endif
 
 		m_messageList.pop();
-#ifdef NATIVE_LINUX_VST
+#ifndef _WIN32
 		pthread_mutex_unlock(&message_mutex);
 #endif
 		if( shouldGiveIdle() )
 		{
-			if (!HEADLESS && m_window)
+			if (!HEADLESS && hasEditorWindow())
 			{
 				pluginDispatch( effEditIdle );
 			}
 			setShouldGiveIdle( false );
 		}
-#ifdef NATIVE_LINUX_VST
+#ifndef _WIN32
 		pthread_mutex_lock(&message_mutex);
 #endif
 
 		size = m_messageList.size();
-#ifdef NATIVE_LINUX_VST
+#ifndef _WIN32
 		pthread_mutex_unlock(&message_mutex);
 #endif
 	}
@@ -2276,21 +2223,21 @@ void RemoteVstPlugin::processUIThreadMessages()
 	setProcessing( false );
 }
 
-#ifdef NATIVE_LINUX_VST
-void RemoteVstPlugin::sendX11Idle()
+#ifndef _WIN32
+void RemoteVstPlugin::sendIdle()
 {
 	queueMessage(message( IdIdle ));
 }
 #endif
 
 
-#ifndef NATIVE_LINUX_VST
+#ifdef _WIN32
 DWORD WINAPI RemoteVstPlugin::processingThread( LPVOID _param )
 #else
 void * RemoteVstPlugin::processingThread(void * _param)
 #endif
 {
-#ifndef NATIVE_LINUX_VST
+#ifdef _WIN32
 	__processingThreadId = GetCurrentThreadId();
 #else
 	__processingThreadId = pthread_self();
@@ -2316,7 +2263,7 @@ void * RemoteVstPlugin::processingThread(void * _param)
 		}
 		else
 		{
-#ifndef NATIVE_LINUX_VST
+#ifdef _WIN32
 			PostMessage( __MessageHwnd,
 					WM_USER,
 					static_cast<WPARAM>(GuiThreadMessage::ProcessPluginMessage),
@@ -2328,7 +2275,7 @@ void * RemoteVstPlugin::processingThread(void * _param)
 	}
 
 	// notify GUI thread about shutdown
-#ifndef NATIVE_LINUX_VST
+#ifdef _WIN32
 	PostMessage( __MessageHwnd, WM_USER, static_cast<WPARAM>(GuiThreadMessage::ClosePlugin), 0 );
 
 	return 0;
@@ -2345,7 +2292,7 @@ void * RemoteVstPlugin::processingThread(void * _param)
 
 bool RemoteVstPlugin::setupMessageWindow()
 {
-#ifndef NATIVE_LINUX_VST
+#ifdef _WIN32
 	HMODULE hInst = GetModuleHandle( nullptr );
 	if( hInst == nullptr )
 	{
@@ -2366,7 +2313,7 @@ bool RemoteVstPlugin::setupMessageWindow()
 
 
 
-#ifndef NATIVE_LINUX_VST
+#ifdef _WIN32
 DWORD WINAPI RemoteVstPlugin::guiEventLoop()
 {
 	MSG msg;
@@ -2381,48 +2328,30 @@ DWORD WINAPI RemoteVstPlugin::guiEventLoop()
 #else
 void RemoteVstPlugin::guiEventLoop()
 {
-	struct timespec tim, tim2;
-	tim.tv_sec = 0;
-	tim.tv_nsec = 5000000;
-
-	XEvent e;
-	while(true)
-	{
-		//if (XQLength(m_display) > 0)
-		if (m_display && XPending(m_display) > 0)
+	m_editor.runLoop(
+		[this]
 		{
-			XNextEvent(m_display, &e);
-		
-			if (e.type == ClientMessage && static_cast<Atom>(e.xclient.data.l[0]) == m_wmDeleteMessage)
+			// needed by ZynAddSubFX UI
+			if (isInitialized())
 			{
-				hideEditor();
+				idle();
 			}
-		}
 
-		// needed by ZynAddSubFX UI
-		if (__plugin->isInitialized())
-		{
-			__plugin->idle();
-		}
-		
-		if(__plugin->isInitialized() && !__plugin->isProcessing() )
-		{
-			__plugin->processUIThreadMessages();
-		}
-		
-		nanosleep(&tim, &tim2);
-		
-		if (m_shouldQuit) 
-		{
-			__plugin->hideEditor();
-			break;
-		}
-	}
+			if (isInitialized() && !isProcessing())
+			{
+				processUIThreadMessages();
+			}
+
+			return !m_shouldQuit;
+		},
+		[this] { hideEditor(); });
+
+	hideEditor();
 }
-#endif // NATIVE_LINUX_VST
+#endif // _WIN32
 
 
-#ifndef NATIVE_LINUX_VST
+#ifdef _WIN32
 LRESULT CALLBACK RemoteVstPlugin::wndProc( HWND hwnd, UINT uMsg,
 						WPARAM wParam, LPARAM lParam )
 {
@@ -2470,7 +2399,7 @@ LRESULT CALLBACK RemoteVstPlugin::wndProc( HWND hwnd, UINT uMsg,
 }
 
 
-#endif // NATIVE_LINUX_VST
+#endif // _WIN32
 
 } // namespace lmms
 
@@ -2478,6 +2407,9 @@ LRESULT CALLBACK RemoteVstPlugin::wndProc( HWND hwnd, UINT uMsg,
 int main( int _argc, char * * _argv )
 {
 	using lmms::RemoteVstPlugin;
+#ifndef _WIN32
+	using lmms::NativeEditorWindow;
+#endif
 
 #ifdef SYNC_WITH_SHM_FIFO
 	if( _argc < 4 )
@@ -2493,10 +2425,10 @@ int main( int _argc, char * * _argv )
 	const auto pollParentThread = lmms::PollParentThread{};
 #endif
 
-#ifndef NATIVE_LINUX_VST
+#ifdef _WIN32
 	OleInitialize(nullptr);
 #else
-	XInitThreads();
+	NativeEditorWindow::initPlatform();
 #endif
 #ifdef LMMS_BUILD_LINUX
 #ifdef LMMS_HAVE_SCHED_H
@@ -2515,7 +2447,7 @@ int main( int _argc, char * * _argv )
 	}
 #endif
 
-#ifndef NATIVE_LINUX_VST
+#ifdef _WIN32
 	HMODULE hInst = GetModuleHandle( nullptr );
 	if( hInst == nullptr )
 	{
@@ -2580,7 +2512,7 @@ int main( int _argc, char * * _argv )
 		}
 	}
 
-#ifdef NATIVE_LINUX_VST
+#ifndef _WIN32
 	if (EMBED)
 	{
 		std::cerr << "Native linux VST works only without embedding." << std::endl;
@@ -2601,7 +2533,7 @@ int main( int _argc, char * * _argv )
 		{
 			return -1;
 		}
-#ifndef NATIVE_LINUX_VST
+#ifdef _WIN32
 		if( CreateThread( nullptr, 0, RemoteVstPlugin::processingThread,
 						__plugin, 0, nullptr ) == nullptr )
 #else
@@ -2616,13 +2548,13 @@ int main( int _argc, char * * _argv )
 		}
 
 		__plugin->guiEventLoop();
-#ifdef NATIVE_LINUX_VST
+#ifndef _WIN32
 		pthread_join(__processingThreadId, nullptr);
 #endif
 	}
 
 	delete __plugin;
-#ifndef NATIVE_LINUX_VST
+#ifdef _WIN32
 	OleUninitialize();
 #endif
 	return 0;
