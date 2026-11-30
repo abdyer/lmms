@@ -76,11 +76,28 @@ private slots:
 		const QString b = root.path() + "/b";
 		QVERIFY(QDir().mkpath(a));
 		QVERIFY(QDir().mkpath(b));
-		QVERIFY(QFile::link(a, root.path() + "/link-to-a"));
 
 		const QStringList dirs = PathUtil::uniqueDirs(
-			{b + "/", a, b, a + "/./", root.path() + "/link-to-a", root.path() + "/missing"});
+			{b + "/", a, b, a + "/./", root.path() + "/missing"});
 		QCOMPARE(dirs, QStringList({b + "/", a + "/", root.path() + "/missing/"}));
+	}
+
+	//! Test that a link to a VST folder counts as that folder
+	void UniqueDirsLinkTest()
+	{
+		using namespace lmms;
+
+#ifdef Q_OS_WIN
+		QSKIP("On Windows, QFile::link makes a .lnk shortcut file, not a link to a folder");
+#endif
+		QTemporaryDir root;
+		QVERIFY(root.isValid());
+		const QString a = root.path() + "/a";
+		QVERIFY(QDir().mkpath(a));
+		QVERIFY(QFile::link(a, root.path() + "/link-to-a"));
+
+		const QStringList dirs = PathUtil::uniqueDirs({a, root.path() + "/link-to-a"});
+		QCOMPARE(dirs, QStringList({a + "/"}));
 	}
 
 	//! Test that a relative VST path resolves from the first folder that holds it

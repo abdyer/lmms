@@ -197,7 +197,10 @@ public:
 
 class VstEvent
 {
-	[[maybe_unused]] char dump[sizeof( VstMidiEvent )];
+public:
+	// Public, so that Clang does not report an unused private field.
+	// GCC ignores [[maybe_unused]] on a data member, so do not use it here.
+	char dump[sizeof( VstMidiEvent )];
 
 } ;
 
