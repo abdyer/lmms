@@ -860,10 +860,29 @@ void RemoteVstPlugin::initEditor()
 		m_editor.resize(m_windowWidth, m_windowHeight);
 	}
 
+#ifndef __APPLE__
+	// X11 shows the window before the plugin opens its editor in it
 	m_editor.show();
+#endif
 
 	pluginDispatch(effEditOpen, 0, m_editor.openValue(), m_editor.openHandle());
 	m_editor.editorOpened();
+
+#ifdef __APPLE__
+	// Some plugins know the size of their editor only after effEditOpen. On
+	// macOS the window does not follow the size of the editor view, so read
+	// the size again, then show the window.
+	er = nullptr;
+	pluginDispatch(effEditGetRect, 0, 0, &er);
+	if (er && er->right > er->left && er->bottom > er->top)
+	{
+		m_windowWidth = er->right - er->left;
+		m_windowHeight = er->bottom - er->top;
+		m_editor.resize(m_windowWidth, m_windowHeight);
+	}
+
+	m_editor.show();
+#endif
 
 	pluginDispatch(effEditTop);
 #endif // _WIN32
@@ -2564,7 +2583,13 @@ int main( int _argc, char * * _argv )
 		}
 	}
 
-#ifndef _WIN32
+#ifdef __APPLE__
+	if (EMBED)
+	{
+		std::cerr << "Native macOS VST works only without embedding. Starting detached instead." << std::endl;
+		EMBED = EMBED_X11 = EMBED_WIN32 = false;
+	}
+#elif !defined(_WIN32)
 	if (EMBED)
 	{
 		std::cerr << "Native linux VST works only without embedding." << std::endl;
