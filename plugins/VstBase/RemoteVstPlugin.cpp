@@ -62,6 +62,12 @@
 #include "NativeEditorWindow.h"
 #endif
 
+#ifdef __APPLE__
+#include <CoreFoundation/CoreFoundation.h>
+#include <climits>
+#include <sys/stat.h>
+#endif
+
 #include <mutex>
 
 #include <algorithm>
@@ -914,6 +920,42 @@ void RemoteVstPlugin::destroyEditor()
 
 
 
+#ifdef __APPLE__
+//! A macOS VST is a bundle (a folder such as Foo.vst). If the path is a
+//! folder, return the path of the bundle's executable, or an empty string if
+//! there is none. Return any other path unchanged.
+static std::string bundleExecutable(const std::string& path)
+{
+	struct stat info;
+	if (stat(path.c_str(), &info) != 0 || !S_ISDIR(info.st_mode)) { return path; }
+
+	auto result = std::string{};
+	const auto bundleUrl = CFURLCreateFromFileSystemRepresentation(nullptr,
+		reinterpret_cast<const UInt8*>(path.c_str()), static_cast<CFIndex>(path.size()), true);
+	if (!bundleUrl) { return result; }
+
+	if (const auto bundle = CFBundleCreate(nullptr, bundleUrl))
+	{
+		if (const auto executableUrl = CFBundleCopyExecutableURL(bundle))
+		{
+			char buffer[PATH_MAX];
+			if (CFURLGetFileSystemRepresentation(executableUrl, true,
+				reinterpret_cast<UInt8*>(buffer), sizeof(buffer)))
+			{
+				result = buffer;
+			}
+			CFRelease(executableUrl);
+		}
+		CFRelease(bundle);
+	}
+	CFRelease(bundleUrl);
+	return result;
+}
+#endif
+
+
+
+
 bool RemoteVstPlugin::load( const std::string & _plugin_file )
 {
 #ifdef _WIN32
@@ -924,7 +966,17 @@ bool RemoteVstPlugin::load( const std::string & _plugin_file )
 		return false;
 	}
 #else
-	m_libInst = dlopen(_plugin_file.c_str(), RTLD_LAZY);
+#ifdef __APPLE__
+	const std::string executable = bundleExecutable(_plugin_file);
+	if (executable.empty())
+	{
+		debugMessage("Could not find the executable of bundle " + _plugin_file + "\n");
+		return false;
+	}
+#else
+	const std::string& executable = _plugin_file;
+#endif
+	m_libInst = dlopen(executable.c_str(), RTLD_LAZY);
 	if ( m_libInst == nullptr) {
 		debugMessage( std::string("LoadLibrary failed: ") + dlerror() );
 		return false;
