@@ -2,9 +2,10 @@
 
 #include_next <fenv.h>
 
-#if defined(__APPLE__) && defined(__MACH__)
+#if defined(__APPLE__) && defined(__MACH__) && (defined(__x86_64__) || defined(__i386__))
 
-// Public domain polyfill for feenableexcept on OS X
+// Public domain polyfill for feenableexcept on OS X.
+// It uses x86 fenv_t fields, so it is only for Intel Macs.
 // http://www-personal.umich.edu/~williams/archive/computation/fe-handling-example.c
 
 inline int feenableexcept(unsigned int excepts)
@@ -45,4 +46,4 @@ inline int fedisableexcept(unsigned int excepts)
     return fesetenv(&fenv) ? -1 : old_excepts;
 }
 
-#endif // defined(__APPLE__) && defined(__MACH__)
+#endif // defined(__APPLE__) && defined(__MACH__) && (defined(__x86_64__) || defined(__i386__))

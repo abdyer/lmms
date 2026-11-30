@@ -197,7 +197,7 @@ public:
 
 class VstEvent
 {
-	char dump[sizeof( VstMidiEvent )];
+	[[maybe_unused]] char dump[sizeof( VstMidiEvent )];
 
 } ;
 

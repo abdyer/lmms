@@ -18,6 +18,10 @@ IF(LMMS_BUILD_LINUX)
 	SET(NATIVE_LINUX_REMOTE_VST_PLUGIN_FILEPATH_64 "NativeLinuxRemoteVstPlugin64"
 		CACHE STRING "Relative file path to NativeLinuxRemoteVstPlugin64")
 ENDIF()
+IF(LMMS_BUILD_APPLE)
+	SET(NATIVE_MAC_REMOTE_VST_PLUGIN_FILEPATH_64 "NativeMacRemoteVstPlugin64"
+		CACHE STRING "Relative file path to NativeMacRemoteVstPlugin64")
+ENDIF()
 
 ADD_SUBDIRECTORY(vstbase)
 
@@ -64,4 +68,8 @@ ENDIF()
 
 IF(LMMS_BUILD_LINUX)
 	INCLUDE("${CMAKE_CURRENT_LIST_DIR}/NativeLinuxRemoteVstPlugin64.cmake")
+ENDIF()
+
+IF(LMMS_BUILD_APPLE)
+	INCLUDE("${CMAKE_CURRENT_LIST_DIR}/NativeMacRemoteVstPlugin64.cmake")
 ENDIF()

@@ -35,7 +35,10 @@ add_definitions(-DNOMINMAX)
 
 ADD_SUBDIRECTORY("${LMMS_SOURCE_DIR}/src/common" common)
 
-if(NOT IS_WIN)
+if(APPLE)
+set(EXE_NAME NativeMacRemoteVstPlugin${BITNESS})
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/")
+elseif(NOT IS_WIN)
 set(EXE_NAME NativeLinuxRemoteVstPlugin${BITNESS})
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/")
 else()
@@ -47,6 +50,12 @@ add_executable(${EXE_NAME} WIN32
 )
 if(IS_WIN)
 	target_link_libraries(${EXE_NAME} ole32)
+elseif(APPLE)
+	# CMake compiles .mm files as C++. The compiler sees the extension and
+	# uses Objective-C++. Only this file uses ARC.
+	target_sources(${EXE_NAME} PRIVATE ../CocoaEditorWindow.mm)
+	set_source_files_properties(../CocoaEditorWindow.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+	target_link_libraries(${EXE_NAME} "-framework Cocoa")
 else()
 	target_sources(${EXE_NAME} PRIVATE ../X11EditorWindow.cpp)
 	target_link_libraries(${EXE_NAME} dl X11)
