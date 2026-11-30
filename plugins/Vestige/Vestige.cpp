@@ -24,6 +24,7 @@
 
 #include "Vestige.h"
 
+#include <QDirIterator>
 #include <QDomElement>
 #include <QDropEvent>
 #include <QGridLayout>
@@ -33,6 +34,7 @@
 #include <QPushButton>
 #include <QScrollArea>
 #include <QtGlobal>
+#include <QUrl>
 #include <memory>
 
 #include "AudioEngine.h"
@@ -74,6 +76,8 @@ Plugin::Descriptor Q_DECL_EXPORT  vestige_plugin_descriptor =
 	new PluginPixmapLoader( "logo" ),
 #if defined(LMMS_BUILD_WIN32) || defined(LMMS_BUILD_CYGWIN)
 	"dll",
+#elif defined(LMMS_BUILD_APPLE)
+	"vst",
 #elif defined(LMMS_BUILD_LINUX)
 #	if defined(LMMS_HAVE_VST_32) || defined(LMMS_HAVE_VST_64)
 		"dll,so",
@@ -660,6 +664,18 @@ void VestigeInstrumentView::openPlugin()
 			<< tr("Windows VST2 files (*.dll)");
 #	endif
 	types << tr("LinuxVST files (*.so)");
+#elif defined(LMMS_BUILD_APPLE)
+	types << tr("VST2 plugins (*.vst)");
+	// A .vst plugin is a folder, so pick it like a file
+	ofd.setBundleSuffix(".vst");
+
+	QList<QUrl> sidebar = ofd.sidebarUrls();
+	for (const QString& dir : PathUtil::vstDirs())
+	{
+		const auto url = QUrl::fromLocalFile(QDir::cleanPath(dir));
+		if (QDir{dir}.exists() && !sidebar.contains(url)) { sidebar << url; }
+	}
+	ofd.setSidebarUrls(sidebar);
 #endif
 
 	ofd.setNameFilters(types);
@@ -672,7 +688,15 @@ void VestigeInstrumentView::openPlugin()
 	}
 	else
 	{
+#ifdef LMMS_BUILD_APPLE
+		// Use the VST directory if it has plugins, otherwise the user's standard plugin folder
+		QDirIterator plugins(ConfigManager::inst()->vstDir(), {"*.vst"}, QDir::Dirs | QDir::NoDotAndDotDot,
+			QDirIterator::Subdirectories);
+		ofd.setDirectory(plugins.hasNext() ? ConfigManager::inst()->vstDir()
+			: QDir::homePath() + "/Library/Audio/Plug-Ins/VST");
+#else
 		ofd.setDirectory( ConfigManager::inst()->vstDir() );
+#endif
 	}
 
 	if ( ofd.exec () == QDialog::Accepted )

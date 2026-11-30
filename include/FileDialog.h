@@ -53,6 +53,22 @@ public:
 	static QString openAudioFile(const QString& previousFile = "");
 	static QString openWaveformFile(const QString& previousFile = "");
 	void clearSelection();
+
+	//! Treat folders whose names end in \a suffix (for example ".vst") as files.
+	//! Double-click, Return or Open on such a folder selects it and closes the
+	//! dialog. The dialog never browses into it.
+	void setBundleSuffix(const QString& suffix);
+
+	void accept() override;
+
+protected:
+	bool eventFilter(QObject* watched, QEvent* event) override;
+
+private:
+	bool isBundle(const QString& path) const;
+	void showBundleName(const QModelIndex& index);
+
+	QString m_bundleSuffix;
 };
 
 

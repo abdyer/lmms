@@ -22,9 +22,14 @@
  *
  */
 
+#include <QKeyEvent>
+#include <QLineEdit>
 #include <QList>
 #include <QUrl>
 #include <QListView>
+#include <QMouseEvent>
+#include <QFileSystemModel>
+#include <QTreeView>
 #include <QStandardPaths>
 #include <QStorageInfo>
 #include <QStringList>
@@ -143,6 +148,85 @@ void FileDialog::clearSelection()
 	Q_ASSERT( view );
 	view->clearSelection();
 }
+
+void FileDialog::setBundleSuffix(const QString& suffix)
+{
+	m_bundleSuffix = suffix;
+
+	// The object names come from Qt's own dialog layout, the same in Qt 5 and Qt 6
+	const auto views = {static_cast<QAbstractItemView*>(findChild<QListView*>("listView")),
+		static_cast<QAbstractItemView*>(findChild<QTreeView*>("treeView"))};
+	for (auto view : views)
+	{
+		if (!view) { continue; }
+		// Qt opens folders in the view's "activated" signal, so stop the events before the view gets them
+		view->installEventFilter(this);
+		view->viewport()->installEventFilter(this);
+		// Qt does not put a selected folder in the file name box, so Open stays off unless we do it
+		connect(view->selectionModel(), &QItemSelectionModel::currentChanged,
+			this, [this](const QModelIndex& current) { showBundleName(current); });
+	}
+}
+
+
+void FileDialog::accept()
+{
+	const QStringList files = selectedFiles();
+	if (files.size() == 1 && isBundle(files.first()))
+	{
+		// QFileDialog::accept() opens folders, so close the dialog here
+		emit filesSelected(files);
+		emit fileSelected(files.first());
+		QDialog::accept();
+		return;
+	}
+	QFileDialog::accept();
+}
+
+
+bool FileDialog::eventFilter(QObject* watched, QEvent* event)
+{
+	auto index = QModelIndex{};
+	if (event->type() == QEvent::MouseButtonDblClick)
+	{
+		auto view = qobject_cast<QAbstractItemView*>(watched->parent());
+		if (view && view->viewport() == watched)
+		{
+			index = view->indexAt(static_cast<QMouseEvent*>(event)->pos());
+		}
+	}
+	else if (event->type() == QEvent::KeyPress)
+	{
+		const int key = static_cast<QKeyEvent*>(event)->key();
+		auto view = qobject_cast<QAbstractItemView*>(watched);
+		if (view && (key == Qt::Key_Return || key == Qt::Key_Enter)) { index = view->currentIndex(); }
+	}
+
+	if (index.isValid() && isBundle(index.data(QFileSystemModel::FilePathRole).toString()))
+	{
+		showBundleName(index);
+		accept();
+		return true;
+	}
+	return QFileDialog::eventFilter(watched, event);
+}
+
+
+bool FileDialog::isBundle(const QString& path) const
+{
+	return !m_bundleSuffix.isEmpty() && path.endsWith(m_bundleSuffix, Qt::CaseInsensitive)
+		&& QFileInfo{path}.isDir();
+}
+
+
+void FileDialog::showBundleName(const QModelIndex& index)
+{
+	const QString path = index.data(QFileSystemModel::FilePathRole).toString();
+	auto nameEdit = findChild<QLineEdit*>("fileNameEdit");
+	// Like Qt, do not change the name while the user types in it
+	if (nameEdit && !nameEdit->hasFocus() && isBundle(path)) { nameEdit->setText(QFileInfo{path}.fileName()); }
+}
+
 
 QString FileDialog::openAudioFile(const QString& previousFile)
 {
