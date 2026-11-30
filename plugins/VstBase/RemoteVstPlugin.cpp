@@ -970,7 +970,7 @@ static std::string bundleExecutable(const std::string& path)
 	CFRelease(bundleUrl);
 	return result;
 }
-#endif
+#endif // __APPLE__
 
 
 

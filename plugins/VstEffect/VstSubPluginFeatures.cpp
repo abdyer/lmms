@@ -106,7 +106,7 @@ void VstSubPluginFeatures::addPluginsFromDir( QStringList* filenames, const QStr
 	{
 		addPluginFile(filenames, path + QDir::separator() + dlls.at(i));
 	}
-#endif
+#endif // LMMS_BUILD_APPLE
 }
 
 void VstSubPluginFeatures::addPluginFile(QStringList* filenames, QString fName) const
