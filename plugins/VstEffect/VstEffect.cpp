@@ -32,6 +32,7 @@
 #include "VstSubPluginFeatures.h"
 
 #include "embed.h"
+#include "lmmsconfig.h"
 #include "plugin_export.h"
 
 namespace lmms
@@ -70,8 +71,11 @@ VstEffect::VstEffect( Model * _parent,
 	{
 		loaded = openPlugin(m_key.attributes["file"]);
 	}
-	setDisplayName( m_key.attributes["file"].section( ".dll", 0, 0 ).isEmpty()
-		? m_key.name : m_key.attributes["file"].section( ".dll", 0, 0 ) );
+	QString displayName = m_key.attributes["file"].section(".dll", 0, 0);
+#ifdef LMMS_BUILD_APPLE
+	if (displayName.endsWith(".vst", Qt::CaseInsensitive)) { displayName.chop(4); }
+#endif
+	setDisplayName(displayName.isEmpty() ? m_key.name : displayName);
 
 	setDontRun(!loaded);
 }

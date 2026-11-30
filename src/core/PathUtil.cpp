@@ -184,7 +184,7 @@ namespace lmms::PathUtil
 		if (factoryInfo.exists()) { assumedBase = Base::FactorySample; }
 
 		//Check if it's a VST
-		QString vstPath = baseLocation(Base::UserVST) + path;
+		QString vstPath = findInDirs(vstDirs(), path);
 		QFileInfo vstInfo(vstPath);
 		if (vstInfo.exists()) { assumedBase = Base::UserVST; }
 
@@ -208,7 +208,14 @@ namespace lmms::PathUtil
 		//Next, handle old relative paths with no prefix
 		QString upgraded = oldRelativeUpgrade(path);
 		Base base = baseLookup(upgraded);
-		return baseLocation(base, error) + upgraded.remove(0, basePrefix(base).length());
+		upgraded.remove(0, basePrefix(base).length());
+		// A VST path can be in one of several folders
+		if (base == Base::UserVST)
+		{
+			if (error) { *error = false; }
+			return findInDirs(vstDirs(), upgraded);
+		}
+		return baseLocation(base, error) + upgraded;
 	}
 
 	QString relativeOrAbsolute(const QString& input, const Base base)
@@ -217,6 +224,12 @@ namespace lmms::PathUtil
 
 		QString absolutePath = toAbsolute(serializePath(input));
 		if (base == Base::Absolute) { return absolutePath; }
+		// A VST path can be relative to one of several folders
+		if (base == Base::UserVST)
+		{
+			QString relativePath = relativeToDirs(vstDirs(), absolutePath);
+			return relativePath.isNull() ? absolutePath : relativePath;
+		}
 		bool error;
 		QString relativePath = baseQDir(base, &error).relativeFilePath(absolutePath);
 		// Return the relative path if it didn't result in a path starting with ..
@@ -250,6 +263,65 @@ namespace lmms::PathUtil
 			}
 		}
 		return basePrefix(shortestBase) + relativeOrAbsolute(absolutePath, shortestBase);
+	}
+
+	QStringList vstDirs()
+	{
+		QStringList dirs = { baseLocation(Base::UserVST) };
+#ifdef LMMS_BUILD_APPLE
+		dirs << QDir::homePath() + "/Library/Audio/Plug-Ins/VST/"
+			<< QStringLiteral("/Library/Audio/Plug-Ins/VST/");
+#endif
+		return uniqueDirs(dirs);
+	}
+
+	QStringList uniqueDirs(const QStringList& dirs)
+	{
+		QStringList result;
+		QStringList seen;
+		for (const QString& dir : dirs)
+		{
+			const QString clean = QDir::cleanPath(dir) + "/";
+			// Compare the real path, so that a link to a folder counts as that folder
+			const QString canonical = QFileInfo(clean).canonicalFilePath();
+			const QString key = canonical.isEmpty() ? clean : QDir::cleanPath(canonical) + "/";
+			if (seen.contains(key)) { continue; }
+			seen << key;
+			result << clean;
+		}
+		return result;
+	}
+
+	QString findInDirs(const QStringList& dirs, const QString& relativePath)
+	{
+		if (dirs.isEmpty()) { return relativePath; }
+
+		for (const QString& dir : dirs)
+		{
+			const QString path = dir + relativePath;
+			if (QFileInfo::exists(path)) { return path; }
+		}
+		return dirs.first() + relativePath;
+	}
+
+	QString relativeToDirs(const QStringList& dirs, const QString& absolutePath)
+	{
+		for (int i = 0; i < dirs.size(); ++i)
+		{
+			const QString relativePath = QDir(dirs[i]).relativeFilePath(absolutePath);
+			if (relativePath.startsWith("..")) { continue; }
+			if (i == 0) { return relativePath; }
+
+			// findInDirs uses the first folder for a missing path, and the first
+			// folder that holds the path otherwise. Both must give this folder.
+			if (!QFileInfo::exists(absolutePath)) { return QString(); }
+			for (int j = 0; j < i; ++j)
+			{
+				if (QFileInfo::exists(dirs[j] + relativePath)) { return QString(); }
+			}
+			return relativePath;
+		}
+		return QString();
 	}
 
 	auto stringToPath(std::string_view path) -> std::filesystem::path

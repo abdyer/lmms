@@ -45,7 +45,8 @@ public:
 	void listSubPluginKeys( const Plugin::Descriptor * _desc,
 											KeyList & _kl ) const override;
 private:
-	void addPluginsFromDir(QStringList* filenames,  QString path) const;
+	void addPluginsFromDir(QStringList* filenames, const QString& baseDir, QString path) const;
+	void addPluginFile(QStringList* filenames, QString fName) const;
 } ;
 
 

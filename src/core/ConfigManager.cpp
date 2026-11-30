@@ -554,6 +554,9 @@ void ConfigManager::loadConfigFile(const QString & configFile)
 #ifdef LMMS_BUILD_WIN32
 		QString programFiles = QString::fromLocal8Bit(getenv("ProgramFiles"));
 		m_vstDir =  programFiles + "/VstPlugins/";
+#elif defined(LMMS_BUILD_APPLE)
+		// The standard folder for VST plugins of this user
+		m_vstDir = QDir::homePath() + "/Library/Audio/Plug-Ins/VST/";
 #else
 		m_vstDir =  m_workingDir + "plugins/vst/";
 #endif

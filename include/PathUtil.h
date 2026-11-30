@@ -71,6 +71,20 @@ namespace lmms::PathUtil
 	//! Defaults to an absolute path if all bases fail.
 	QString LMMS_EXPORT toShortestRelative(const QString& input, bool allowLocal = false);
 
+	//! Return the folders that hold VST plugins, in search order, without repeats.
+	//! The VST folder setting is first. On macOS, ~/Library/Audio/Plug-Ins/VST
+	//! and /Library/Audio/Plug-Ins/VST follow it.
+	QStringList LMMS_EXPORT vstDirs();
+	//! Remove repeated folders and keep the first of each. Each folder in the
+	//! result is clean and ends with a slash.
+	QStringList LMMS_EXPORT uniqueDirs(const QStringList& dirs);
+	//! Return the path in the first folder that holds relativePath.
+	//! If no folder holds it, return the path in the first folder.
+	QString LMMS_EXPORT findInDirs(const QStringList& dirs, const QString& relativePath);
+	//! Make absolutePath relative to one of the folders, so that findInDirs
+	//! resolves it back to the same path. Return an empty string if that fails.
+	QString LMMS_EXPORT relativeToDirs(const QStringList& dirs, const QString& absolutePath);
+
 	//! Converts a UTF-8 encoded string to std::filesystem::path
 	LMMS_EXPORT auto stringToPath(std::string_view path) -> std::filesystem::path;
 

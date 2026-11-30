@@ -28,8 +28,9 @@
 #include <QLabel>
 
 #include "VstSubPluginFeatures.h"
-#include "ConfigManager.h"
 #include "Effect.h"
+#include "PathUtil.h"
+#include "lmmsconfig.h"
 
 namespace lmms
 {
@@ -56,33 +57,45 @@ void VstSubPluginFeatures::fillDescriptionWidget( QWidget * _parent,
 void VstSubPluginFeatures::listSubPluginKeys( const Plugin::Descriptor * _desc,
 														KeyList & _kl ) const
 {
-	auto dlls = new QStringList();
-	const QString path = QString("");
-	addPluginsFromDir(dlls, path );
+	QStringList dlls;
+	// Search each VST folder in order. A relative path that an earlier
+	// folder also holds is listed once, because it loads from that folder.
+	for (const QString& dir : PathUtil::vstDirs())
+	{
+		addPluginsFromDir(&dlls, dir, QString(""));
+	}
 	// TODO: eval m_type
-	for( QStringList::ConstIterator it = dlls->begin();
-							it != dlls->end(); ++it )
+	for( QStringList::ConstIterator it = dlls.begin();
+							it != dlls.end(); ++it )
 	{
 		EffectKey::AttributeMap am;
 		am["file"] = *it;
 		_kl.push_back( Key( _desc, QFileInfo( *it ).baseName(), am ) );
 	}
-	delete dlls;
 }
 
-void VstSubPluginFeatures::addPluginsFromDir( QStringList* filenames, QString path ) const
+void VstSubPluginFeatures::addPluginsFromDir( QStringList* filenames, const QString& baseDir, QString path ) const
 {
-	QStringList dirs = QDir ( ConfigManager::inst()->vstDir() + path ).
+	QStringList dirs = QDir ( baseDir + path ).
 				entryList( QStringList() << "*" ,
 						   QDir::Dirs, QDir::Name );
 	for( int i = 0; i < dirs.size(); i++ )
 	{
 		if( dirs.at( i )[0] != '.' )
 		{
-			addPluginsFromDir( filenames, path+QDir::separator() + dirs.at( i ) );
+#ifdef LMMS_BUILD_APPLE
+			// A .vst bundle is one plugin. Do not search in it.
+			if (dirs.at(i).endsWith(".vst", Qt::CaseInsensitive))
+			{
+				addPluginFile(filenames, path + QDir::separator() + dirs.at(i));
+				continue;
+			}
+#endif
+			addPluginsFromDir( filenames, baseDir, path+QDir::separator() + dirs.at( i ) );
 		}
 	}
-	QStringList dlls = QDir( ConfigManager::inst()->vstDir() + path ).
+#ifndef LMMS_BUILD_APPLE
+	QStringList dlls = QDir( baseDir + path ).
 				entryList( QStringList() << "*.dll"
 #ifdef LMMS_BUILD_LINUX
 										 << "*.so"
@@ -91,10 +104,15 @@ void VstSubPluginFeatures::addPluginsFromDir( QStringList* filenames, QString pa
 						QDir::Files, QDir::Name );
 	for( int i = 0; i < dlls.size(); i++ )
 	{
-		QString fName = path + QDir::separator() + dlls.at( i );
-		fName.remove( 0, 1 );
-		filenames->append( fName );
+		addPluginFile(filenames, path + QDir::separator() + dlls.at(i));
 	}
+#endif
+}
+
+void VstSubPluginFeatures::addPluginFile(QStringList* filenames, QString fName) const
+{
+	fName.remove( 0, 1 );
+	if (!filenames->contains(fName)) { filenames->append(fName); }
 }
 
 
