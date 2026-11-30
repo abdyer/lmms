@@ -63,6 +63,10 @@
 #	include <X11/Xlib.h>
 #endif
 
+#ifdef LMMS_BUILD_APPLE
+#	include <CoreFoundation/CoreFoundation.h>
+#endif
+
 namespace PE
 {
 // Utilities for reading PE file machine type
@@ -121,8 +125,94 @@ namespace lmms
 
 enum class ExecutableType
 {
-	Unknown, Win32, Win64, Linux64,
+	Unknown, Win32, Win64, Linux64, Mac64,
 };
+
+#ifdef LMMS_BUILD_APPLE
+namespace
+{
+
+//! The CFBundle architecture that this build of LMMS runs on.
+#if defined(__arm64__)
+constexpr int NativeBundleArchitecture = kCFBundleExecutableArchitectureARM64;
+#elif defined(__x86_64__)
+constexpr int NativeBundleArchitecture = kCFBundleExecutableArchitectureX86_64;
+#else
+#	error "Unsupported macOS architecture"
+#endif
+
+QString bundleArchitectureName(int architecture)
+{
+	switch (architecture)
+	{
+	case kCFBundleExecutableArchitectureARM64: return "arm64";
+	case kCFBundleExecutableArchitectureX86_64: return "x86_64";
+	case kCFBundleExecutableArchitectureI386: return "i386";
+	case kCFBundleExecutableArchitecturePPC: return "ppc";
+	case kCFBundleExecutableArchitecturePPC64: return "ppc64";
+	default: return "0x" + QString::number(architecture, 16);
+	}
+}
+
+//! Returns the CFBundle architectures of the executable in the bundle at \a path.
+//! Returns an empty list if the path is not a bundle or the bundle has no executable.
+QList<int> bundleArchitectures(const QString& path)
+{
+	QList<int> result;
+	const QByteArray encoded = QFile::encodeName(path);
+	const CFURLRef url = CFURLCreateFromFileSystemRepresentation(kCFAllocatorDefault,
+		reinterpret_cast<const UInt8*>(encoded.constData()), encoded.size(), true);
+	if (url == nullptr) { return result; }
+	const CFBundleRef bundle = CFBundleCreate(kCFAllocatorDefault, url);
+	CFRelease(url);
+	if (bundle == nullptr) { return result; }
+	const CFArrayRef architectures = CFBundleCopyExecutableArchitectures(bundle);
+	CFRelease(bundle);
+	if (architectures == nullptr) { return result; }
+	for (CFIndex i = 0; i < CFArrayGetCount(architectures); ++i)
+	{
+		int architecture = 0;
+		const auto number = static_cast<CFNumberRef>(CFArrayGetValueAtIndex(architectures, i));
+		if (CFNumberGetValue(number, kCFNumberIntType, &architecture)) { result << architecture; }
+	}
+	CFRelease(architectures);
+	return result;
+}
+
+//! Returns ExecutableType::Mac64 if \a path is a .vst bundle with code for the
+//! architecture that LMMS runs on. If not, it records the reason as an error
+//! and returns ExecutableType::Unknown.
+ExecutableType macPluginType(const QString& path)
+{
+	const QFileInfo info(path);
+	const QString name = info.fileName();
+	QString error;
+	if (!info.exists())
+	{
+		error = VstPlugin::tr("The VST plugin %1 could not be found.").arg(path);
+	}
+	else if (info.suffix().compare("vst", Qt::CaseInsensitive) != 0 || !info.isDir())
+	{
+		error = VstPlugin::tr("%1 is not a VST bundle (.vst).").arg(name);
+	}
+	else
+	{
+		const QList<int> architectures = bundleArchitectures(path);
+		if (architectures.contains(NativeBundleArchitecture)) { return ExecutableType::Mac64; }
+		QStringList names;
+		for (const int architecture : architectures) { names << bundleArchitectureName(architecture); }
+		error = architectures.isEmpty()
+			? VstPlugin::tr("The VST bundle %1 has no valid executable.").arg(name)
+			: VstPlugin::tr("The VST bundle %1 has no code for %2. It has code for: %3.")
+				.arg(name, bundleArchitectureName(NativeBundleArchitecture), names.join(", "));
+	}
+	qWarning().noquote() << error;
+	Engine::getSong()->collectError(error);
+	return ExecutableType::Unknown;
+}
+
+} // namespace
+#endif // LMMS_BUILD_APPLE
 
 VstPlugin::VstPlugin( const QString & _plugin ) :
 	m_plugin( PathUtil::toAbsolute(_plugin) ),
@@ -136,6 +226,9 @@ VstPlugin::VstPlugin( const QString & _plugin ) :
 	setSplittedChannels( true );
 
 	auto pluginType = ExecutableType::Unknown;
+#ifdef LMMS_BUILD_APPLE
+	pluginType = macPluginType(m_plugin);
+#else
 #ifdef LMMS_BUILD_LINUX
 	QFileInfo fi(m_plugin);
 	if (fi.suffix() == "so")
@@ -164,6 +257,7 @@ VstPlugin::VstPlugin( const QString & _plugin ) :
 			qCritical() << "Error while determining PE file's machine type: " << e.what();
 		}
 	}
+#endif // LMMS_BUILD_APPLE
 
 	switch(pluginType)
 	{
@@ -176,6 +270,11 @@ VstPlugin::VstPlugin( const QString & _plugin ) :
 #ifdef LMMS_BUILD_LINUX
 	case ExecutableType::Linux64:
 		tryLoad( NATIVE_LINUX_REMOTE_VST_PLUGIN_FILEPATH_64 ); // Default: NativeLinuxRemoteVstPlugin32
+		break;
+#endif
+#ifdef LMMS_BUILD_APPLE
+	case ExecutableType::Mac64:
+		tryLoad(NATIVE_MAC_REMOTE_VST_PLUGIN_FILEPATH_64); // Default: NativeMacRemoteVstPlugin64
 		break;
 #endif
 	default:
