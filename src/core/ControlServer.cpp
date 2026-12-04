@@ -24,6 +24,8 @@
 
 #include "ControlServer.h"
 
+#include <algorithm>
+
 #include <QApplication>
 #include <QCoreApplication>
 #include <QDir>
@@ -38,13 +40,11 @@
 #include <QSaveFile>
 #include <QTimer>
 
-#include <algorithm>
-
 #include "ControlApi.h"
 #include "Engine.h"
 #include "lmmsconfig.h"
-#include "Song.h"
 #include "lmmsversion.h"
+#include "Song.h"
 
 #ifndef LMMS_BUILD_WIN32
 #include <sys/socket.h>
@@ -71,7 +71,7 @@ bool equalInConstantTime(const QByteArray& a, const QByteArray& b)
 {
 	if (a.size() != b.size()) { return false; }
 	auto diff = 0;
-	for (qsizetype i = 0; i < a.size(); ++i) { diff |= a[i] ^ b[i]; }
+	for (auto i = decltype(a.size()){0}; i < a.size(); ++i) { diff |= a[i] ^ b[i]; }
 	return diff == 0;
 }
 
@@ -110,10 +110,10 @@ struct ControlServer::Connection
 	bool closing = false;
 };
 
-ControlServer::ControlServer(Options options, QObject* parent) :
-	QObject(parent),
-	m_options(std::move(options)),
-	m_api(std::make_unique<ControlApi>())
+ControlServer::ControlServer(Options options, QObject* parent)
+	: QObject{parent}
+	, m_options{std::move(options)}
+	, m_api{std::make_unique<ControlApi>()}
 {
 	m_folder = m_options.runtimeFolder.isEmpty() ? defaultRuntimeFolder() : m_options.runtimeFolder;
 }
@@ -237,7 +237,7 @@ QString ControlServer::defaultRuntimeFolder()
 #else
 	const auto runtime = qEnvironmentVariable("XDG_RUNTIME_DIR");
 	if (!runtime.isEmpty()) { return runtime + "/lmms"; }
-	return QDir::tempPath() + QString("/lmms-%1").arg(getuid());
+	return QDir::tempPath() + QString("/lmms-%1").arg(geteuid());
 #endif
 }
 

@@ -159,6 +159,15 @@ void printVersion( char *executableName )
 
 void printHelp()
 {
+#ifdef LMMS_HAVE_CONTROL_SOCKET
+	const char* controlSocketHelp =
+		"      --control-socket[=<name>]  Open the local control socket for this run.\n"
+		"          <name> is 1 to 32 characters from A-Z, a-z, 0-9, _ and -.\n"
+		"          Default: control\n";
+#else
+	const char* controlSocketHelp = "";
+#endif
+
 	printf( "LMMS %s\n"
 		"Copyright (c) %s\n\n"
 		"Usage: lmms [global options...] [<action> [action parameters...]]\n\n"
@@ -186,9 +195,7 @@ void printHelp()
 		"          geometry is <xsizexysize+xoffset+yoffsety>.\n"
 		"      --import <in> [-e]         Import MIDI or Hydrogen file <in>.\n"
 		"          If -e is specified lmms exits after importing the file.\n"
-		"      --control-socket[=<name>]  Open the local control socket for this run.\n"
-		"          <name> is 1 to 32 characters from A-Z, a-z, 0-9, _ and -.\n"
-		"          Default: control\n"
+		"%s"
 		"\nOptions for \"render\" and \"rendertracks\":\n"
 		"  -a, --float                    Use 32bit float bit depth\n"
 		"  -b, --bitrate <bitrate>        Specify output bitrate in KBit/s\n"
@@ -212,7 +219,7 @@ void printHelp()
 		"          Range: 44100 (default) to 192000\n"
 		"          Possible values: 1, 2, 4, 8\n"
 		"          Default: 2\n\n",
-		LMMS_VERSION, LMMS_PROJECT_COPYRIGHT );
+		LMMS_VERSION, LMMS_PROJECT_COPYRIGHT, controlSocketHelp);
 }
 
 
@@ -259,9 +266,9 @@ int main( int argc, char * * argv )
 	bool allowRoot = false;
 	bool renderLoop = false;
 	bool renderTracks = false;
-	bool commandLineAction = false;
+	[[maybe_unused]] bool commandLineAction = false; // Not read when WANT_CONTROL_SOCKET is OFF
 	bool controlSocketFlag = false;
-	bool controlSocketNamed = false;
+	[[maybe_unused]] bool controlSocketNamed = false; // Not read when WANT_CONTROL_SOCKET is OFF
 	QString controlSocketName;
 	QString fileToLoad, fileToImport, renderOut, profilerOutputFile, configFile;
 

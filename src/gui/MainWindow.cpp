@@ -1307,7 +1307,7 @@ void MainWindow::startControlServer(const QString& name)
 		embed::getIconPixmap("setup_general", 24, 24), 4000);
 	m_controlServer = std::move(server);
 }
-#endif
+#endif // LMMS_HAVE_CONTROL_SOCKET
 
 
 

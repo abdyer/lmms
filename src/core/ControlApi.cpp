@@ -34,15 +34,15 @@
 #include <optional>
 #include <vector>
 
+#include <QDebug>
 #include <QDir>
 #include <QFileInfo>
-#include <QDebug>
 #include <QJsonArray>
-#include <QSet>
 #include <QRandomGenerator>
+#include <QSet>
 
-#include "AutomatableModel.h"
 #include "AudioEngine.h"
+#include "AutomatableModel.h"
 #include "AutomationClip.h"
 #include "Clip.h"
 #include "ComboBoxModel.h"
@@ -98,8 +98,8 @@ double cleanFloat(float value)
 class Params
 {
 public:
-	Params(const QJsonObject& params, QStringList allowed) :
-		m_params(params)
+	Params(const QJsonObject& params, QStringList allowed)
+		: m_params{params}
 	{
 		for (auto it = params.begin(); it != params.end(); ++it)
 		{
@@ -246,14 +246,14 @@ std::vector<Track*> songTracks()
 	{
 		switch (track->type())
 		{
-		case Track::Type::Instrument:
-		case Track::Type::Pattern:
-		case Track::Type::Sample:
-		case Track::Type::Automation:
-			out.push_back(track);
-			break;
-		default:
-			break;
+			case Track::Type::Instrument:
+			case Track::Type::Pattern:
+			case Track::Type::Sample:
+			case Track::Type::Automation:
+				out.push_back(track);
+				break;
+			default:
+				break;
 		}
 	}
 	return out;
@@ -263,11 +263,11 @@ QString trackType(const Track* track)
 {
 	switch (track->type())
 	{
-	case Track::Type::Instrument: return "instrument";
-	case Track::Type::Pattern: return "pattern";
-	case Track::Type::Sample: return "sample";
-	case Track::Type::Automation: return "automation";
-	default: return "other";
+		case Track::Type::Instrument: return "instrument";
+		case Track::Type::Pattern: return "pattern";
+		case Track::Type::Sample: return "sample";
+		case Track::Type::Automation: return "automation";
+		default: return "other";
 	}
 }
 
@@ -423,8 +423,11 @@ struct Target
 class Resolver
 {
 public:
-	Resolver(const QString& gen, const Addressing& addressing) :
-		m_gen(gen), m_addressing(addressing) {}
+	Resolver(const QString& gen, const Addressing& addressing)
+		: m_gen{gen}
+		, m_addressing{addressing}
+	{
+	}
 
 	Target resolve(const QString& param, const QString& address) const
 	{
@@ -765,11 +768,11 @@ QString playModeName(Song::PlayMode mode)
 {
 	switch (mode)
 	{
-	case Song::PlayMode::Song: return "song";
-	case Song::PlayMode::Pattern: return "pattern";
-	case Song::PlayMode::MidiClip: return "clip";
-	case Song::PlayMode::AutomationClip: return "automation";
-	default: return "none";
+		case Song::PlayMode::Song: return "song";
+		case Song::PlayMode::Pattern: return "pattern";
+		case Song::PlayMode::MidiClip: return "clip";
+		case Song::PlayMode::AutomationClip: return "automation";
+		default: return "none";
 	}
 }
 
@@ -1522,6 +1525,14 @@ QString saveTarget(const Params& params, const QString& currentFile)
 		{
 			raise(ControlError::NotAllowed, "The project has no file yet. Give a 'path'.", {{"reason", "no_file"}});
 		}
+		// LMMS adds an extension to other names (song.xml becomes song.xml.mmpz),
+		// and the checks would then look at the wrong file
+		const auto suffix = QFileInfo(currentFile).suffix();
+		if (suffix != "mmp" && suffix != "mmpz")
+		{
+			raise(ControlError::NotAllowed, "The project file does not end in .mmp or .mmpz. Give a 'path'.",
+				{{"reason", "bad_extension"}, {"valid", QJsonArray{"mmp", "mmpz"}}, {"file", currentFile}});
+		}
 		return currentFile;
 	}
 
@@ -1619,8 +1630,8 @@ const std::map<QString, Method>& methodTable()
 
 } // namespace
 
-ControlApi::ControlApi(QObject* parent) :
-	QObject(parent)
+ControlApi::ControlApi(QObject* parent)
+	: QObject{parent}
 {
 	newGen();
 	connect(Engine::getSong(), &Song::projectCleared, this, &ControlApi::newGen);

@@ -32,10 +32,10 @@
 #include "AutomatableModel.h"
 #include "ConfigManager.h"
 #include "ControlApi.h"
-#include "Instrument.h"
-#include "lmmsconfig.h"
 #include "Engine.h"
+#include "Instrument.h"
 #include "InstrumentTrack.h"
+#include "lmmsconfig.h"
 #include "MidiClip.h"
 #include "Note.h"
 #include "ProjectJournal.h"
@@ -1152,6 +1152,33 @@ private slots:
 		const auto error = fail("save_project");
 		QCOMPARE(error.code, int{ControlError::NotAllowed});
 		QCOMPARE(error.data["reason"].toString(), QString("no_file"));
+	}
+
+	void saveProjectToCurrentFileChecksItsExtension_data()
+	{
+		QTest::addColumn<QString>("name");
+		QTest::newRow("other extension") << "song.xml";
+		QTest::newRow("template") << "song.mpt";
+	}
+
+	void saveProjectToCurrentFileChecksItsExtension()
+	{
+		QFETCH(QString, name);
+		newProjectWithNoFile();
+		QTemporaryDir dir;
+		const auto saved = dir.filePath("saved.mmp");
+		ok("save_project", {{"path", saved}});
+		const auto current = dir.filePath(name);
+		QVERIFY(QFile::rename(saved, current));
+		Engine::getSong()->loadProject(current);
+		QCOMPARE(Engine::getSong()->projectFileName(), current);
+
+		// LMMS would add .mmpz to song.xml and write a file that no check looked at
+		const auto error = fail("save_project");
+		QCOMPARE(error.code, int{ControlError::NotAllowed});
+		QCOMPARE(error.data["reason"].toString(), QString("bad_extension"));
+		QCOMPARE(error.data["file"].toString(), current);
+		QCOMPARE(QDir(dir.path()).entryList(QDir::Files), QStringList{name});
 	}
 
 	void saveProjectNeedsOverwriteForAnotherFile()

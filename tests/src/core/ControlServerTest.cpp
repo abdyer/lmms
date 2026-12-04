@@ -32,16 +32,18 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QLocalSocket>
+#include <QProcess>
 #include <QRegularExpression>
+#include <QSysInfo>
 #include <QTemporaryDir>
 #include <QtTest>
 
 #include "ControlApi.h"
 #include "ControlServer.h"
 #include "Engine.h"
+#include "lmmsconfig.h"
 #include "Song.h"
 #include "Track.h"
-#include "lmmsconfig.h"
 
 #ifndef LMMS_BUILD_WIN32
 #include <sys/stat.h>
@@ -292,6 +294,21 @@ private slots:
 		QVERIFY(jsonFile.open(QIODevice::WriteOnly));
 		jsonFile.write("{\"token\": \"old\"}\n");
 		jsonFile.close();
+
+		// A lock file of a process that does not run now, as a crash leaves it
+		auto process = QProcess{};
+#ifdef LMMS_BUILD_WIN32
+		process.start("cmd", QStringList{"/c", "exit"});
+#else
+		process.start("true", QStringList{});
+#endif
+		QVERIFY(process.waitForStarted());
+		const auto deadPid = process.processId();
+		QVERIFY(process.waitForFinished());
+		auto lockFile = QFile{folder() + "/test.lock"};
+		QVERIFY(lockFile.open(QIODevice::WriteOnly));
+		lockFile.write(QString("%1\nlmms\n%2\n").arg(deadPid).arg(QSysInfo::machineHostName()).toUtf8());
+		lockFile.close();
 
 		auto server = startServer();
 		QVERIFY(server->isListening());
