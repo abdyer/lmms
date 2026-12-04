@@ -15,7 +15,10 @@ set(LMMS_TESTS
 )
 
 if(LMMS_HAVE_CONTROL_SOCKET)
-	list(APPEND LMMS_TESTS src/core/ControlApiTest.cpp)
+	list(APPEND LMMS_TESTS
+		src/core/ControlApiTest.cpp
+		src/core/ControlServerTest.cpp
+	)
 endif()
 
 foreach(LMMS_TEST_SRC IN LISTS LMMS_TESTS)
