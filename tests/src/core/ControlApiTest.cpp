@@ -489,6 +489,28 @@ private slots:
 		QCOMPARE(byHandle[0].toObject()["path"], osc1["path"]);
 	}
 
+	void listParamsOfTrackWithDefaultName()
+	{
+		// A new track has the name of its plugin. The MIDI port group must not
+		// take the track name, because then two groups have the same path.
+		auto* track = addInstrumentTrack("TripleOscillator");
+		if (!hasTripleOscillator(track)) { QSKIP("TripleOscillator cannot load in this test executable"); }
+		const auto groups = ok("list_params", {{"target", "tracks/\"TripleOscillator\""}})["groups"].toArray();
+		auto oscGroups = 0;
+		for (const auto& group : groups) { oscGroups += group.toObject()["name"] == "TripleOscillator" ? 1 : 0; }
+		QCOMPARE(oscGroups, 1);
+
+		const auto osc = ok("list_params", {{"target", "tracks/\"TripleOscillator\"/knobs/\"TripleOscillator\""}});
+		QVERIFY(!findByName(osc["knobs"].toArray(), "Osc 1 volume").isEmpty());
+
+		const auto midi = ok("list_params", {{"target", "tracks/\"TripleOscillator\"/knobs/\"MIDI\""}});
+		QVERIFY(!findByName(midi["knobs"].toArray(), "Input channel").isEmpty());
+
+		// The MIDI path stays the same when the track is renamed
+		track->setName("Lead");
+		ok("list_params", {{"target", "tracks/\"Lead\"/knobs/\"MIDI\"/\"Input channel\""}});
+	}
+
 	void listParamsSubPathNotFound()
 	{
 		auto* track = addInstrumentTrack("Bass");

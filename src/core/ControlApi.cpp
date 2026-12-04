@@ -50,6 +50,7 @@
 #include "Instrument.h"
 #include "InstrumentTrack.h"
 #include "MidiClip.h"
+#include "MidiPort.h"
 #include "Note.h"
 #include "panning.h"
 #include "PatternClip.h"
@@ -329,7 +330,10 @@ void addKnobNodes(QObject* object, KnobNode& parent)
 		if (knob || (model && !model->displayName().isEmpty()))
 		{
 			auto node = std::make_unique<KnobNode>();
-			node->name = model->displayName();
+			// The MIDI port has the name of its track. A new track has the name of its
+			// plugin, so that name can be the same as the name of the instrument group.
+			// A fixed name keeps the paths different, also after a rename of the track.
+			node->name = qobject_cast<MidiPort*>(child) ? QStringLiteral("MIDI") : model->displayName();
 			node->knob = knob;
 			target = node.get();
 			parent.children.push_back(std::move(node));
