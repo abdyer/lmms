@@ -26,3 +26,6 @@ WS2_32.dll
 RPCRT4.dll
 dsound.dll
 SETUPAPI.dll
+CRYPT32.dll
+DNSAPI.dll
+IPHLPAPI.DLL
