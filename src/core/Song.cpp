@@ -927,6 +927,8 @@ void Song::clearProject()
 	Engine::projectJournal()->clearJournal();
 
 	Engine::projectJournal()->setJournalling( true );
+
+	emit projectCleared();
 }
 
 

@@ -1,5 +1,13 @@
+set(CONTROL_SOCKET_SRCS)
+if(LMMS_HAVE_CONTROL_SOCKET)
+	set(CONTROL_SOCKET_SRCS
+		core/ControlApi.cpp
+	)
+endif()
+
 set(LMMS_SRCS
 	${LMMS_SRCS}
+	${CONTROL_SOCKET_SRCS}
 
 	core/AudioBuffer.cpp
 	core/AudioBusHandle.cpp

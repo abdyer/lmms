@@ -469,6 +469,8 @@ private:
 
 signals:
 	void projectLoaded();
+	//! Emitted when clearProject() has removed every object of the old project
+	void projectCleared();
 	void playbackStateChanged();
 	void playbackPositionJumped();
 	void lengthChanged( int bars );

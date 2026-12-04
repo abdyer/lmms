@@ -14,6 +14,10 @@ set(LMMS_TESTS
 	src/tracks/AutomationTrackTest.cpp
 )
 
+if(LMMS_HAVE_CONTROL_SOCKET)
+	list(APPEND LMMS_TESTS src/core/ControlApiTest.cpp)
+endif()
+
 foreach(LMMS_TEST_SRC IN LISTS LMMS_TESTS)
 	# TODO CMake 3.20: Use cmake_path
 	get_filename_component(LMMS_TEST_NAME ${LMMS_TEST_SRC} NAME_WE)
@@ -33,3 +37,13 @@ foreach(LMMS_TEST_SRC IN LISTS LMMS_TESTS)
 	target_compile_features(${LMMS_TEST_NAME} PRIVATE cxx_std_20)
 	target_compile_definitions(${LMMS_TEST_NAME} PRIVATE LMMS_TESTING)
 endforeach()
+
+if(LMMS_HAVE_CONTROL_SOCKET)
+	# ControlApiTest loads the real TripleOscillator plugin from the build tree.
+	# The plugin finds the LMMS symbols in the test executable.
+	add_dependencies(ControlApiTest tripleoscillator)
+	set_target_properties(ControlApiTest PROPERTIES ENABLE_EXPORTS ON)
+	set_tests_properties(ControlApiTest PROPERTIES
+		ENVIRONMENT "LMMS_PLUGIN_DIR=${CMAKE_BINARY_DIR}/plugins"
+	)
+endif()

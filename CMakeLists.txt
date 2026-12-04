@@ -117,6 +117,7 @@ OPTION(BUNDLE_QT_TRANSLATIONS	"Install Qt translation files for LMMS" OFF)
 option(WANT_DEBUG_CPACK "Show detailed logs for packaging commands" OFF)
 option(WANT_CPACK_TARBALL "Request CPack to create a tarball instead of an installer" OFF)
 option(WANT_QT6 "Build with experimental Qt6 support" OFF)
+option(WANT_CONTROL_SOCKET "Include the local control socket" ON)
 
 
 # Set the target microarchitecture
@@ -284,6 +285,19 @@ endif()
 find_package(Qt${QT_VERSION_MAJOR} ${LMMS_QT_MIN_VERSION} COMPONENTS Core Gui Widgets Xml Svg REQUIRED)
 find_package(Qt${QT_VERSION_MAJOR} COMPONENTS LinguistTools QUIET)
 
+# Qt Network is used only by the local control socket
+if(WANT_CONTROL_SOCKET)
+	find_package(Qt${QT_VERSION_MAJOR} COMPONENTS Network QUIET)
+	if(Qt${QT_VERSION_MAJOR}Network_FOUND)
+		set(LMMS_HAVE_CONTROL_SOCKET TRUE)
+		set(STATUS_CONTROL_SOCKET "OK")
+	else()
+		set(STATUS_CONTROL_SOCKET "not found, please install the Qt Network module")
+	endif()
+else()
+	set(STATUS_CONTROL_SOCKET "not built as requested")
+endif()
+
 message(STATUS "Using Qt version: ${Qt${QT_VERSION_MAJOR}_VERSION}")
 
 include_directories(SYSTEM
@@ -300,6 +314,10 @@ set(QT_LIBRARIES
 	Qt${QT_VERSION_MAJOR}::Xml
 	Qt${QT_VERSION_MAJOR}::Svg
 )
+
+if(LMMS_HAVE_CONTROL_SOCKET)
+	list(APPEND QT_LIBRARIES Qt${QT_VERSION_MAJOR}::Network)
+endif()
 
 IF(LMMS_BUILD_LINUX AND WANT_VST AND NOT WANT_QT6)
     FIND_PACKAGE(Qt5 COMPONENTS X11Extras REQUIRED)
@@ -723,6 +741,9 @@ FILE(REMOVE include/lmmsconfig.h)
 
 FILE(GLOB LMMS_INCLUDES "${CMAKE_SOURCE_DIR}/include/*.h")
 LIST(SORT LMMS_INCLUDES)
+if(NOT LMMS_HAVE_CONTROL_SOCKET)
+	list(FILTER LMMS_INCLUDES EXCLUDE REGEX "/include/Control(Api|Server)\\.h$")
+endif()
 
 # Get list of all committers from git history, ordered by number of commits.
 # The CONTRIBUTORS file is used by AboutDialog. This information can be provided
@@ -897,6 +918,12 @@ MESSAGE(
 "* JACK                        : ${STATUS_JACK}\n"
 "* WinMM                       : ${STATUS_WINMM}\n"
 "* AppleMidi                   : ${STATUS_APPLEMIDI}\n"
+)
+
+MESSAGE(
+"Remote control\n"
+"--------------\n"
+"* Local control socket        : ${STATUS_CONTROL_SOCKET}\n"
 )
 
 MESSAGE(
