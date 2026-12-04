@@ -118,6 +118,8 @@ SetupDialog::SetupDialog(ConfigTab tab_to_open) :
 			"app", "disablebackup").toInt()),
 	m_openLastProject(ConfigManager::inst()->value(
 			"app", "openlastproject").toInt()),
+	m_controlSocket(ConfigManager::inst()->value(
+			"app", "controlsocket").toInt()),
 	m_detachBehavior{ConfigManager::inst()->value("ui", "detachbehavior", "show")},
 	m_loopMarkerMode{ConfigManager::inst()->value("app", "loopmarkermode", "dual")},
 	m_autoScroll(ConfigManager::inst()->value("ui", "autoscroll", "stepped")),
@@ -310,6 +312,21 @@ SetupDialog::SetupDialog(ConfigTab tab_to_open) :
 		m_openLastProject, SLOT(toggleOpenLastProject(bool)), false);
 
 	generalControlsLayout->addWidget(projectsGroupBox);
+
+#ifdef LMMS_HAVE_CONTROL_SOCKET
+	generalControlsLayout->addSpacing(10);
+
+	// Control socket group
+	QGroupBox* controlSocketGroupBox = new QGroupBox(tr("Control socket"), generalControls);
+	QVBoxLayout* controlSocketGroupLayout = new QVBoxLayout(controlSocketGroupBox);
+
+	QCheckBox* controlSocketCheckBox = addCheckBox(tr("Let local programs control LMMS"), controlSocketGroupBox,
+		controlSocketGroupLayout, m_controlSocket, SLOT(toggleControlSocket(bool)), true);
+	controlSocketCheckBox->setToolTip(tr("Opens a local control socket after start-up. Programs that run "
+		"as your user can then read and change the open project."));
+
+	generalControlsLayout->addWidget(controlSocketGroupBox);
+#endif
 
 	generalControlsLayout->addSpacing(10);
 
@@ -991,6 +1008,8 @@ void SetupDialog::accept()
 					QString::number(!m_disableBackup));
 	ConfigManager::inst()->setValue("app", "openlastproject",
 					QString::number(m_openLastProject));
+	ConfigManager::inst()->setValue("app", "controlsocket",
+					QString::number(m_controlSocket));
 	ConfigManager::inst()->setValue("ui", "detachbehavior", m_detachBehavior);
 	ConfigManager::inst()->setValue("app", "loopmarkermode", m_loopMarkerMode);
 	ConfigManager::inst()->setValue("app", "language", m_lang);
@@ -1129,6 +1148,12 @@ void SetupDialog::toggleDisableBackup(bool enabled)
 void SetupDialog::toggleOpenLastProject(bool enabled)
 {
 	m_openLastProject = enabled;
+}
+
+
+void SetupDialog::toggleControlSocket(bool enabled)
+{
+	m_controlSocket = enabled;
 }
 
 

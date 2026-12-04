@@ -85,6 +85,7 @@ private slots:
 	void toggleMMPZ(bool enabled);
 	void toggleDisableBackup(bool enabled);
 	void toggleOpenLastProject(bool enabled);
+	void toggleControlSocket(bool enabled);
 	void detachBehaviorChanged();
 	void loopMarkerModeChanged();
 	void setLanguage(int lang);
@@ -149,6 +150,7 @@ private:
 	bool m_MMPZ;
 	bool m_disableBackup;
 	bool m_openLastProject;
+	bool m_controlSocket;
 	QString m_detachBehavior;
 	QComboBox* m_detachBehaviorComboBox;
 	QString m_loopMarkerMode;

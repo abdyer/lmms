@@ -70,6 +70,9 @@
 #include "ProjectRenderer.h"
 #include "RenderManager.h"
 #include "Song.h"
+#ifdef LMMS_HAVE_CONTROL_SOCKET
+#include "ControlServer.h"
+#endif
 
 #ifdef LMMS_DEBUG_FPE
 #include <fenv.h> // For feenableexcept
@@ -183,6 +186,9 @@ void printHelp()
 		"          geometry is <xsizexysize+xoffset+yoffsety>.\n"
 		"      --import <in> [-e]         Import MIDI or Hydrogen file <in>.\n"
 		"          If -e is specified lmms exits after importing the file.\n"
+		"      --control-socket[=<name>]  Open the local control socket for this run.\n"
+		"          <name> is 1 to 32 characters from A-Z, a-z, 0-9, _ and -.\n"
+		"          Default: control\n"
 		"\nOptions for \"render\" and \"rendertracks\":\n"
 		"  -a, --float                    Use 32bit float bit depth\n"
 		"  -b, --bitrate <bitrate>        Specify output bitrate in KBit/s\n"
@@ -253,6 +259,10 @@ int main( int argc, char * * argv )
 	bool allowRoot = false;
 	bool renderLoop = false;
 	bool renderTracks = false;
+	bool commandLineAction = false;
+	bool controlSocketFlag = false;
+	bool controlSocketNamed = false;
+	QString controlSocketName;
 	QString fileToLoad, fileToImport, renderOut, profilerOutputFile, configFile;
 
 	// first of two command-line parsing stages
@@ -282,6 +292,17 @@ int main( int argc, char * * argv )
 		else if (arg == "--allowroot")
 		{
 			allowRoot = true;
+		}
+		else if (arg == "dump" || arg == "--dump" || arg == "-d" || arg == "compress" || arg == "--compress"
+			|| arg == "upgrade" || arg == "--upgrade" || arg == "-u" || arg == "makebundle")
+		{
+			commandLineAction = true;
+		}
+		else if (arg == "--control-socket" || arg.startsWith("--control-socket="))
+		{
+			controlSocketFlag = true;
+			controlSocketNamed = arg != "--control-socket";
+			controlSocketName = arg.section('=', 1);
 		}
 		else if (arg == "--geometry" || arg == "-geometry")
 		{
@@ -368,6 +389,27 @@ int main( int argc, char * * argv )
 	QCoreApplication * app = coreOnly ?
 			new QCoreApplication( argc, argv ) :
 					new gui::MainApplication(argc, argv);
+
+	if (controlSocketFlag)
+	{
+#ifdef LMMS_HAVE_CONTROL_SOCKET
+		if (controlSocketNamed && !ControlServer::isValidName(controlSocketName))
+		{
+			return usageError(QString("Invalid control socket name \"%1\": use 1 to 32 characters "
+				"from A-Z, a-z, 0-9, _ and -").arg(controlSocketName));
+		}
+		if (coreOnly || commandLineAction)
+		{
+			fprintf(stderr, "Option \"--control-socket\" has no effect here: "
+				"the control socket opens only in GUI mode.\n");
+			controlSocketFlag = false;
+		}
+#else
+		fprintf(stderr, "Option \"--control-socket\" will be ignored: "
+			"this LMMS is not built with control socket support.\n");
+		controlSocketFlag = false;
+#endif
+	}
 
 	OutputSettings os(44100, 160, OutputSettings::BitDepth::Depth16Bit, OutputSettings::StereoMode::JointStereo);
 	ProjectRenderer::ExportFileFormat eff = ProjectRenderer::ExportFileFormat::Wave;
@@ -625,6 +667,10 @@ int main( int argc, char * * argv )
 				exitAfterImport = true;
 				++i;
 			}
+		}
+		else if (arg == "--control-socket" || arg.startsWith("--control-socket="))
+		{
+			// Processed earlier
 		}
 		else if( arg == "--profile" || arg == "-p" )
 		{
@@ -902,6 +948,17 @@ int main( int argc, char * * argv )
 		{
 			Engine::getSong()->createNewProject();
 		}
+
+#ifdef LMMS_HAVE_CONTROL_SOCKET
+		// The first project has loaded (a template, a file or a recovery
+		// file), so clients never see a project that is still loading
+		if (controlSocketFlag || ConfigManager::inst()->value("app", "controlsocket").toInt())
+		{
+			// The checkbox always uses the default name
+			getGUI()->mainWindow()->startControlServer(controlSocketFlag && controlSocketNamed
+				? controlSocketName : ControlServer::Options{}.name);
+		}
+#endif
 
 		// Finally we start the auto save timer and also trigger the
 		// autosave one time as recover.mmp is a signal to possible other

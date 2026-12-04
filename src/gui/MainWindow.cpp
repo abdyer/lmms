@@ -38,6 +38,10 @@
 #include "AboutDialog.h"
 #include "AutomationEditor.h"
 #include "ControllerRackView.h"
+#ifdef LMMS_HAVE_CONTROL_SOCKET
+#include "ControlApi.h"
+#include "ControlServer.h"
+#endif
 #include "DeprecationHelper.h"
 #include "embed.h"
 #include "Engine.h"
@@ -244,6 +248,12 @@ MainWindow::MainWindow() :
 
 MainWindow::~MainWindow()
 {
+#ifdef LMMS_HAVE_CONTROL_SOCKET
+	// Close the control socket first: its methods and its track view hook use
+	// the Song Editor and the song, which are deleted below
+	m_controlServer.reset();
+#endif
+
 	for( PluginView *view : m_tools )
 	{
 		delete view->model();
@@ -1252,6 +1262,52 @@ void MainWindow::closeEvent( QCloseEvent * _ce )
 		_ce->ignore();
 	}
 }
+
+
+
+
+#ifdef LMMS_HAVE_CONTROL_SOCKET
+void MainWindow::startControlServer(const QString& name)
+{
+	if (m_controlServer) { return; }
+
+	auto server = std::make_unique<ControlServer>(ControlServer::Options{name});
+
+	// remove_track and a failed add_instrument_track call this hook before
+	// the core deletes the track. Delete the view first, as
+	// TrackContainerView::deleteTrackView does: ~InstrumentTrackView reads
+	// its track.
+	server->api().setTrackViewRemover([](Track* track) {
+		SongEditor* editor = getGUI()->songEditor()->m_editor;
+		const auto views = editor->trackViews();
+		for (TrackView* view : views)
+		{
+			if (view->getTrack() == track)
+			{
+				editor->removeTrackView(view);
+				delete view;
+				return;
+			}
+		}
+	});
+
+	if (!server->listen())
+	{
+		const QString reason = server->errorString();
+		qWarning().noquote() << "Control socket did not start:" << reason;
+		TextFloat::displayMessage(tr("Control socket did not start"), reason,
+			embed::getIconPixmap("error"), 8000);
+		return;
+	}
+
+	qInfo().noquote() << "Control socket:" << server->socketAddress();
+	qInfo().noquote() << "Control socket connection file:" << server->connectionFilePath();
+	TextFloat::displayMessage(tr("Control socket on"),
+		tr("Local programs can now control LMMS through %1").arg(server->socketAddress()),
+		embed::getIconPixmap("setup_general", 24, 24), 4000);
+	m_controlServer = std::move(server);
+}
+#endif
 
 
 

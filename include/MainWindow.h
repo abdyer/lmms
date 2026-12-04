@@ -31,7 +31,10 @@
 #include <QMainWindow>
 #include <QMdiArea>
 
+#include <memory>
+
 #include "ConfigManager.h"
+#include "lmmsconfig.h"
 
 class QAction;
 class QDomElement;
@@ -39,6 +42,10 @@ class QGridLayout;
 
 namespace lmms
 {
+
+#ifdef LMMS_HAVE_CONTROL_SOCKET
+class ControlServer;
+#endif
 
 namespace gui
 {
@@ -129,6 +136,13 @@ public:
 	}
 
 	void sessionCleanup();
+
+#ifdef LMMS_HAVE_CONTROL_SOCKET
+	//! Starts the local control socket with the name \p name. Call it after
+	//! the first project has loaded. The main window owns the server and
+	//! closes it before the engine is destroyed.
+	void startControlServer(const QString& name);
+#endif
 
 	void clearKeyModifiers();
 
@@ -249,6 +263,10 @@ private:
 	SessionState m_session;
 	
 	bool maximized;
+
+#ifdef LMMS_HAVE_CONTROL_SOCKET
+	std::unique_ptr<ControlServer> m_controlServer;
+#endif
 
 private slots:
 	void browseHelp();
