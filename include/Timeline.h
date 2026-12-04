@@ -92,6 +92,7 @@ public:
 
 signals:
 	void loopEnabledChanged(bool enabled);
+	void loopPointsChanged();
 	void stopBehaviourChanged(lmms::Timeline::StopBehaviour behaviour);
 	void positionChanged();
 	void positionJumped();

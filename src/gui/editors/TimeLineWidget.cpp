@@ -97,6 +97,7 @@ void TimeLineWidget::addToolButtons( QToolBar * _tool_bar )
 	connect(loopPoints, &NStateButton::changedState, m_timeline, &Timeline::setLoopEnabled);
 	connect(m_timeline, &Timeline::loopEnabledChanged, loopPoints, &NStateButton::changeState);
 	connect(m_timeline, &Timeline::loopEnabledChanged, this, static_cast<void (QWidget::*)()>(&QWidget::update));
+	connect(m_timeline, &Timeline::loopPointsChanged, this, static_cast<void (QWidget::*)()>(&QWidget::update));
 	loopPoints->changeState(static_cast<int>(m_timeline->loopEnabled()));
 
 	auto behaviourAtStop = new NStateButton(_tool_bar);

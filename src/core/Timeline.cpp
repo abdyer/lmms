@@ -32,17 +32,22 @@ namespace lmms {
 
 void Timeline::setLoopBegin(TimePos begin)
 {
-	std::tie(m_loopBegin, m_loopEnd) = std::minmax(begin, TimePos{m_loopEnd});
+	setLoopPoints(begin, m_loopEnd);
 }
 
 void Timeline::setLoopEnd(TimePos end)
 {
-	std::tie(m_loopBegin, m_loopEnd) = std::minmax(TimePos{m_loopBegin}, end);
+	setLoopPoints(m_loopBegin, end);
 }
 
 void Timeline::setLoopPoints(TimePos begin, TimePos end)
 {
-	std::tie(m_loopBegin, m_loopEnd) = std::minmax(begin, end);
+	const auto [newBegin, newEnd] = std::minmax(begin, end);
+	if (newBegin.getTicks() == m_loopBegin.getTicks() && newEnd.getTicks() == m_loopEnd.getTicks()) { return; }
+
+	m_loopBegin = newBegin;
+	m_loopEnd = newEnd;
+	emit loopPointsChanged();
 }
 
 void Timeline::setLoopEnabled(bool enabled)
