@@ -25,6 +25,8 @@
 #include "ControlApi.h"
 
 #include <algorithm>
+#include <climits>
+#include <cmath>
 #include <exception>
 #include <functional>
 #include <map>
@@ -33,9 +35,11 @@
 #include <vector>
 
 #include <QJsonArray>
+#include <QSet>
 #include <QRandomGenerator>
 
 #include "AutomatableModel.h"
+#include "AudioEngine.h"
 #include "AutomationClip.h"
 #include "Clip.h"
 #include "ComboBoxModel.h"
@@ -44,12 +48,14 @@
 #include "InstrumentTrack.h"
 #include "MidiClip.h"
 #include "Note.h"
+#include "panning.h"
 #include "PatternClip.h"
 #include "PluginFactory.h"
 #include "ProjectJournal.h"
 #include "SampleClip.h"
 #include "Song.h"
 #include "Track.h"
+#include "volume.h"
 
 namespace lmms
 {
@@ -102,12 +108,47 @@ public:
 
 	bool has(const QString& name) const { return m_params.contains(name); }
 
-	QString string(const QString& name) const
+	//! The value of a required param
+	QJsonValue value(const QString& name) const
 	{
 		const auto value = m_params.value(name);
 		if (value.isUndefined()) { raiseParam(name, QString("Param '%1' is required.").arg(name)); }
+		return value;
+	}
+
+	QString string(const QString& name) const
+	{
+		const auto value = this->value(name);
 		if (!value.isString()) { raiseParam(name, QString("Param '%1' must be a string.").arg(name)); }
 		return value.toString();
+	}
+
+	//! A whole number that is not less than min
+	int integer(const QString& name, int min) const
+	{
+		auto out = 0;
+		if (!toWhole(value(name), out) || out < min)
+		{
+			raiseParam(name, QString("Param '%1' must be a whole number of at least %2.").arg(name).arg(min));
+		}
+		return out;
+	}
+
+	QJsonArray array(const QString& name) const
+	{
+		const auto value = this->value(name);
+		if (!value.isArray()) { raiseParam(name, QString("Param '%1' must be an array.").arg(name)); }
+		return value.toArray();
+	}
+
+	//! Gives false if value is not a whole number in the int range
+	static bool toWhole(const QJsonValue& value, int& out)
+	{
+		if (!value.isDouble()) { return false; }
+		const auto number = value.toDouble();
+		if (number != std::floor(number) || number < INT_MIN || number > INT_MAX) { return false; }
+		out = static_cast<int>(number);
+		return true;
 	}
 
 private:
@@ -668,6 +709,47 @@ QJsonObject knobEntry(const Addressing& addressing, AutomatableModel* knob, cons
 	return entry;
 }
 
+//! Walks down the knob tree, one level for each segment of a knob path
+const KnobNode* walkKnobs(const KnobNode& tree, const QStringList& segments, const Addressing& addressing,
+	const QString& param)
+{
+	const auto* node = &tree;
+	for (const auto& segment : segments)
+	{
+		auto matches = std::vector<const KnobNode*>{};
+		for (const auto& child : node->children)
+		{
+			if (child->name == segment) { matches.push_back(child.get()); }
+		}
+		if (matches.empty())
+		{
+			auto names = QStringList{};
+			for (const auto& child : node->children)
+			{
+				if (!names.contains(child->name)) { names << child->name; }
+			}
+			raise(ControlError::NotFound, QString("Nothing matches %1 in the path.").arg(quote(segment)),
+				{{"reason", "path_not_found"}, {"param", param}, {"segment", quote(segment)},
+				 {"names", QJsonArray::fromStringList(names)}});
+		}
+		if (matches.size() > 1)
+		{
+			auto list = QJsonArray{};
+			for (const auto* match : matches)
+			{
+				auto entry = QJsonObject{{"name", match->name}, {"count", match->knobCount()}};
+				if (match->knob) { entry["handle"] = addressing.handle("knob", match->knob); }
+				list.append(entry);
+			}
+			raiseParam(param,
+				QString("More than one item is named %1 at this level. Use a knob handle.").arg(quote(segment)),
+				{{"reason", "ambiguous_path"}, {"segment", quote(segment)}, {"matches", list}});
+		}
+		node = matches[0];
+	}
+	return node;
+}
+
 QString transportState(const Song* song)
 {
 	if (song->isPaused()) { return "paused"; }
@@ -687,6 +769,65 @@ QString playModeName(Song::PlayMode mode)
 	}
 }
 
+//! What a method gets besides its params
+struct Context
+{
+	QString gen;
+	//! Removes the views of a track before it is deleted. Can be empty.
+	std::function<void(Track*)> trackViewRemover;
+};
+
+//! The instrument plugins that the control socket offers. Plugins with
+//! sub-plugin keys (LV2) are not in Phase 1.
+std::vector<const Plugin::Descriptor*> instrumentDescriptors()
+{
+	auto out = std::vector<const Plugin::Descriptor*>{};
+	for (const auto* d : getPluginFactory()->descriptors(Plugin::Type::Instrument))
+	{
+		if (!d->subPluginFeatures) { out.push_back(d); }
+	}
+	return out;
+}
+
+MidiClip* midiClip(const Resolver& resolver, const QString& param, const QString& address)
+{
+	auto* clip = resolver.clip(param, address);
+	auto* midi = dynamic_cast<MidiClip*>(clip);
+	if (!midi)
+	{
+		raiseParam(param, "This clip is not a MIDI clip.", {{"reason", "wrong_clip_kind"}, {"kind", clipKind(clip)}});
+	}
+	return midi;
+}
+
+InstrumentTrack* instrumentTrack(const Resolver& resolver, const QString& param, const QString& address)
+{
+	auto* track = resolver.track(param, address);
+	auto* instrumentTrack = dynamic_cast<InstrumentTrack*>(track);
+	if (!instrumentTrack)
+	{
+		raiseParam(param, "This track is not an instrument track.",
+			{{"reason", "wrong_track_type"}, {"type", trackType(track)}});
+	}
+	return instrumentTrack;
+}
+
+//! Index of a track or clip in a list, for the "index" field of an entry
+template<class T>
+int indexOf(const std::vector<T*>& list, const T* item)
+{
+	return static_cast<int>(std::find(list.begin(), list.end(), item) - list.begin());
+}
+
+//! Deletes a track the way the GUI does, under the audio engine's model lock
+void deleteTrack(Track* track, const Context& context)
+{
+	if (context.trackViewRemover) { context.trackViewRemover(track); }
+	Engine::audioEngine()->requestChangeInModel();
+	delete track;
+	Engine::audioEngine()->doneChangeInModel();
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -696,10 +837,11 @@ QString playModeName(Song::PlayMode mode)
 namespace
 {
 
-using Method = std::function<QJsonObject(const QJsonObject&, const QString&)>;
+using Method = std::function<QJsonObject(const QJsonObject&, const Context&)>;
 
-QJsonObject getProjectSummary(const QJsonObject& raw, const QString& gen)
+QJsonObject getProjectSummary(const QJsonObject& raw, const Context& context)
 {
+	const auto& gen = context.gen;
 	Params{raw, {}};
 	auto* song = Engine::getSong();
 	const auto addressing = Addressing{gen};
@@ -737,8 +879,9 @@ QJsonObject getProjectSummary(const QJsonObject& raw, const QString& gen)
 	};
 }
 
-QJsonObject listTracks(const QJsonObject& raw, const QString& gen)
+QJsonObject listTracks(const QJsonObject& raw, const Context& context)
 {
+	const auto& gen = context.gen;
 	const auto params = Params(raw, {"track"});
 	const auto addressing = Addressing{gen};
 	const auto tracks = songTracks();
@@ -754,8 +897,9 @@ QJsonObject listTracks(const QJsonObject& raw, const QString& gen)
 	return {{"tracks", list}};
 }
 
-QJsonObject listClips(const QJsonObject& raw, const QString& gen)
+QJsonObject listClips(const QJsonObject& raw, const Context& context)
 {
+	const auto& gen = context.gen;
 	const auto params = Params(raw, {"track"});
 	const auto addressing = Addressing{gen};
 	auto* track = Resolver(gen, addressing).track("track", params.string("track"));
@@ -769,17 +913,13 @@ QJsonObject listClips(const QJsonObject& raw, const QString& gen)
 	return {{"track", addressing.ref(track)}, {"clips", list}};
 }
 
-QJsonObject getNotes(const QJsonObject& raw, const QString& gen)
+QJsonObject getNotes(const QJsonObject& raw, const Context& context)
 {
+	const auto& gen = context.gen;
 	const auto params = Params(raw, {"clip"});
 	const auto addressing = Addressing{gen};
-	auto* clip = Resolver(gen, addressing).clip("clip", params.string("clip"));
-	auto* midi = dynamic_cast<MidiClip*>(clip);
-	if (!midi)
-	{
-		raiseParam("clip", "This clip is not a MIDI clip.",
-			{{"reason", "wrong_clip_kind"}, {"kind", clipKind(clip)}});
-	}
+	auto* midi = midiClip(Resolver(gen, addressing), "clip", params.string("clip"));
+	auto* clip = midi;
 
 	auto notes = std::vector<const Note*>(midi->notes().begin(), midi->notes().end());
 	std::stable_sort(notes.begin(), notes.end(), [](const Note* a, const Note* b) {
@@ -807,13 +947,10 @@ QJsonObject getNotes(const QJsonObject& raw, const QString& gen)
 	return {{"clip", clipRef}, {"notes", list}};
 }
 
-QJsonObject listPlugins(const QJsonObject& raw, const QString&)
+QJsonObject listPlugins(const QJsonObject& raw, const Context&)
 {
 	Params{raw, {}};
-	auto descriptors = getPluginFactory()->descriptors(Plugin::Type::Instrument);
-	// Plugins with sub-plugin keys (LV2) are not in Phase 1
-	descriptors.erase(std::remove_if(descriptors.begin(), descriptors.end(),
-		[](const Plugin::Descriptor* d) { return d->subPluginFeatures != nullptr; }), descriptors.end());
+	auto descriptors = instrumentDescriptors();
 	std::sort(descriptors.begin(), descriptors.end(), [](const Plugin::Descriptor* a, const Plugin::Descriptor* b) {
 		return QString(a->displayName).compare(QString(b->displayName), Qt::CaseInsensitive) < 0;
 	});
@@ -840,8 +977,9 @@ QJsonObject listPlugins(const QJsonObject& raw, const QString&)
 	return {{"plugins", list}};
 }
 
-QJsonObject listParams(const QJsonObject& raw, const QString& gen)
+QJsonObject listParams(const QJsonObject& raw, const Context& context)
 {
+	const auto& gen = context.gen;
 	const auto params = Params(raw, {"target"});
 	const auto addressing = Addressing{gen};
 	const auto resolver = Resolver{gen, addressing};
@@ -900,40 +1038,7 @@ QJsonObject listParams(const QJsonObject& raw, const QString& gen)
 	}
 
 	// Sub-path: walk down one level for each segment
-	const auto* node = &tree;
-	for (auto i = 0; i < segments.size(); ++i)
-	{
-		auto matches = std::vector<const KnobNode*>{};
-		for (const auto& child : node->children)
-		{
-			if (child->name == segments[i]) { matches.push_back(child.get()); }
-		}
-		if (matches.empty())
-		{
-			auto names = QStringList{};
-			for (const auto& child : node->children)
-			{
-				if (!names.contains(child->name)) { names << child->name; }
-			}
-			raise(ControlError::NotFound, QString("Nothing matches %1 in the path.").arg(quote(segments[i])),
-				{{"reason", "path_not_found"}, {"param", "target"}, {"segment", quote(segments[i])},
-				 {"names", QJsonArray::fromStringList(names)}});
-		}
-		if (matches.size() > 1)
-		{
-			auto list = QJsonArray{};
-			for (const auto* match : matches)
-			{
-				auto entry = QJsonObject{{"name", match->name}, {"count", match->knobCount()}};
-				if (match->knob) { entry["handle"] = addressing.handle("knob", match->knob); }
-				list.append(entry);
-			}
-			raiseParam("target",
-				QString("More than one item is named %1 at this level. Use a knob handle.").arg(quote(segments[i])),
-				{{"reason", "ambiguous_path"}, {"segment", quote(segments[i])}, {"matches", list}});
-		}
-		node = matches[0];
-	}
+	const auto* node = walkKnobs(tree, segments, addressing, "target");
 
 	auto below = std::vector<std::pair<const KnobNode*, QStringList>>{};
 	node->collectKnobs(below, segments);
@@ -942,6 +1047,340 @@ QJsonObject listParams(const QJsonObject& raw, const QString& gen)
 		knobs.append(knobEntry(addressing, knobNode->knob, Addressing::knobPath(trackPath, knobSegments)));
 	}
 	return {{"target", QJsonObject{{"path", Addressing::knobPath(trackPath, segments)}}}, {"knobs", knobs}};
+}
+
+// ---------------------------------------------------------------------------
+// Edit methods
+// ---------------------------------------------------------------------------
+
+QJsonObject addInstrumentTrack(const QJsonObject& raw, const Context& context)
+{
+	const auto params = Params(raw, {"plugin", "name"});
+	const auto plugin = params.string("plugin");
+	const auto name = params.has("name") ? std::optional<QString>{params.string("name")} : std::nullopt;
+
+	// Plugin::instantiate opens a modal dialog for an unknown name, so check first
+	const Plugin::Descriptor* descriptor = nullptr;
+	auto valid = QJsonArray{};
+	for (const auto* d : instrumentDescriptors())
+	{
+		valid.append(QString(d->name));
+		if (plugin.compare(d->name, Qt::CaseInsensitive) == 0
+			|| plugin.compare(d->displayName, Qt::CaseInsensitive) == 0)
+		{
+			descriptor = d;
+		}
+	}
+	if (!descriptor)
+	{
+		raiseParam("plugin", QString("There is no instrument plugin named '%1'.").arg(plugin),
+			{{"reason", "unknown_plugin"}, {"valid", valid}});
+	}
+
+	auto* track = dynamic_cast<InstrumentTrack*>(Track::create(Track::Type::Instrument, Engine::getSong()));
+	const auto* instrument = track->loadInstrument(descriptor->name);
+	if (!instrument || !instrument->descriptor() || QString(instrument->descriptor()->name) != descriptor->name)
+	{
+		deleteTrack(track, context);
+		raise(ControlError::NotAllowed, QString("The plugin '%1' did not load.").arg(descriptor->name),
+			{{"reason", "plugin_load_failed"}, {"param", "plugin"}});
+	}
+	if (name) { track->setName(*name); }
+
+	const auto tracks = songTracks();
+	return trackEntry(Addressing{context.gen}, track, indexOf<Track>(tracks, track));
+}
+
+QJsonObject removeTrack(const QJsonObject& raw, const Context& context)
+{
+	const auto params = Params(raw, {"track"});
+	const auto addressing = Addressing{context.gen};
+	auto* track = instrumentTrack(Resolver(context.gen, addressing), "track", params.string("track"));
+
+	auto removed = addressing.ref(track);
+	removed["name"] = track->name();
+	// Track deletion is not journalled, the same as in the GUI
+	deleteTrack(track, context);
+	return {{"removed", removed}};
+}
+
+QJsonObject addMidiClip(const QJsonObject& raw, const Context& context)
+{
+	const auto params = Params(raw, {"track", "start", "length"});
+	const auto addressing = Addressing{context.gen};
+	auto* track = instrumentTrack(Resolver(context.gen, addressing), "track", params.string("track"));
+	const auto start = params.integer("start", 0);
+	const auto length = params.has("length") ? std::optional<int>{params.integer("length", 1)} : std::nullopt;
+
+	// One undo step on the track, as the GUI does before it adds a clip
+	track->addJournalCheckPoint();
+	auto* clip = track->createClip(TimePos{start});
+	if (length)
+	{
+		clip->setAutoResize(false);
+		clip->changeLength(TimePos{*length});
+	}
+
+	const auto clips = timelineClips(track);
+	return clipEntry(addressing, clip, indexOf<Clip>(clips, clip));
+}
+
+//! One note of a set_notes request, checked
+struct NoteInput
+{
+	int start = 0;
+	int length = 0;
+	int key = 0;
+	int volume = DefaultVolume;
+	int pan = DefaultPanning;
+};
+
+[[noreturn]] void badNote(const QString& param, int index, const QString& message)
+{
+	raiseParam(param, QString("%1[%2]: %3").arg(param).arg(index).arg(message),
+		{{"reason", "bad_note"}, {"index", index}});
+}
+
+//! Reads one integer field of a note object
+int noteField(const QJsonObject& note, const QString& field, int min, int max, std::optional<int> fallback,
+	const QString& param, int index)
+{
+	const auto value = note.value(field);
+	if (value.isUndefined())
+	{
+		if (fallback) { return *fallback; }
+		badNote(param, index, QString("'%1' is required.").arg(field));
+	}
+	auto out = 0;
+	if (!Params::toWhole(value, out) || out < min || out > max)
+	{
+		badNote(param, index, QString("'%1' must be a whole number from %2 to %3.").arg(field).arg(min).arg(max));
+	}
+	return out;
+}
+
+std::vector<NoteInput> readNotes(const QJsonArray& list, const QString& param)
+{
+	auto out = std::vector<NoteInput>{};
+	for (auto i = 0; i < list.size(); ++i)
+	{
+		if (!list[i].isObject()) { badNote(param, i, "A note must be an object."); }
+		const auto note = list[i].toObject();
+		for (auto it = note.begin(); it != note.end(); ++it)
+		{
+			if (!QStringList{"start", "length", "key", "volume", "pan"}.contains(it.key()))
+			{
+				badNote(param, i, QString("Unknown field '%1'.").arg(it.key()));
+			}
+		}
+		out.push_back(NoteInput{
+			noteField(note, "start", 0, INT_MAX, std::nullopt, param, i),
+			noteField(note, "length", 1, INT_MAX, std::nullopt, param, i),
+			noteField(note, "key", 0, NumKeys - 1, std::nullopt, param, i),
+			noteField(note, "volume", MinVolume, MaxVolume, int{DefaultVolume}, param, i),
+			noteField(note, "pan", PanningLeft, PanningRight, int{DefaultPanning}, param, i),
+		});
+	}
+	return out;
+}
+
+//! A note position and key, which set_notes uses as the identity of a note
+using NoteSpot = std::pair<int, int>;
+
+QJsonObject setNotes(const QJsonObject& raw, const Context& context)
+{
+	const auto params = Params(raw, {"clip", "replace", "add", "remove"});
+	const auto addressing = Addressing{context.gen};
+	auto* clip = midiClip(Resolver(context.gen, addressing), "clip", params.string("clip"));
+
+	const auto replace = params.has("replace");
+	if (replace && (params.has("add") || params.has("remove")))
+	{
+		raiseParam("replace", "Give either 'replace', or 'add' and 'remove', not both.",
+			{{"reason", "conflicting_params"}});
+	}
+
+	// Check everything first: an error changes nothing
+	const auto addParam = replace ? QString("replace") : QString("add");
+	const auto adds = readNotes(params.has(addParam) ? params.array(addParam) : QJsonArray{}, addParam);
+
+	auto removeSpots = QSet<NoteSpot>{};
+	if (params.has("remove"))
+	{
+		const auto list = params.array("remove");
+		for (auto i = 0; i < list.size(); ++i)
+		{
+			const auto entry = list[i].toObject();
+			if (!list[i].isObject() || entry.size() != 2 || !entry.contains("start") || !entry.contains("key"))
+			{
+				badNote("remove", i, "A remove entry must be an object with 'start' and 'key' only.");
+			}
+			const auto spot = NoteSpot{noteField(entry, "start", 0, INT_MAX, std::nullopt, "remove", i),
+				noteField(entry, "key", 0, NumKeys - 1, std::nullopt, "remove", i)};
+			const auto found = std::any_of(clip->notes().begin(), clip->notes().end(), [&](const Note* note) {
+				return NoteSpot{note->pos().getTicks(), note->key()} == spot;
+			});
+			if (!found)
+			{
+				raiseParam("remove", QString("remove[%1]: no note has start %2 and key %3.")
+					.arg(i).arg(spot.first).arg(spot.second),
+					{{"reason", "note_not_found"}, {"index", i}, {"start", spot.first}, {"key", spot.second}});
+			}
+			removeSpots.insert(spot);
+		}
+	}
+
+	auto taken = QSet<NoteSpot>{};
+	if (!replace)
+	{
+		for (const auto* note : clip->notes())
+		{
+			const auto spot = NoteSpot{note->pos().getTicks(), note->key()};
+			if (!removeSpots.contains(spot)) { taken.insert(spot); }
+		}
+	}
+	for (auto i = std::size_t{0}; i < adds.size(); ++i)
+	{
+		const auto spot = NoteSpot{adds[i].start, adds[i].key};
+		if (taken.contains(spot))
+		{
+			raiseParam(addParam, QString("%1[%2]: another note has start %3 and key %4.")
+				.arg(addParam).arg(i).arg(spot.first).arg(spot.second),
+				{{"reason", "duplicate_note"}, {"index", static_cast<int>(i)},
+				 {"start", spot.first}, {"key", spot.second}});
+		}
+		taken.insert(spot);
+	}
+
+	// Edit: one checkpoint on the clip, and none if there is nothing to do
+	auto removed = 0;
+	if (replace || !adds.empty() || !removeSpots.isEmpty())
+	{
+		clip->addJournalCheckPoint();
+		if (replace)
+		{
+			removed = static_cast<int>(clip->notes().size());
+			clip->clearNotes();
+		}
+		else
+		{
+			for (auto it = clip->notes().begin(); it != clip->notes().end();)
+			{
+				if (removeSpots.contains(NoteSpot{(*it)->pos().getTicks(), (*it)->key()}))
+				{
+					it = clip->removeNote(it);
+					++removed;
+				}
+				else { ++it; }
+			}
+		}
+		for (const auto& add : adds)
+		{
+			// Do not quantize: the position is exact, and there may be no GUI
+			clip->addNote(Note{TimePos{add.length}, TimePos{add.start}, add.key,
+				static_cast<volume_t>(add.volume), static_cast<panning_t>(add.pan)}, false);
+		}
+	}
+
+	auto clipRef = addressing.ref(clip);
+	clipRef["start"] = static_cast<int>(clip->startPosition().getTicks());
+	clipRef["length"] = static_cast<int>(clip->length().getTicks());
+	return {{"clip", clipRef}, {"added", static_cast<int>(adds.size())}, {"removed", removed},
+		{"note_count", static_cast<int>(clip->notes().size())}};
+}
+
+[[noreturn]] void outOfRange(float min, float max)
+{
+	raiseParam("value", QString("The value must be from %1 to %2.").arg(min).arg(max),
+		{{"reason", "out_of_range"}, {"min", cleanFloat(min)}, {"max", cleanFloat(max)}});
+}
+
+//! Checks a set_param value against the type and range of a knob and gives
+//! the value to set. It does not clamp.
+float knobValue(AutomatableModel* knob, const QJsonValue& value)
+{
+	if (auto* combo = dynamic_cast<ComboBoxModel*>(knob))
+	{
+		auto options = QJsonArray{};
+		for (auto i = 0; i < combo->size(); ++i) { options.append(combo->itemText(i)); }
+		if (value.isString())
+		{
+			for (auto i = 0; i < combo->size(); ++i)
+			{
+				if (combo->itemText(i).compare(value.toString(), Qt::CaseInsensitive) == 0) { return i; }
+			}
+			raiseParam("value", QString("'%1' is not an option of this knob.").arg(value.toString()),
+				{{"reason", "unknown_option"}, {"options", options}});
+		}
+		auto index = 0;
+		if (!Params::toWhole(value, index))
+		{
+			raiseParam("value", "The value must be an option index or an option label.",
+				{{"reason", "bad_value"}, {"options", options}});
+		}
+		if (index < 0 || index >= combo->size()) { outOfRange(0, combo->size() - 1); }
+		return index;
+	}
+	if (dynamic_cast<BoolModel*>(knob))
+	{
+		if (value.isBool()) { return value.toBool() ? 1 : 0; }
+		auto number = 0;
+		if (!Params::toWhole(value, number) || (number != 0 && number != 1))
+		{
+			raiseParam("value", "The value must be true, false, 0 or 1.", {{"reason", "bad_value"}});
+		}
+		return number;
+	}
+	if (!value.isDouble()) { raiseParam("value", "The value must be a number.", {{"reason", "bad_value"}}); }
+	const auto number = value.toDouble();
+	if (dynamic_cast<IntModel*>(knob) && number != std::floor(number))
+	{
+		raiseParam("value", "The value must be a whole number.", {{"reason", "not_whole"}});
+	}
+	const auto min = knob->minValue<float>();
+	const auto max = knob->maxValue<float>();
+	if (number < min || number > max) { outOfRange(min, max); }
+	return static_cast<float>(number);
+}
+
+QJsonObject setParam(const QJsonObject& raw, const Context& context)
+{
+	const auto params = Params(raw, {"knob", "value"});
+	const auto addressing = Addressing{context.gen};
+	const auto target = Resolver(context.gen, addressing).resolve("knob", params.string("knob"));
+	const auto value = params.value("value");
+
+	if (target.clip || (!target.knob && target.knobSegments.value_or(QStringList{}).isEmpty()))
+	{
+		raiseParam("knob", "Param 'knob' must address a knob.", {{"reason", "wrong_object"}});
+	}
+
+	// Find the knob and its path
+	const auto trackPath = addressing.trackPath(target.track);
+	const auto tree = knobTree(target.track);
+	AutomatableModel* knob = nullptr;
+	auto path = QString{};
+	if (target.knob)
+	{
+		auto all = std::vector<std::pair<const KnobNode*, QStringList>>{};
+		tree.collectKnobs(all, {});
+		for (const auto& [node, segments] : all)
+		{
+			if (node->knob == target.knob) { path = Addressing::knobPath(trackPath, segments); }
+		}
+		knob = target.knob;
+	}
+	else
+	{
+		const auto* node = walkKnobs(tree, *target.knobSegments, addressing, "knob");
+		if (!node->knob) { raiseParam("knob", "This path is a group, not a knob.", {{"reason", "wrong_object"}}); }
+		knob = node->knob;
+		path = Addressing::knobPath(trackPath, *target.knobSegments);
+	}
+
+	// setValue takes one checkpoint, and none if the value does not change
+	knob->setValue(knobValue(knob, value));
+	return knobEntry(addressing, knob, path);
 }
 
 const std::map<QString, Method>& methodTable()
@@ -953,6 +1392,11 @@ const std::map<QString, Method>& methodTable()
 		{"get_notes", getNotes},
 		{"list_plugins", listPlugins},
 		{"list_params", listParams},
+		{"add_instrument_track", addInstrumentTrack},
+		{"remove_track", removeTrack},
+		{"add_midi_clip", addMidiClip},
+		{"set_notes", setNotes},
+		{"set_param", setParam},
 	};
 	return table;
 }
@@ -986,7 +1430,7 @@ ControlApi::Reply ControlApi::call(const QString& method, const QJsonObject& par
 
 	try
 	{
-		reply.result = it->second(params, m_gen);
+		reply.result = it->second(params, Context{m_gen, m_trackViewRemover});
 		reply.ok = true;
 	}
 	catch (const ControlException& e)

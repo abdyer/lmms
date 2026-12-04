@@ -26,6 +26,7 @@
 #include <QtTest>
 
 #include "AutomatableModel.h"
+#include "ConfigManager.h"
 #include "ControlApi.h"
 #include "Instrument.h"
 #include "lmmsconfig.h"
@@ -33,6 +34,7 @@
 #include "InstrumentTrack.h"
 #include "MidiClip.h"
 #include "Note.h"
+#include "ProjectJournal.h"
 #include "SampleClip.h"
 #include "Song.h"
 
@@ -105,6 +107,11 @@ private:
 private slots:
 	void initTestCase()
 	{
+		// With MIDI auto-assign on a raw MIDI client (the dummy client here), saving
+		// an instrument track turns its MIDI input off and on again. Each change
+		// takes its own checkpoint, so one track checkpoint gives three undo steps.
+		// Turn auto-assign off, so that the tests count only the checkpoints of the API.
+		ConfigManager::inst()->setValue("midi", "midiautoassign", "none");
 		Engine::init(true);
 		m_api = new ControlApi;
 	}
@@ -524,6 +531,408 @@ private slots:
 		QVERIFY(!found["description"].toString().isEmpty());
 		QCOMPARE(found["needs_file"].toBool(), false);
 		QVERIFY(found["file_types"].isArray());
+	}
+
+	// -----------------------------------------------------------------------
+	// Edit methods
+	// -----------------------------------------------------------------------
+
+	void methodsListTheEditMethods()
+	{
+		const auto methods = ControlApi::methods();
+		for (const auto* name : {"add_instrument_track", "remove_track", "add_midi_clip", "set_notes", "set_param"})
+		{
+			QVERIFY2(methods.contains(name), name);
+		}
+	}
+
+	void addInstrumentTrackByNameOrDisplayName()
+	{
+		if (!hasTripleOscillator(addInstrumentTrack("Probe")))
+		{
+			QSKIP("TripleOscillator cannot load in this test executable");
+		}
+		const auto track = ok("add_instrument_track", {{"plugin", "TRIPLEoscillator"}});
+		QCOMPARE(track["index"].toInt(), 1);
+		QCOMPARE(track["type"].toString(), QString("instrument"));
+		QCOMPARE(track["name"].toString(), QString("TripleOscillator"));
+		QCOMPARE(track["path"].toString(), QString("tracks/\"TripleOscillator\""));
+		QVERIFY(track["handle"].toString().startsWith(m_api->gen() + ":track:"));
+		QCOMPARE(track["instrument"].toObject()["name"].toString(), QString("tripleoscillator"));
+
+		const auto named = ok("add_instrument_track", {{"plugin", "tripleoscillator"}, {"name", "Lead"}});
+		QCOMPARE(named["name"].toString(), QString("Lead"));
+		QCOMPARE(named["index"].toInt(), 2);
+		QCOMPARE(Engine::getSong()->tracks().back()->name(), QString("Lead"));
+	}
+
+	void addInstrumentTrackWithUnknownPlugin()
+	{
+		const auto before = Engine::getSong()->tracks().size();
+		const auto error = fail("add_instrument_track", {{"plugin", "nope"}});
+		QCOMPARE(error.code, int{ControlError::InvalidParams});
+		QCOMPARE(error.data["reason"].toString(), QString("unknown_plugin"));
+		QCOMPARE(error.data["param"].toString(), QString("plugin"));
+		QVERIFY(error.data["valid"].isArray());
+		QCOMPARE(Engine::getSong()->tracks().size(), before);
+	}
+
+	void removeTrack()
+	{
+		addInstrumentTrack("Bass");
+		addInstrumentTrack("Lead");
+		auto* lead = Engine::getSong()->tracks().back();
+		const auto handle = ok("list_tracks", {{"track", "tracks/\"Lead\""}})["tracks"].toArray()[0]
+			.toObject()["handle"].toString();
+
+		auto hooked = QList<Track*>{};
+		m_api->setTrackViewRemover([&](Track* track) { hooked << track; });
+		const auto result = ok("remove_track", {{"track", handle}});
+		m_api->setTrackViewRemover(nullptr);
+
+		const auto removed = result["removed"].toObject();
+		QCOMPARE(removed["handle"].toString(), handle);
+		QCOMPARE(removed["path"].toString(), QString("tracks/\"Lead\""));
+		QCOMPARE(removed["name"].toString(), QString("Lead"));
+		QCOMPARE(hooked, QList<Track*>{lead});
+		QCOMPARE(Engine::getSong()->tracks().size(), std::size_t{1});
+
+		const auto error = fail("list_tracks", {{"track", handle}});
+		QCOMPARE(error.data["reason"].toString(), QString("not_found"));
+	}
+
+	void removeTrackOfWrongType()
+	{
+		Track::create(Track::Type::Sample, Engine::getSong())->setName("Drums");
+		const auto error = fail("remove_track", {{"track", "tracks/\"Drums\""}});
+		QCOMPARE(error.code, int{ControlError::InvalidParams});
+		QCOMPARE(error.data["reason"].toString(), QString("wrong_track_type"));
+		QCOMPARE(error.data["param"].toString(), QString("track"));
+		QCOMPARE(Engine::getSong()->tracks().size(), std::size_t{1});
+	}
+
+	void addMidiClipAutoResizes()
+	{
+		addInstrumentTrack("Bass");
+		addMidiClip(Engine::getSong()->tracks().back(), 0);
+		Engine::projectJournal()->clearJournal();
+
+		const auto clip = ok("add_midi_clip", {{"track", "tracks/\"Bass\""}, {"start", 200}});
+		QCOMPARE(clip["index"].toInt(), 1);
+		QCOMPARE(clip["path"].toString(), QString("tracks/\"Bass\"/clips/1"));
+		QVERIFY(clip["handle"].toString().startsWith(m_api->gen() + ":clip:"));
+		QCOMPARE(clip["kind"].toString(), QString("midi"));
+		QCOMPARE(clip["start"].toInt(), 200);
+		QCOMPARE(clip["length"].toInt(), 192);
+		QCOMPARE(clip["note_count"].toInt(), 0);
+
+		// One undo step on the track removes the clip
+		Engine::projectJournal()->undo();
+		QVERIFY(!Engine::projectJournal()->canUndo());
+		QCOMPARE(Engine::getSong()->tracks().back()->numOfClips(), 1);
+	}
+
+	void addMidiClipWithLength()
+	{
+		addInstrumentTrack("Bass");
+		const auto clip = ok("add_midi_clip", {{"track", "tracks/0"}, {"start", 0}, {"length", 96}});
+		QCOMPARE(clip["length"].toInt(), 96);
+		ok("set_notes", {{"clip", clip["handle"]}, {"add", QJsonArray{QJsonObject{
+			{"start", 0}, {"length", 400}, {"key", 60}}}}});
+		QCOMPARE(ok("list_clips", {{"track", "tracks/0"}})["clips"].toArray()[0].toObject()["length"].toInt(), 96);
+	}
+
+	void addMidiClipBadParams()
+	{
+		addInstrumentTrack("Bass");
+		Track::create(Track::Type::Sample, Engine::getSong())->setName("Drums");
+
+		auto error = fail("add_midi_clip", {{"track", "tracks/\"Drums\""}, {"start", 0}});
+		QCOMPARE(error.data["reason"].toString(), QString("wrong_track_type"));
+
+		for (const auto& params : {
+			QJsonObject{{"track", "tracks/0"}, {"start", -1}},
+			QJsonObject{{"track", "tracks/0"}, {"start", 1.5}},
+			QJsonObject{{"track", "tracks/0"}, {"start", "0"}},
+			QJsonObject{{"track", "tracks/0"}},
+			QJsonObject{{"track", "tracks/0"}, {"start", 0}, {"length", 0}}})
+		{
+			error = fail("add_midi_clip", params);
+			QCOMPARE(error.code, int{ControlError::InvalidParams});
+		}
+		QCOMPARE(Engine::getSong()->tracks().front()->numOfClips(), 0);
+	}
+
+	void setNotesReplace()
+	{
+		auto* clip = addMidiClip(addInstrumentTrack("Bass"), 0);
+		clip->addNote(Note{TimePos{48}, TimePos{0}, 60}, false);
+		Engine::projectJournal()->clearJournal();
+
+		const auto result = ok("set_notes", {{"clip", "tracks/\"Bass\"/clips/0"}, {"replace", QJsonArray{
+			QJsonObject{{"start", 96}, {"length", 48}, {"key", 64}, {"volume", 150}, {"pan", -30}},
+			QJsonObject{{"start", 0}, {"length", 24}, {"key", 67}}}}});
+		QCOMPARE(result["added"].toInt(), 2);
+		QCOMPARE(result["removed"].toInt(), 1);
+		QCOMPARE(result["note_count"].toInt(), 2);
+		QCOMPARE(result["clip"].toObject()["path"].toString(), QString("tracks/\"Bass\"/clips/0"));
+		QVERIFY(result["clip"].toObject().contains("handle"));
+		QCOMPARE(result["clip"].toObject()["length"].toInt(), 192);
+		QVERIFY(!result.contains("notes"));
+
+		const auto notes = ok("get_notes", {{"clip", "tracks/\"Bass\"/clips/0"}})["notes"].toArray();
+		QCOMPARE(notes.size(), 2);
+		QCOMPARE(notes[0].toObject()["key"].toInt(), 67);
+		QCOMPARE(notes[0].toObject()["volume"].toInt(), 100);
+		QCOMPARE(notes[0].toObject()["pan"].toInt(), 0);
+		QCOMPARE(notes[1].toObject()["volume"].toInt(), 150);
+		QCOMPARE(notes[1].toObject()["pan"].toInt(), -30);
+
+		// One call is one undo step
+		Engine::projectJournal()->undo();
+		QVERIFY(!Engine::projectJournal()->canUndo());
+		QCOMPARE(clip->notes().size(), std::size_t{1});
+		QCOMPARE(clip->notes()[0]->key(), 60);
+	}
+
+	void setNotesReplaceEmptyClearsAndTakesCheckpoint()
+	{
+		auto* clip = addMidiClip(addInstrumentTrack("Bass"), 0);
+		Engine::projectJournal()->clearJournal();
+		const auto result = ok("set_notes", {{"clip", "tracks/0/clips/0"}, {"replace", QJsonArray{}}});
+		QCOMPARE(result["note_count"].toInt(), 0);
+		QVERIFY(Engine::projectJournal()->canUndo());
+		QCOMPARE(clip->notes().size(), std::size_t{0});
+	}
+
+	void setNotesMoveIsRemoveThenAdd()
+	{
+		auto* clip = addMidiClip(addInstrumentTrack("Bass"), 0);
+		clip->addNote(Note{TimePos{48}, TimePos{0}, 60}, false);
+		clip->addNote(Note{TimePos{48}, TimePos{48}, 62}, false);
+		Engine::projectJournal()->clearJournal();
+
+		// Move key 60 from 0 to 48 and make it longer, in one call
+		const auto result = ok("set_notes", {{"clip", "tracks/0/clips/0"},
+			{"remove", QJsonArray{QJsonObject{{"start", 0}, {"key", 60}}}},
+			{"add", QJsonArray{QJsonObject{{"start", 48}, {"length", 96}, {"key", 60}}}}});
+		QCOMPARE(result["removed"].toInt(), 1);
+		QCOMPARE(result["added"].toInt(), 1);
+		QCOMPARE(result["note_count"].toInt(), 2);
+
+		const auto notes = ok("get_notes", {{"clip", "tracks/0/clips/0"}})["notes"].toArray();
+		QCOMPARE(notes[0].toObject()["start"].toInt(), 48);
+		QCOMPARE(notes[0].toObject()["key"].toInt(), 60);
+		QCOMPARE(notes[0].toObject()["length"].toInt(), 96);
+
+		Engine::projectJournal()->undo();
+		QVERIFY(!Engine::projectJournal()->canUndo());
+		QCOMPARE(clip->notes()[0]->pos().getTicks(), 0);
+	}
+
+	void setNotesRemoveEveryMatch()
+	{
+		auto* clip = addMidiClip(addInstrumentTrack("Bass"), 0);
+		clip->addNote(Note{TimePos{48}, TimePos{0}, 60}, false);
+		clip->addNote(Note{TimePos{96}, TimePos{0}, 60}, false);
+		clip->addNote(Note{TimePos{48}, TimePos{0}, 64}, false);
+		const auto result = ok("set_notes", {{"clip", "tracks/0/clips/0"},
+			{"remove", QJsonArray{QJsonObject{{"start", 0}, {"key", 60}}}}});
+		QCOMPARE(result["removed"].toInt(), 2);
+		QCOMPARE(result["note_count"].toInt(), 1);
+	}
+
+	void setNotesNothingToDoTakesNoCheckpoint()
+	{
+		addMidiClip(addInstrumentTrack("Bass"), 0);
+		Engine::projectJournal()->clearJournal();
+		for (const auto& params : {
+			QJsonObject{{"clip", "tracks/0/clips/0"}},
+			QJsonObject{{"clip", "tracks/0/clips/0"}, {"add", QJsonArray{}}, {"remove", QJsonArray{}}}})
+		{
+			const auto result = ok("set_notes", params);
+			QCOMPARE(result["added"].toInt(), 0);
+			QCOMPARE(result["removed"].toInt(), 0);
+		}
+		QVERIFY(!Engine::projectJournal()->canUndo());
+	}
+
+	void setNotesErrorsChangeNothing_data()
+	{
+		QTest::addColumn<QJsonObject>("params");
+		QTest::addColumn<int>("code");
+		QTest::addColumn<QString>("reason");
+
+		const auto note = [](int start, int length, int key) {
+			return QJsonObject{{"start", start}, {"length", length}, {"key", key}};
+		};
+		const auto clip = QString("tracks/0/clips/0");
+		const auto bad = int{ControlError::InvalidParams};
+
+		QTest::newRow("replace with add") << QJsonObject{{"clip", clip},
+			{"replace", QJsonArray{}}, {"add", QJsonArray{note(0, 10, 50)}}} << bad << QString("conflicting_params");
+		QTest::newRow("note not found") << QJsonObject{{"clip", clip},
+			{"add", QJsonArray{note(0, 10, 50)}},
+			{"remove", QJsonArray{QJsonObject{{"start", 0}, {"key", 60}}, QJsonObject{{"start", 5}, {"key", 60}}}}}
+			<< bad << QString("note_not_found");
+		QTest::newRow("duplicate with remaining note") << QJsonObject{{"clip", clip},
+			{"add", QJsonArray{note(0, 10, 50), note(0, 10, 60)}}} << bad << QString("duplicate_note");
+		QTest::newRow("duplicate in add") << QJsonObject{{"clip", clip},
+			{"add", QJsonArray{note(0, 10, 50), note(0, 20, 50)}}} << bad << QString("duplicate_note");
+		QTest::newRow("duplicate in replace") << QJsonObject{{"clip", clip},
+			{"replace", QJsonArray{note(0, 10, 50), note(0, 20, 50)}}} << bad << QString("duplicate_note");
+		QTest::newRow("key too high") << QJsonObject{{"clip", clip},
+			{"add", QJsonArray{note(0, 10, 50), note(0, 10, 128)}}} << bad << QString("bad_note");
+		QTest::newRow("zero length") << QJsonObject{{"clip", clip},
+			{"add", QJsonArray{note(0, 0, 50)}}} << bad << QString("bad_note");
+		QTest::newRow("negative start") << QJsonObject{{"clip", clip},
+			{"add", QJsonArray{note(-1, 10, 50)}}} << bad << QString("bad_note");
+		QTest::newRow("volume too high") << QJsonObject{{"clip", clip}, {"add", QJsonArray{
+			QJsonObject{{"start", 0}, {"length", 10}, {"key", 50}, {"volume", 201}}}}} << bad << QString("bad_note");
+		QTest::newRow("unknown field") << QJsonObject{{"clip", clip}, {"add", QJsonArray{
+			QJsonObject{{"start", 0}, {"length", 10}, {"key", 50}, {"velocity", 100}}}}} << bad << QString("bad_note");
+		QTest::newRow("not an array") << QJsonObject{{"clip", clip}, {"add", note(0, 10, 50)}} << bad << QString("");
+	}
+
+	void setNotesErrorsChangeNothing()
+	{
+		QFETCH(QJsonObject, params);
+		QFETCH(int, code);
+		QFETCH(QString, reason);
+
+		auto* clip = addMidiClip(addInstrumentTrack("Bass"), 0);
+		clip->addNote(Note{TimePos{48}, TimePos{0}, 60}, false);
+		Engine::projectJournal()->clearJournal();
+
+		const auto error = fail("set_notes", params);
+		QCOMPARE(error.code, code);
+		if (!reason.isEmpty()) { QCOMPARE(error.data["reason"].toString(), reason); }
+		QVERIFY(error.data.contains("param"));
+		QVERIFY(!Engine::projectJournal()->canUndo());
+		QCOMPARE(clip->notes().size(), std::size_t{1});
+		QCOMPARE(clip->notes()[0]->key(), 60);
+	}
+
+	void setNotesOnSampleClip()
+	{
+		auto* track = Track::create(Track::Type::Sample, Engine::getSong());
+		track->setName("Drums");
+		track->createClip(TimePos{0});
+		const auto error = fail("set_notes", {{"clip", "tracks/\"Drums\"/clips/0"}, {"replace", QJsonArray{}}});
+		QCOMPARE(error.data["reason"].toString(), QString("wrong_clip_kind"));
+	}
+
+	void setParamFloat()
+	{
+		addInstrumentTrack("Bass");
+		Engine::projectJournal()->clearJournal();
+		const auto knob = ok("set_param", {{"knob", "tracks/\"Bass\"/knobs/\"Volume\""}, {"value", 50}});
+		QCOMPARE(knob["value"].toDouble(), 50.0);
+		QCOMPARE(knob["path"].toString(), QString("tracks/\"Bass\"/knobs/\"Volume\""));
+		QVERIFY(knob["handle"].toString().startsWith(m_api->gen() + ":knob:"));
+		QCOMPARE(knob["type"].toString(), QString("float"));
+		auto* track = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks().back());
+		QCOMPARE(track->volumeModel()->value(), 50.f);
+
+		// By handle too, and one call is one undo step
+		ok("set_param", {{"knob", knob["handle"]}, {"value", 70}});
+		QCOMPARE(track->volumeModel()->value(), 70.f);
+		Engine::projectJournal()->undo();
+		QCOMPARE(track->volumeModel()->value(), 50.f);
+		Engine::projectJournal()->undo();
+		QCOMPARE(track->volumeModel()->value(), 100.f);
+		QVERIFY(!Engine::projectJournal()->canUndo());
+	}
+
+	void setParamNoOpTakesNoCheckpoint()
+	{
+		addInstrumentTrack("Bass");
+		Engine::projectJournal()->clearJournal();
+		ok("set_param", {{"knob", "tracks/0/knobs/\"Volume\""}, {"value", 100}});
+		QVERIFY(!Engine::projectJournal()->canUndo());
+	}
+
+	void setParamOutOfRange()
+	{
+		addInstrumentTrack("Bass");
+		Engine::projectJournal()->clearJournal();
+		const auto error = fail("set_param", {{"knob", "tracks/0/knobs/\"Volume\""}, {"value", 250}});
+		QCOMPARE(error.code, int{ControlError::InvalidParams});
+		QCOMPARE(error.data["reason"].toString(), QString("out_of_range"));
+		QCOMPARE(error.data["param"].toString(), QString("value"));
+		QCOMPARE(error.data["min"].toDouble(), 0.0);
+		QCOMPARE(error.data["max"].toDouble(), 200.0);
+		QVERIFY(!Engine::projectJournal()->canUndo());
+	}
+
+	void setParamBool()
+	{
+		addInstrumentTrack("Bass");
+		auto* track = Engine::getSong()->tracks().back();
+		auto knob = ok("set_param", {{"knob", "tracks/0/knobs/\"Mute\""}, {"value", true}});
+		QCOMPARE(knob["value"].toBool(), true);
+		QVERIFY(track->isMuted());
+		ok("set_param", {{"knob", "tracks/0/knobs/\"Mute\""}, {"value", 0}});
+		QVERIFY(!track->isMuted());
+		const auto error = fail("set_param", {{"knob", "tracks/0/knobs/\"Mute\""}, {"value", 2}});
+		QCOMPARE(error.data["param"].toString(), QString("value"));
+	}
+
+	void setParamIntMustBeWhole()
+	{
+		addInstrumentTrack("Bass");
+		auto* track = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks().back());
+		auto* pitchRange = track->pitchRangeModel();
+		const auto path = QString("tracks/0/knobs/\"%1\"").arg(pitchRange->displayName());
+		const auto error = fail("set_param", {{"knob", path}, {"value", 2.5}});
+		QCOMPARE(error.code, int{ControlError::InvalidParams});
+		QCOMPARE(error.data["reason"].toString(), QString("not_whole"));
+		const auto knob = ok("set_param", {{"knob", path}, {"value", 3}});
+		QCOMPARE(knob["type"].toString(), QString("int"));
+		QCOMPARE(knob["value"].toInt(), 3);
+		QCOMPARE(pitchRange->value(), 3);
+	}
+
+	void setParamCombo()
+	{
+		auto* track = addInstrumentTrack("Bass");
+		if (!hasTripleOscillator(track)) { QSKIP("TripleOscillator cannot load in this test executable"); }
+		const auto path = QString("tracks/0/knobs/\"Arpeggio\"/\"Arpeggio direction\"");
+		auto knob = ok("set_param", {{"knob", path}, {"value", "down"}});
+		QCOMPARE(knob["type"].toString(), QString("combo"));
+		QCOMPARE(knob["value"].toInt(), 1);
+		knob = ok("set_param", {{"knob", path}, {"value", 2}});
+		QCOMPARE(knob["value"].toInt(), 2);
+
+		auto error = fail("set_param", {{"knob", path}, {"value", "sideways"}});
+		QCOMPARE(error.data["reason"].toString(), QString("unknown_option"));
+		QVERIFY(error.data["options"].toArray().contains("Up"));
+		error = fail("set_param", {{"knob", path}, {"value", 99}});
+		QCOMPARE(error.data["reason"].toString(), QString("out_of_range"));
+	}
+
+	void setParamOnInstrumentKnob()
+	{
+		auto* track = addInstrumentTrack("Bass");
+		if (!hasTripleOscillator(track)) { QSKIP("TripleOscillator cannot load in this test executable"); }
+		const auto path = QString("tracks/0/knobs/\"TripleOscillator\"/\"Osc 1 volume\"");
+		const auto knob = ok("set_param", {{"knob", path}, {"value", 42}});
+		QCOMPARE(knob["value"].toDouble(), 42.0);
+		QCOMPARE(knob["path"].toString(), QString("tracks/\"Bass\"/knobs/\"TripleOscillator\"/\"Osc 1 volume\""));
+	}
+
+	void setParamNeedsAKnob()
+	{
+		auto* track = addInstrumentTrack("Bass");
+		addMidiClip(track, 0);
+		for (const auto* address : {"tracks/0", "tracks/0/clips/0", "tracks/0/knobs", "tracks/0/knobs/\"Envelopes/LFOs\""})
+		{
+			const auto error = fail("set_param", {{"knob", address}, {"value", 1}});
+			QCOMPARE(error.code, int{ControlError::InvalidParams});
+			QCOMPARE(error.data["reason"].toString(), QString("wrong_object"));
+		}
+		const auto error = fail("set_param", {{"knob", "tracks/0/knobs/\"Nope\""}, {"value", 1}});
+		QCOMPARE(error.data["reason"].toString(), QString("path_not_found"));
 	}
 };
 

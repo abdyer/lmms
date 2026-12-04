@@ -25,6 +25,8 @@
 #ifndef LMMS_CONTROL_API_H
 #define LMMS_CONTROL_API_H
 
+#include <functional>
+
 #include <QJsonObject>
 #include <QObject>
 #include <QString>
@@ -34,6 +36,8 @@
 
 namespace lmms
 {
+
+class Track;
 
 //! An error that a control method gives back to the client.
 //! The codes are the JSON-RPC 2.0 codes and the control socket codes.
@@ -88,10 +92,16 @@ public:
 	//! The names of all methods that call() accepts.
 	static QStringList methods();
 
+	//! Sets the function that removes the views of a track before the track is
+	//! deleted (remove_track, and a track whose plugin did not load). The GUI
+	//! sets it. Without it, only the track itself is deleted.
+	void setTrackViewRemover(std::function<void(Track*)> remover) { m_trackViewRemover = std::move(remover); }
+
 private:
 	void newGen();
 
 	QString m_gen;
+	std::function<void(Track*)> m_trackViewRemover;
 };
 
 } // namespace lmms
