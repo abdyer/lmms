@@ -22,7 +22,11 @@
  *
  */
 
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
 #include <QJsonArray>
+#include <QTemporaryDir>
 #include <QtTest>
 
 #include "AutomatableModel.h"
@@ -37,6 +41,7 @@
 #include "ProjectJournal.h"
 #include "SampleClip.h"
 #include "Song.h"
+#include "Timeline.h"
 
 using namespace lmms;
 
@@ -93,6 +98,14 @@ private:
 		auto* clip = dynamic_cast<MidiClip*>(track->createClip(TimePos{start}));
 		clip->movePosition(TimePos{start});
 		return clip;
+	}
+
+	//! Gives an empty project with no file name. clearProject() keeps the file name.
+	static void newProjectWithNoFile()
+	{
+		Engine::getSong()->createNewProject();
+		Engine::getSong()->clearProject();
+		[&] { QVERIFY(Engine::getSong()->projectFileName().isEmpty()); }();
 	}
 
 	static QJsonObject findByName(const QJsonArray& list, const QString& name)
@@ -933,6 +946,290 @@ private slots:
 		}
 		const auto error = fail("set_param", {{"knob", "tracks/0/knobs/\"Nope\""}, {"value", 1}});
 		QCOMPARE(error.data["reason"].toString(), QString("path_not_found"));
+	}
+
+	void setTempo()
+	{
+		const auto before = Engine::getSong()->getTempo();
+		QVERIFY(before != 90);
+		Engine::projectJournal()->clearJournal();
+		const auto result = ok("set_tempo", {{"bpm", 90}});
+		QCOMPARE(result["tempo"].toInt(), 90);
+		QCOMPARE(Engine::getSong()->getTempo(), 90);
+		Engine::projectJournal()->undo();
+		QCOMPARE(Engine::getSong()->getTempo(), before);
+	}
+
+	void setTempoNoOpTakesNoCheckpoint()
+	{
+		Engine::projectJournal()->clearJournal();
+		ok("set_tempo", {{"bpm", Engine::getSong()->getTempo()}});
+		QVERIFY(!Engine::projectJournal()->canUndo());
+	}
+
+	void setTempoBadValues()
+	{
+		const auto before = Engine::getSong()->getTempo();
+		auto error = fail("set_tempo", {{"bpm", 1000}});
+		QCOMPARE(error.code, int{ControlError::InvalidParams});
+		QCOMPARE(error.data["reason"].toString(), QString("out_of_range"));
+		QCOMPARE(error.data["param"].toString(), QString("bpm"));
+		QCOMPARE(error.data["min"].toInt(), 10);
+		QCOMPARE(error.data["max"].toInt(), 999);
+		error = fail("set_tempo", {{"bpm", 9}});
+		QCOMPARE(error.data["reason"].toString(), QString("out_of_range"));
+		error = fail("set_tempo", {{"bpm", 120.5}});
+		QCOMPARE(error.data["reason"].toString(), QString("not_whole"));
+		error = fail("set_tempo", {{"bpm", "fast"}});
+		QCOMPARE(error.data["reason"].toString(), QString("bad_value"));
+		QCOMPARE(Engine::getSong()->getTempo(), before);
+	}
+
+	void transportStateAndIdempotence()
+	{
+		auto* song = Engine::getSong();
+		Engine::projectJournal()->clearJournal();
+
+		auto transport = ok("transport", {{"action", "play"}});
+		QCOMPARE(transport["state"].toString(), QString("playing"));
+		QCOMPARE(transport["mode"].toString(), QString("song"));
+		QVERIFY(transport.contains("position"));
+		QVERIFY(song->isPlaying());
+		QCOMPARE(ok("transport", {{"action", "play"}})["state"].toString(), QString("playing"));
+
+		QCOMPARE(ok("transport", {{"action", "pause"}})["state"].toString(), QString("paused"));
+		QCOMPARE(ok("transport", {{"action", "pause"}})["state"].toString(), QString("paused"));
+		QVERIFY(song->isPaused());
+
+		QCOMPARE(ok("transport", {{"action", "play"}})["state"].toString(), QString("playing"));
+		QCOMPARE(ok("transport", {{"action", "stop"}})["state"].toString(), QString("stopped"));
+		QCOMPARE(ok("transport", {{"action", "stop"}})["state"].toString(), QString("stopped"));
+		QVERIFY(song->isStopped());
+
+		// Pause does nothing when the song does not play
+		QCOMPARE(ok("transport", {{"action", "pause"}})["state"].toString(), QString("stopped"));
+		QVERIFY(!Engine::projectJournal()->canUndo());
+	}
+
+	void transportPlaySwitchesFromAnotherMode()
+	{
+		auto* song = Engine::getSong();
+		song->playPattern();
+		QCOMPARE(song->playMode(), Song::PlayMode::Pattern);
+		const auto transport = ok("transport", {{"action", "play"}});
+		QCOMPARE(transport["mode"].toString(), QString("song"));
+		QCOMPARE(transport["state"].toString(), QString("playing"));
+		ok("transport", {{"action", "stop"}});
+	}
+
+	void transportSeek()
+	{
+		auto transport = ok("transport", {{"action", "seek"}, {"position", 384}});
+		QCOMPARE(transport["state"].toString(), QString("stopped"));
+		QCOMPARE(transport["position"].toInt(), 384);
+		QCOMPARE(Engine::getSong()->getPlayPos(Song::PlayMode::Song).getTicks(), 384);
+
+		transport = ok("transport", {{"action", "play"}, {"position", 96}});
+		QCOMPARE(transport["state"].toString(), QString("playing"));
+		QCOMPARE(transport["position"].toInt(), 96);
+		ok("transport", {{"action", "stop"}});
+	}
+
+	void transportBadParams()
+	{
+		auto error = fail("transport", {{"action", "rewind"}});
+		QCOMPARE(error.code, int{ControlError::InvalidParams});
+		QCOMPARE(error.data["reason"].toString(), QString("unknown_option"));
+		QVERIFY(error.data["options"].toArray().contains("seek"));
+		error = fail("transport", {{"action", "seek"}});
+		QCOMPARE(error.data["param"].toString(), QString("position"));
+		error = fail("transport", {{"action", "seek"}, {"position", -1}});
+		QCOMPARE(error.data["param"].toString(), QString("position"));
+		error = fail("transport", {{"action", "stop"}, {"position", 0}});
+		QCOMPARE(error.data["param"].toString(), QString("position"));
+		QVERIFY(Engine::getSong()->isStopped());
+	}
+
+	void setLoop()
+	{
+		auto& timeline = Engine::getSong()->getTimeline(Song::PlayMode::Song);
+		Engine::projectJournal()->clearJournal();
+		auto loop = ok("set_loop", {{"enabled", true}, {"begin", 192}, {"end", 768}});
+		QCOMPARE(loop, (QJsonObject{{"enabled", true}, {"begin", 192}, {"end", 768}}));
+		QVERIFY(timeline.loopEnabled());
+		QCOMPARE(timeline.loopBegin().getTicks(), 192);
+		QCOMPARE(timeline.loopEnd().getTicks(), 768);
+
+		// Only the given params change
+		loop = ok("set_loop", {{"end", 384}});
+		QCOMPARE(loop, (QJsonObject{{"enabled", true}, {"begin", 192}, {"end", 384}}));
+		loop = ok("set_loop", {{"enabled", false}});
+		QCOMPARE(loop, (QJsonObject{{"enabled", false}, {"begin", 192}, {"end", 384}}));
+		QVERIFY(!Engine::projectJournal()->canUndo());
+	}
+
+	void setLoopBadParams()
+	{
+		ok("set_loop", {{"begin", 192}, {"end", 384}});
+		auto error = fail("set_loop");
+		QCOMPARE(error.code, int{ControlError::InvalidParams});
+		QCOMPARE(error.data["reason"].toString(), QString("no_params"));
+		error = fail("set_loop", {{"end", 192}});
+		QCOMPARE(error.data["reason"].toString(), QString("empty_loop"));
+		error = fail("set_loop", {{"begin", 384}});
+		QCOMPARE(error.data["reason"].toString(), QString("empty_loop"));
+		error = fail("set_loop", {{"begin", -1}});
+		QCOMPARE(error.data["param"].toString(), QString("begin"));
+		error = fail("set_loop", {{"enabled", 1}});
+		QCOMPARE(error.data["param"].toString(), QString("enabled"));
+		const auto& timeline = Engine::getSong()->getTimeline(Song::PlayMode::Song);
+		QCOMPARE(timeline.loopBegin().getTicks(), 192);
+		QCOMPARE(timeline.loopEnd().getTicks(), 384);
+	}
+
+	void undoAndRedo()
+	{
+		addInstrumentTrack("Bass");
+		auto* track = Engine::getSong()->tracks().back();
+		Engine::projectJournal()->clearJournal();
+		ok("set_param", {{"knob", "tracks/0/knobs/\"Volume\""}, {"value", 50}});
+		ok("set_param", {{"knob", "tracks/0/knobs/\"Volume\""}, {"value", 25}});
+
+		QCOMPARE(ok("undo"), QJsonObject{});
+		auto* volume = dynamic_cast<InstrumentTrack*>(track)->volumeModel();
+		QCOMPARE(volume->value(), 50.f);
+		QCOMPARE(ok("undo"), QJsonObject{});
+		QCOMPARE(volume->value(), 100.f);
+		QCOMPARE(ok("redo"), QJsonObject{});
+		QCOMPARE(volume->value(), 50.f);
+	}
+
+	void undoAndRedoWhenEmpty()
+	{
+		Engine::projectJournal()->clearJournal();
+		auto error = fail("undo");
+		QCOMPARE(error.code, int{ControlError::NotAllowed});
+		QCOMPARE(error.data["reason"].toString(), QString("nothing_to_undo"));
+		error = fail("redo");
+		QCOMPARE(error.code, int{ControlError::NotAllowed});
+		QCOMPARE(error.data["reason"].toString(), QString("nothing_to_redo"));
+		error = fail("undo", {{"steps", 2}});
+		QCOMPARE(error.code, int{ControlError::InvalidParams});
+	}
+
+	void saveProjectAsAndThenToCurrentFile()
+	{
+		newProjectWithNoFile();
+		QTemporaryDir dir;
+		auto* song = Engine::getSong();
+		addInstrumentTrack("Bass");
+		song->setModified();
+		const auto path = dir.filePath("song");
+
+		auto result = ok("save_project", {{"path", path}});
+		QCOMPARE(result, (QJsonObject{{"file", path + ".mmp"}, {"modified", false}}));
+		QVERIFY(QFileInfo(path + ".mmp").isFile());
+		QCOMPARE(song->projectFileName(), path + ".mmp");
+		QVERIFY(!song->isModified());
+		QCOMPARE(ok("get_project_summary")["file"].toString(), path + ".mmp");
+
+		// Save again to the current file, with or without its path
+		song->setModified();
+		result = ok("save_project");
+		QCOMPARE(result, (QJsonObject{{"file", path + ".mmp"}, {"modified", false}}));
+		QVERIFY(!song->isModified());
+		ok("save_project", {{"path", path + ".mmp"}});
+
+		// A compressed project
+		result = ok("save_project", {{"path", dir.filePath("other.mmpz")}});
+		QCOMPARE(result["file"].toString(), dir.filePath("other.mmpz"));
+		QVERIFY(QFileInfo(dir.filePath("other.mmpz")).isFile());
+	}
+
+	void saveProjectWithNoFile()
+	{
+		newProjectWithNoFile();
+		const auto error = fail("save_project");
+		QCOMPARE(error.code, int{ControlError::NotAllowed});
+		QCOMPARE(error.data["reason"].toString(), QString("no_file"));
+	}
+
+	void saveProjectNeedsOverwriteForAnotherFile()
+	{
+		newProjectWithNoFile();
+		QTemporaryDir dir;
+		const auto other = dir.filePath("other.mmp");
+		{
+			QFile file(other);
+			QVERIFY(file.open(QIODevice::WriteOnly));
+			file.write("old");
+		}
+		const auto error = fail("save_project", {{"path", other}});
+		QCOMPARE(error.code, int{ControlError::NotAllowed});
+		QCOMPARE(error.data["reason"].toString(), QString("file_exists"));
+		QVERIFY(Engine::getSong()->projectFileName().isEmpty());
+
+		ok("save_project", {{"path", other}, {"overwrite", true}});
+		QCOMPARE(Engine::getSong()->projectFileName(), other);
+		QVERIFY(QFileInfo(other).size() > 3);
+	}
+
+	void saveProjectBadPaths_data()
+	{
+		QTest::addColumn<QString>("path");
+		QTest::addColumn<QString>("reason");
+		QTest::newRow("relative") << "song.mmp" << "not_absolute";
+		QTest::newRow("other extension") << "<dir>/song.txt" << "bad_extension";
+		QTest::newRow("template") << "<dir>/song.mpt" << "bad_extension";
+		QTest::newRow("upper case extension") << "<dir>/song.MMP" << "bad_extension";
+		QTest::newRow("missing folder") << "<dir>/nope/song.mmp" << "folder_not_found";
+		QTest::newRow("folder") << "<dir>/sub.mmp" << "not_a_file";
+	}
+
+	void saveProjectBadPaths()
+	{
+		newProjectWithNoFile();
+		QFETCH(QString, path);
+		QFETCH(QString, reason);
+		QTemporaryDir dir;
+		QVERIFY(QDir(dir.path()).mkdir("sub.mmp"));
+		path.replace("<dir>", dir.path());
+		const auto error = fail("save_project", {{"path", path}, {"overwrite", true}});
+		QCOMPARE(error.code, int{ControlError::InvalidParams});
+		QCOMPARE(error.data["reason"].toString(), reason);
+		QCOMPARE(error.data["param"].toString(), QString("path"));
+		QVERIFY(Engine::getSong()->projectFileName().isEmpty());
+	}
+
+	void saveProjectRefusesSymlink()
+	{
+		newProjectWithNoFile();
+#ifdef LMMS_BUILD_WIN32
+		QSKIP("Windows needs extra rights to make a symlink");
+#else
+		QTemporaryDir dir;
+		const auto real = dir.filePath("real.mmp");
+		const auto link = dir.filePath("link.mmp");
+		{
+			QFile file(real);
+			QVERIFY(file.open(QIODevice::WriteOnly));
+		}
+		QVERIFY(QFile::link(real, link));
+		const auto error = fail("save_project", {{"path", link}, {"overwrite", true}});
+		QCOMPARE(error.code, int{ControlError::NotAllowed});
+		QCOMPARE(error.data["reason"].toString(), QString("symlink"));
+		QCOMPARE(QFileInfo(real).size(), 0);
+#endif
+	}
+
+	void methodsListAllSeventeenMethods()
+	{
+		const auto methods = ControlApi::methods();
+		QCOMPARE(methods.size(), 17);
+		for (const auto* name : {"set_tempo", "transport", "set_loop", "undo", "redo", "save_project"})
+		{
+			QVERIFY2(methods.contains(name), name);
+		}
 	}
 };
 

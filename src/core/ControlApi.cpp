@@ -34,6 +34,9 @@
 #include <optional>
 #include <vector>
 
+#include <QDir>
+#include <QFileInfo>
+#include <QDebug>
 #include <QJsonArray>
 #include <QSet>
 #include <QRandomGenerator>
@@ -54,6 +57,7 @@
 #include "ProjectJournal.h"
 #include "SampleClip.h"
 #include "Song.h"
+#include "Timeline.h"
 #include "Track.h"
 #include "volume.h"
 
@@ -769,6 +773,26 @@ QString playModeName(Song::PlayMode mode)
 	}
 }
 
+//! The transport object of get_project_summary and transport
+QJsonObject transportEntry(const Song* song)
+{
+	return {
+		{"state", transportState(song)},
+		{"mode", playModeName(song->playMode())},
+		{"position", static_cast<int>(song->getPlayPos(Song::PlayMode::Song).getTicks())},
+	};
+}
+
+//! The loop object of get_project_summary and set_loop
+QJsonObject loopEntry(const Timeline& timeline)
+{
+	return {
+		{"enabled", timeline.loopEnabled()},
+		{"begin", static_cast<int>(timeline.loopBegin().getTicks())},
+		{"end", static_cast<int>(timeline.loopEnd().getTicks())},
+	};
+}
+
 //! What a method gets besides its params
 struct Context
 {
@@ -867,14 +891,8 @@ QJsonObject getProjectSummary(const QJsonObject& raw, const Context& context)
 		{"ticks_per_bar", ticksPerBar},
 		{"beats_per_bar", ticksPerBar / static_cast<double>(DefaultTicksPerBar / 4)},
 		{"length", static_cast<int>(song->length()) * ticksPerBar},
-		{"transport", QJsonObject{
-			{"state", transportState(song)},
-			{"mode", playModeName(song->playMode())},
-			{"position", static_cast<int>(song->getPlayPos(Song::PlayMode::Song).getTicks())}}},
-		{"loop", QJsonObject{
-			{"enabled", timeline.loopEnabled()},
-			{"begin", static_cast<int>(timeline.loopBegin().getTicks())},
-			{"end", static_cast<int>(timeline.loopEnd().getTicks())}}},
+		{"transport", transportEntry(song)},
+		{"loop", loopEntry(timeline)},
 		{"tracks", tracks},
 	};
 }
@@ -1383,6 +1401,198 @@ QJsonObject setParam(const QJsonObject& raw, const Context& context)
 	return knobEntry(addressing, knob, path);
 }
 
+QJsonObject setTempo(const QJsonObject& raw, const Context&)
+{
+	const auto params = Params(raw, {"bpm"});
+	auto& tempo = Engine::getSong()->tempoModel();
+	const auto value = params.value("bpm");
+	if (!value.isDouble()) { raiseParam("bpm", "Param 'bpm' must be a number.", {{"reason", "bad_value"}}); }
+	const auto bpm = value.toDouble();
+	if (bpm != std::floor(bpm)) { raiseParam("bpm", "The tempo must be a whole number.", {{"reason", "not_whole"}}); }
+	if (bpm < tempo.minValue() || bpm > tempo.maxValue())
+	{
+		raiseParam("bpm", QString("The tempo must be from %1 to %2.").arg(tempo.minValue()).arg(tempo.maxValue()),
+			{{"reason", "out_of_range"}, {"min", tempo.minValue()}, {"max", tempo.maxValue()}});
+	}
+
+	// setValue takes one checkpoint, and none if the tempo does not change
+	tempo.setValue(static_cast<float>(bpm));
+	return {{"tempo", tempo.value()}};
+}
+
+//! Plays, pauses, stops or seeks the Song Editor. Each action is idempotent.
+//! No checkpoint: the play state is not part of the undo history.
+QJsonObject transport(const QJsonObject& raw, const Context&)
+{
+	const auto params = Params(raw, {"action", "position"});
+	const auto action = params.string("action");
+	static const auto actions = QStringList{"play", "pause", "stop", "seek"};
+	if (!actions.contains(action))
+	{
+		raiseParam("action", QString("'%1' is not a transport action.").arg(action),
+			{{"reason", "unknown_option"}, {"options", QJsonArray::fromStringList(actions)}});
+	}
+	const auto takesPosition = action == "play" || action == "seek";
+	if (params.has("position") && !takesPosition)
+	{
+		raiseParam("position", QString("The '%1' action takes no position.").arg(action));
+	}
+	auto position = std::optional<int>{};
+	if (action == "seek" || params.has("position")) { position = params.integer("position", 0); }
+
+	auto* song = Engine::getSong();
+	if (position) { song->setPlayPos(*position, Song::PlayMode::Song); }
+
+	const auto songMode = song->playMode() == Song::PlayMode::Song;
+	if (action == "play")
+	{
+		if (songMode && song->isPaused()) { song->togglePause(); }
+		else if (!songMode || !song->isPlaying()) { song->playSong(); }
+	}
+	else if (action == "pause")
+	{
+		if (songMode && song->isPlaying()) { song->togglePause(); }
+	}
+	else if (action == "stop")
+	{
+		song->stop();
+	}
+	return transportEntry(song);
+}
+
+//! Changes the loop of the Song Editor. Cannot be undone, the same as in the GUI.
+QJsonObject setLoop(const QJsonObject& raw, const Context&)
+{
+	const auto params = Params(raw, {"enabled", "begin", "end"});
+	if (raw.isEmpty())
+	{
+		raise(ControlError::InvalidParams, "Give at least one of 'enabled', 'begin' and 'end'.",
+			{{"reason", "no_params"}});
+	}
+	if (params.has("enabled") && !params.value("enabled").isBool())
+	{
+		raiseParam("enabled", "Param 'enabled' must be true or false.");
+	}
+
+	auto& timeline = Engine::getSong()->getTimeline(Song::PlayMode::Song);
+	const auto begin = params.has("begin") ? params.integer("begin", 0) : timeline.loopBegin().getTicks();
+	const auto end = params.has("end") ? params.integer("end", 0) : timeline.loopEnd().getTicks();
+	if (end <= begin)
+	{
+		raise(ControlError::InvalidParams, "The loop end must be after the loop begin.",
+			{{"reason", "empty_loop"}, {"begin", begin}, {"end", end}});
+	}
+
+	timeline.setLoopPoints(TimePos{begin}, TimePos{end});
+	if (params.has("enabled")) { timeline.setLoopEnabled(params.value("enabled").toBool()); }
+	return loopEntry(timeline);
+}
+
+//! Undoes the most recent change in LMMS, which can be the user's own edit
+QJsonObject undo(const QJsonObject& raw, const Context&)
+{
+	Params{raw, {}};
+	auto* journal = Engine::projectJournal();
+	if (!journal->canUndo())
+	{
+		raise(ControlError::NotAllowed, "There is nothing to undo.", {{"reason", "nothing_to_undo"}});
+	}
+	journal->undo();
+	return {};
+}
+
+QJsonObject redo(const QJsonObject& raw, const Context&)
+{
+	Params{raw, {}};
+	auto* journal = Engine::projectJournal();
+	if (!journal->canRedo())
+	{
+		raise(ControlError::NotAllowed, "There is nothing to redo.", {{"reason", "nothing_to_redo"}});
+	}
+	journal->redo();
+	return {};
+}
+
+//! Gives the file that save_project writes to, or raises an error. It never asks the user.
+QString saveTarget(const Params& params, const QString& currentFile)
+{
+	if (!params.has("path"))
+	{
+		if (currentFile.isEmpty())
+		{
+			raise(ControlError::NotAllowed, "The project has no file yet. Give a 'path'.", {{"reason", "no_file"}});
+		}
+		return currentFile;
+	}
+
+	auto path = params.string("path");
+	if (!QDir::isAbsolutePath(path))
+	{
+		raiseParam("path", "Param 'path' must be an absolute path.", {{"reason", "not_absolute"}});
+	}
+	path = QDir::cleanPath(path);
+	const auto suffix = QFileInfo(path).suffix();
+	if (suffix.isEmpty()) { path += ".mmp"; }
+	else if (suffix != "mmp" && suffix != "mmpz")
+	{
+		raiseParam("path", "The file must end in .mmp or .mmpz.",
+			{{"reason", "bad_extension"}, {"valid", QJsonArray{"mmp", "mmpz"}}});
+	}
+
+	const auto info = QFileInfo(path);
+	if (!info.dir().exists())
+	{
+		raiseParam("path", "The folder does not exist.", {{"reason", "folder_not_found"}});
+	}
+	if (info.exists() && !info.isSymLink() && !info.isFile())
+	{
+		raiseParam("path", "The path is not a file.", {{"reason", "not_a_file"}});
+	}
+	const auto isCurrent = !currentFile.isEmpty()
+		&& info.absoluteFilePath() == QFileInfo(currentFile).absoluteFilePath();
+	if ((info.exists() || info.isSymLink()) && !isCurrent
+		&& !(params.has("overwrite") && params.value("overwrite").toBool()))
+	{
+		raise(ControlError::NotAllowed, "The file exists. Set 'overwrite' to true to replace it.",
+			{{"reason", "file_exists"}, {"file", path}});
+	}
+	return path;
+}
+
+//! Saves the project to its file or to a new file. No dialog opens and no project
+//! bundle is made. Each save prints the full path to the console.
+QJsonObject saveProject(const QJsonObject& raw, const Context&)
+{
+	const auto params = Params(raw, {"path", "overwrite"});
+	if (params.has("overwrite") && !params.value("overwrite").isBool())
+	{
+		raiseParam("overwrite", "Param 'overwrite' must be true or false.");
+	}
+
+	auto* song = Engine::getSong();
+	const auto file = saveTarget(params, song->projectFileName());
+	const auto info = QFileInfo(file);
+	if (info.isSymLink())
+	{
+		raise(ControlError::NotAllowed, "The file is a symbolic link. The control socket does not save to links.",
+			{{"reason", "symlink"}, {"file", file}});
+	}
+	if (!QFileInfo(info.absolutePath()).isWritable() || (info.exists() && !info.isWritable()))
+	{
+		raise(ControlError::NotAllowed, "LMMS cannot write to this file.", {{"reason", "write_failed"}, {"file", file}});
+	}
+
+	// guiSaveProjectAs sets the project file name and clears the modified flag.
+	// The default save options make no project bundle.
+	song->getSaveOptions().setDefaultOptions();
+	if (!song->guiSaveProjectAs(file))
+	{
+		raise(ControlError::NotAllowed, "LMMS could not write the file.", {{"reason", "write_failed"}, {"file", file}});
+	}
+	qInfo().noquote() << "Control socket: saved the project to" << song->projectFileName();
+	return {{"file", song->projectFileName()}, {"modified", song->isModified()}};
+}
+
 const std::map<QString, Method>& methodTable()
 {
 	static const auto table = std::map<QString, Method>{
@@ -1397,6 +1607,12 @@ const std::map<QString, Method>& methodTable()
 		{"add_midi_clip", addMidiClip},
 		{"set_notes", setNotes},
 		{"set_param", setParam},
+		{"set_tempo", setTempo},
+		{"transport", transport},
+		{"set_loop", setLoop},
+		{"undo", undo},
+		{"redo", redo},
+		{"save_project", saveProject},
 	};
 	return table;
 }
