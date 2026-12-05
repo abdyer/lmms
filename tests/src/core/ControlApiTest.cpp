@@ -22,6 +22,7 @@
  *
  */
 
+#include <cstdio>
 #include <QDir>
 #include <QDomDocument>
 #include <QFile>
@@ -195,6 +196,8 @@ private slots:
 
 	void init()
 	{
+		std::fprintf(stderr, "START %s\n", QTest::currentTestFunction());
+		std::fflush(stderr);
 		Engine::getSong()->clearProject();
 	}
 
