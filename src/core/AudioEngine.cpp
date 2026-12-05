@@ -38,6 +38,7 @@
 #include "ConfigManager.h"
 
 #include <algorithm>
+#include <vector>
 
 // platform-specific audio-interface-classes
 #include "AudioAlsa.h"
@@ -540,17 +541,38 @@ void AudioEngine::removePlayHandle(PlayHandle * ph)
 void AudioEngine::removePlayHandlesOfTypes(Track * track, PlayHandle::Types types)
 {
 	requestChangeInModel();
+	const auto deleteHandle = [](PlayHandle* handle) {
+		handle->audioBusHandle()->removePlayHandle(handle);
+		if (handle->type() == PlayHandle::Type::NotePlayHandle)
+		{
+			NotePlayHandleManager::release(static_cast<NotePlayHandle*>(handle));
+		}
+		else { delete handle; }
+	};
+
+	// A play handle that was added in this audio period is still in the queue of
+	// new play handles. If we do not remove it there, the audio thread plays it
+	// after the track is deleted. Take the full queue and push back the handles
+	// that stay: other threads can push to the queue at the same time.
+	auto keep = std::vector<PlayHandle*>{};
+	for (LocklessListElement* e = m_newPlayHandles.popList(); e;)
+	{
+		auto* handle = e->value;
+		LocklessListElement* next = e->next;
+		m_newPlayHandles.free(e);
+		e = next;
+		if (handle->isFromTrack(track) && (handle->type() & types)) { deleteHandle(handle); }
+		else { keep.push_back(handle); }
+	}
+	// popList gives the newest handle first, so push back in reverse order
+	for (auto it = keep.rbegin(); it != keep.rend(); ++it) { m_newPlayHandles.push(*it); }
+
 	PlayHandleList::Iterator it = m_playHandles.begin();
 	while( it != m_playHandles.end() )
 	{
 		if ((*it)->isFromTrack(track) && ((*it)->type() & types))
 		{
-			(*it)->audioBusHandle()->removePlayHandle(*it);
-			if((*it)->type() == PlayHandle::Type::NotePlayHandle)
-			{
-				NotePlayHandleManager::release((NotePlayHandle*)*it);
-			}
-			else delete *it;
+			deleteHandle(*it);
 			it = m_playHandles.erase(it);
 		}
 		else

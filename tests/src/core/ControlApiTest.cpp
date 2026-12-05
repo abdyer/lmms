@@ -22,8 +22,6 @@
  *
  */
 
-#include <algorithm>
-
 #include <QDir>
 #include <QDomDocument>
 #include <QFile>
@@ -33,7 +31,6 @@
 #include <QTemporaryDir>
 #include <QtTest>
 
-#include "AudioEngine.h"
 #include "AutomatableModel.h"
 #include "ConfigManager.h"
 #include "ControlApi.h"
@@ -44,7 +41,6 @@
 #include "MidiClip.h"
 #include "Note.h"
 #include "PathUtil.h"
-#include "PlayHandle.h"
 #include "PatternStore.h"
 #include "PatternTrack.h"
 #include "ProjectJournal.h"
@@ -176,29 +172,7 @@ private:
 	{
 		const auto reply = m_api->call("add_instrument_track", {{"plugin", plugin}});
 		if (!reply.ok) { return nullptr; }
-		auto* track = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks().back());
-		waitForInstrumentPlayHandle(track);
-		return track;
-	}
-
-	//! Waits until the audio thread has taken the play handle of a single-stream
-	//! instrument (Sf2 Player, GIG Player, OpulenZ, ZynAddSubFX). Until then the
-	//! handle is in the queue of new play handles, which
-	//! AudioEngine::removePlayHandlesOfTypes does not search: a track deleted
-	//! then leaves a handle that plays a deleted instrument.
-	static void waitForInstrumentPlayHandle(InstrumentTrack* track)
-	{
-		if (!track->instrument() || !track->instrument()->isSingleStreamed()) { return; }
-		const auto taken = [track] {
-			auto* engine = Engine::audioEngine();
-			engine->requestChangeInModel();
-			const auto found = std::ranges::any_of(engine->playHandles(), [track](const PlayHandle* handle) {
-				return handle->type() == PlayHandle::Type::InstrumentPlayHandle && handle->isFromTrack(track);
-			});
-			engine->doneChangeInModel();
-			return found;
-		};
-		QTRY_VERIFY_WITH_TIMEOUT(taken(), 5000);
+		return dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks().back());
 	}
 
 private slots:
@@ -887,6 +861,21 @@ private slots:
 		QCOMPARE(row->numOfClips(), 1);
 		QCOMPARE(row->getClip(0), chorusClip);
 		QCOMPARE(dynamic_cast<PatternTrack*>(Engine::getSong()->tracks().front())->patternIndex(), 0);
+	}
+
+	void removeTrackAtOnceAfterSingleStreamInstrument()
+	{
+		// The play handle of a single-stream instrument stays in the queue of new
+		// play handles until the next audio period. Remove the track before that,
+		// then let the audio thread run: it must not play the deleted instrument.
+		for (int i = 0; i < 5; ++i)
+		{
+			const auto reply = m_api->call("add_instrument_track", {{"plugin", "opulenz"}});
+			if (!reply.ok) { QSKIP("OpulenZ did not load"); }
+			ok("remove_track", {{"track", "tracks/0"}});
+		}
+		QTest::qWait(100);
+		QVERIFY(Engine::getSong()->tracks().empty());
 	}
 
 	void renameTrack()
@@ -1758,8 +1747,6 @@ private slots:
 		// OpulenZ sets its operator knobs during the load: still one undo step
 		QCOMPARE(ok("undo"), QJsonObject{});
 		QVERIFY(!Engine::projectJournal()->canUndo());
-		// The undo made a new OpulenZ, with a new play handle
-		waitForInstrumentPlayHandle(track);
 	}
 
 	void loadFilePathErrors()
