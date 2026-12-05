@@ -26,6 +26,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
+#include <QSet>
 #include <QTemporaryDir>
 #include <QtTest>
 
@@ -539,7 +540,129 @@ private slots:
 		QCOMPARE(error.data["reason"].toString(), QString("ambiguous_path"));
 		const auto matches = error.data["matches"].toArray();
 		QCOMPARE(matches.size(), 2);
-		QCOMPARE(matches[1].toObject()["handle"].toString(), QString("%1:knob:%2").arg(m_api->gen()).arg(twin->id()));
+		QCOMPARE(matches[0].toObject()["path"].toString(), QString("tracks/\"Bass\"/knobs/\"Volume\"#0"));
+		QCOMPARE(matches[1].toObject()["path"].toString(), QString("tracks/\"Bass\"/knobs/\"Volume\"#1"));
+		const auto twinHandle = QString("%1:knob:%2").arg(m_api->gen()).arg(twin->id());
+		QCOMPARE(matches[1].toObject()["handle"].toString(), twinHandle);
+
+		// The path with the suffix selects one knob, and list_params gives that path
+		const auto knob = ok("list_params", {{"target", "tracks/\"Bass\"/knobs/\"Volume\"#1"}})["knobs"][0].toObject();
+		QCOMPARE(knob["handle"].toString(), twinHandle);
+		QCOMPARE(knob["path"].toString(), QString("tracks/\"Bass\"/knobs/\"Volume\"#1"));
+		const auto summary = ok("list_params", {{"target", "tracks/\"Bass\""}})["knobs"].toArray();
+		auto paths = QStringList{};
+		for (const auto& entry : summary) { paths << entry.toObject()["path"].toString(); }
+		QVERIFY(paths.contains("tracks/\"Bass\"/knobs/\"Volume\"#0"));
+		QVERIFY(!paths.contains("tracks/\"Bass\"/knobs/\"Volume\""));
+	}
+
+	void cutoffGroupAndKnobHaveSuffixes()
+	{
+		auto* track = addInstrumentTrack("Bass");
+		if (!hasTripleOscillator(track)) { QSKIP("TripleOscillator cannot load in this test executable"); }
+		const auto envelopes = QString("tracks/\"Bass\"/knobs/\"Envelopes/LFOs\"");
+
+		// #0 is the envelope group of the filter cutoff
+		const auto group = ok("list_params", {{"target", envelopes + "/\"Cutoff frequency\"#0"}});
+		QCOMPARE(group["target"].toObject()["path"].toString(), envelopes + "/\"Cutoff frequency\"#0");
+		const auto groupKnobs = group["knobs"].toArray();
+		QVERIFY(groupKnobs.size() > 3);
+		for (const auto& entry : groupKnobs)
+		{
+			QVERIFY(entry.toObject()["path"].toString().startsWith(envelopes + "/\"Cutoff frequency\"#0/"));
+		}
+
+		// #1 is the filter cutoff knob
+		const auto knob = ok("set_param", {{"knob", envelopes + "/\"Cutoff frequency\"#1"}, {"value", 2000}});
+		QCOMPARE(knob["path"].toString(), envelopes + "/\"Cutoff frequency\"#1");
+		QCOMPARE(knob["value"].toDouble(), 2000.0);
+
+		// set_param on the group is still wrong_object
+		const auto onGroup = fail("set_param", {{"knob", envelopes + "/\"Cutoff frequency\"#0"}, {"value", 1}});
+		QCOMPARE(onGroup.data["reason"].toString(), QString("wrong_object"));
+
+		// The bare name is ambiguous, and the error gives both paths
+		const auto error = fail("set_param", {{"knob", envelopes + "/\"Cutoff frequency\""}, {"value", 2000}});
+		QCOMPARE(error.code, int{ControlError::InvalidParams});
+		QCOMPARE(error.data["reason"].toString(), QString("ambiguous_path"));
+		const auto matches = error.data["matches"].toArray();
+		QCOMPARE(matches.size(), 2);
+		QCOMPARE(matches[0].toObject()["path"].toString(), envelopes + "/\"Cutoff frequency\"#0");
+		QVERIFY(!matches[0].toObject().contains("handle"));
+		QCOMPARE(matches[1].toObject()["path"].toString(), envelopes + "/\"Cutoff frequency\"#1");
+		QCOMPARE(matches[1].toObject()["handle"], knob["handle"]);
+		QVERIFY(error.message.contains("#<n>"));
+	}
+
+	void badOccurrenceSuffix()
+	{
+		auto* track = addInstrumentTrack("Bass");
+		if (!hasTripleOscillator(track)) { QSKIP("TripleOscillator cannot load in this test executable"); }
+		const auto envelopes = QString("tracks/\"Bass\"/knobs/\"Envelopes/LFOs\"");
+		const auto error = fail("list_params", {{"target", envelopes + "/\"Cutoff frequency\"#2"}});
+		QCOMPARE(error.code, int{ControlError::NotFound});
+		QCOMPARE(error.data["reason"].toString(), QString("path_not_found"));
+		QCOMPARE(error.data["segment"].toString(), QString("\"Cutoff frequency\"#2"));
+
+		const auto unique = fail("list_params", {{"target", "tracks/\"Bass\"/knobs/\"Volume\"#1"}});
+		QCOMPARE(unique.data["reason"].toString(), QString("path_not_found"));
+
+		// The suffix is only for knob names, and needs digits
+		for (const auto* address : {"tracks/\"Bass\"#0", "tracks/\"Bass\"/knobs/\"Volume\"#",
+			"tracks/\"Bass\"/knobs/\"Volume\"#x", "tracks/\"Bass\"/knobs/\"Volume\"#-1",
+			"tracks/\"Bass\"/knobs/\"Volume\"#1234567890"})
+		{
+			const auto bad = fail("list_params", {{"target", address}});
+			QCOMPARE(bad.data["reason"].toString(), QString("bad_address"));
+		}
+	}
+
+	void everyKnobPathIsUniqueAndResolves()
+	{
+		// One track for each instrument plugin, and one of each other track kind
+		auto skipped = QStringList{};
+		for (const auto& plugin : ok("list_plugins")["plugins"].toArray())
+		{
+			const auto name = plugin.toObject()["name"].toString();
+			const auto reply = m_api->call("add_instrument_track", {{"plugin", name}});
+			if (!reply.ok) { skipped << name; }
+		}
+		if (!skipped.isEmpty()) { qWarning() << "These plugins did not load and are skipped:" << skipped; }
+		Track::create(Track::Type::Sample, Engine::getSong());
+		Track::create(Track::Type::Pattern, Engine::getSong());
+		Track::create(Track::Type::Automation, Engine::getSong());
+
+		auto total = 0;
+		for (const auto& entry : ok("list_tracks")["tracks"].toArray())
+		{
+			const auto trackPath = entry.toObject()["path"].toString();
+			const auto summary = ok("list_params", {{"target", trackPath}});
+			auto knobs = summary["knobs"].toArray();
+			for (const auto& group : summary["groups"].toArray())
+			{
+				for (const auto& knob : ok("list_params", {{"target", group.toObject()["path"]}})["knobs"].toArray())
+				{
+					knobs.append(knob);
+				}
+			}
+
+			auto seen = QSet<QString>{};
+			for (const auto& item : knobs)
+			{
+				const auto knob = item.toObject();
+				const auto path = knob["path"].toString();
+				QVERIFY2(!seen.contains(path), qPrintable("Path listed twice: " + path));
+				seen.insert(path);
+
+				const auto reply = m_api->call("list_params", {{"target", path}});
+				QVERIFY2(reply.ok, qPrintable(path + ": " + reply.error.message));
+				const auto resolved = reply.result["knobs"][0].toObject();
+				QVERIFY2(resolved["handle"] == knob["handle"], qPrintable("Path resolves to another knob: " + path));
+				QCOMPARE(resolved["path"].toString(), path);
+			}
+			total += seen.size();
+		}
+		qInfo() << "Checked" << total << "knob paths";
 	}
 
 	void listParamsOfClip()

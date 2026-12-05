@@ -37,6 +37,7 @@
 #include <QDebug>
 #include <QDir>
 #include <QFileInfo>
+#include <QHash>
 #include <QJsonArray>
 #include <QRandomGenerator>
 #include <QSet>
@@ -164,11 +165,13 @@ private:
 // Paths
 // ---------------------------------------------------------------------------
 
-//! One segment of a path: a quoted name or a number
+//! One segment of a path: a quoted name or a number. A quoted name can have
+//! an occurrence suffix "#<n>", which selects one of the siblings with that name.
 struct Segment
 {
 	bool quoted = false;
 	QString text;
+	std::optional<int> occurrence;
 	int index() const { return text.toInt(); }
 	QString toString() const;
 };
@@ -181,9 +184,15 @@ QString quote(const QString& name)
 	return '"' + escaped + '"';
 }
 
+//! Gives a path segment for a name, with "#<n>" if the name has an occurrence
+QString nameSegment(const QString& name, std::optional<int> occurrence)
+{
+	return occurrence ? QString("%1#%2").arg(quote(name)).arg(*occurrence) : quote(name);
+}
+
 QString Segment::toString() const
 {
-	return quoted ? quote(text) : text;
+	return quoted ? nameSegment(text, occurrence) : text;
 }
 
 //! Splits a path into segments. Gives false if the syntax is wrong.
@@ -211,6 +220,15 @@ bool splitPath(const QString& path, std::vector<Segment>& out)
 				else { seg.text += c; }
 			}
 			if (!closed) { return false; }
+			if (i < n && path[i] == '#')
+			{
+				++i;
+				auto digits = QString{};
+				while (i < n && path[i] >= '0' && path[i] <= '9') { digits += path[i++]; }
+				// Nine digits or less, so the number fits in an int
+				if (digits.isEmpty() || digits.size() > 9) { return false; }
+				seg.occurrence = digits.toInt();
+			}
 		}
 		else
 		{
@@ -295,8 +313,13 @@ QString clipKind(const Clip* clip)
 struct KnobNode
 {
 	QString name;
+	//! Set when siblings have the same name: 0, 1, ... in tree order
+	std::optional<int> occurrence;
 	AutomatableModel* knob = nullptr;
 	std::vector<std::unique_ptr<KnobNode>> children;
+
+	//! The path segment of this node, with "#<n>" if its name is repeated
+	QString segment() const { return nameSegment(name, occurrence); }
 
 	int knobCount() const
 	{
@@ -311,7 +334,7 @@ struct KnobNode
 		for (const auto& child : children)
 		{
 			auto childSegments = segments;
-			childSegments << child->name;
+			childSegments << child->segment();
 			child->collectKnobs(out, childSegments);
 		}
 	}
@@ -342,6 +365,24 @@ void addKnobNodes(QObject* object, KnobNode& parent)
 	}
 }
 
+//! Removes the nodes with no knob at or below them (for example the "Graph"
+//! models), then numbers the siblings that have the same name
+void finishKnobNodes(KnobNode& node)
+{
+	auto& children = node.children;
+	children.erase(std::remove_if(children.begin(), children.end(),
+		[](const std::unique_ptr<KnobNode>& child) { return child->knobCount() == 0; }), children.end());
+
+	auto seen = QHash<QString, int>{};
+	for (const auto& child : children) { ++seen[child->name]; }
+	auto next = QHash<QString, int>{};
+	for (auto& child : children)
+	{
+		if (seen[child->name] > 1) { child->occurrence = next[child->name]++; }
+		finishKnobNodes(*child);
+	}
+}
+
 KnobNode knobTree(Track* track)
 {
 	auto root = KnobNode{};
@@ -359,6 +400,7 @@ KnobNode knobTree(Track* track)
 			root.children.push_back(std::move(node));
 		}
 	}
+	finishKnobNodes(root);
 	return root;
 }
 
@@ -393,10 +435,11 @@ public:
 		return QString("%1/clips/%2").arg(trackPath(clip->getTrack())).arg(index);
 	}
 
+	//! The segments are path segments, already quoted and with "#<n>" where needed
 	static QString knobPath(const QString& trackPath, const QStringList& segments)
 	{
 		auto path = trackPath + "/knobs";
-		for (const auto& segment : segments) { path += '/' + quote(segment); }
+		for (const auto& segment : segments) { path += '/' + segment; }
 		return path;
 	}
 
@@ -421,7 +464,7 @@ struct Target
 	Clip* clip = nullptr;
 	AutomatableModel* knob = nullptr;
 	//! For a knob path: the segments below "knobs" (empty for the whole tree)
-	std::optional<QStringList> knobSegments;
+	std::optional<std::vector<Segment>> knobSegments;
 };
 
 class Resolver
@@ -585,6 +628,12 @@ private:
 		if (!splitPath(path, segments) || segments.size() < 2) { badAddress(param, path); }
 
 		if (!segments[1].quoted && !isIndex(segments[1])) { badAddress(param, path); }
+		// Only knob names take an occurrence suffix
+		for (auto i = std::size_t{0}; i < segments.size(); ++i)
+		{
+			const auto inKnobs = i >= 3 && !segments[2].quoted && segments[2].text == "knobs";
+			if (segments[i].occurrence && !inKnobs) { badAddress(param, path); }
+		}
 
 		auto target = Target{};
 		target.track = resolveTrackSegment(param, segments[1]);
@@ -607,11 +656,11 @@ private:
 		}
 		if (!section.quoted && section.text == "knobs")
 		{
-			auto knobSegments = QStringList{};
+			auto knobSegments = std::vector<Segment>{};
 			for (auto i = std::size_t{3}; i < segments.size(); ++i)
 			{
 				if (!segments[i].quoted) { badAddress(param, path); }
-				knobSegments << segments[i].text;
+				knobSegments.push_back(segments[i]);
 			}
 			target.knobSegments = knobSegments;
 			return target;
@@ -720,43 +769,53 @@ QJsonObject knobEntry(const Addressing& addressing, AutomatableModel* knob, cons
 	return entry;
 }
 
-//! Walks down the knob tree, one level for each segment of a knob path
-const KnobNode* walkKnobs(const KnobNode& tree, const QStringList& segments, const Addressing& addressing,
-	const QString& param)
+//! Walks down the knob tree, one level for each segment of a knob path.
+//! A name that is repeated at its level needs the suffix "#<n>". Puts the
+//! segments of the path, as list_params gives them, in canonical.
+const KnobNode* walkKnobs(const KnobNode& tree, const std::vector<Segment>& segments, const Addressing& addressing,
+	const QString& trackPath, const QString& param, QStringList& canonical)
 {
 	const auto* node = &tree;
+	canonical.clear();
 	for (const auto& segment : segments)
 	{
 		auto matches = std::vector<const KnobNode*>{};
 		for (const auto& child : node->children)
 		{
-			if (child->name == segment) { matches.push_back(child.get()); }
+			if (child->name == segment.text) { matches.push_back(child.get()); }
 		}
-		if (matches.empty())
+		const auto occurrence = segment.occurrence.value_or(0);
+		if (matches.empty() || occurrence >= static_cast<int>(matches.size()))
 		{
 			auto names = QStringList{};
 			for (const auto& child : node->children)
 			{
 				if (!names.contains(child->name)) { names << child->name; }
 			}
-			raise(ControlError::NotFound, QString("Nothing matches %1 in the path.").arg(quote(segment)),
-				{{"reason", "path_not_found"}, {"param", param}, {"segment", quote(segment)},
+			raise(ControlError::NotFound, QString("Nothing matches %1 in the path.").arg(segment.toString()),
+				{{"reason", "path_not_found"}, {"param", param}, {"segment", segment.toString()},
 				 {"names", QJsonArray::fromStringList(names)}});
 		}
-		if (matches.size() > 1)
+		if (matches.size() > 1 && !segment.occurrence)
 		{
 			auto list = QJsonArray{};
 			for (const auto* match : matches)
 			{
-				auto entry = QJsonObject{{"name", match->name}, {"count", match->knobCount()}};
+				auto entry = QJsonObject{
+					{"name", match->name},
+					{"path", Addressing::knobPath(trackPath, canonical + QStringList{match->segment()})},
+					{"count", match->knobCount()},
+				};
 				if (match->knob) { entry["handle"] = addressing.handle("knob", match->knob); }
 				list.append(entry);
 			}
 			raiseParam(param,
-				QString("More than one item is named %1 at this level. Use a knob handle.").arg(quote(segment)),
-				{{"reason", "ambiguous_path"}, {"segment", quote(segment)}, {"matches", list}});
+				QString("More than one item is named %1 at this level. Use the path with #<n>.")
+					.arg(segment.toString()),
+				{{"reason", "ambiguous_path"}, {"segment", segment.toString()}, {"matches", list}});
 		}
-		node = matches[0];
+		node = matches[occurrence];
+		canonical << node->segment();
 	}
 	return node;
 }
@@ -1039,8 +1098,8 @@ QJsonObject listParams(const QJsonObject& raw, const Context& context)
 		return {{"target", targetRef}, {"knobs", knobs}};
 	}
 
-	const auto segments = target.knobSegments.value_or(QStringList{});
-	if (segments.isEmpty())
+	const auto segments = target.knobSegments.value_or(std::vector<Segment>{});
+	if (segments.empty())
 	{
 		// Summary mode: the knobs directly under the track, and the groups below it
 		auto groups = QJsonArray{};
@@ -1048,12 +1107,12 @@ QJsonObject listParams(const QJsonObject& raw, const Context& context)
 		{
 			if (child->knob)
 			{
-				knobs.append(knobEntry(addressing, child->knob, Addressing::knobPath(trackPath, {child->name})));
+				knobs.append(knobEntry(addressing, child->knob, Addressing::knobPath(trackPath, {child->segment()})));
 			}
 			if (!child->children.empty())
 			{
 				groups.append(QJsonObject{
-					{"path", Addressing::knobPath(trackPath, {child->name})},
+					{"path", Addressing::knobPath(trackPath, {child->segment()})},
 					{"name", child->name},
 					{"count", child->knobCount() - (child->knob ? 1 : 0)},
 				});
@@ -1063,15 +1122,16 @@ QJsonObject listParams(const QJsonObject& raw, const Context& context)
 	}
 
 	// Sub-path: walk down one level for each segment
-	const auto* node = walkKnobs(tree, segments, addressing, "target");
+	auto canonical = QStringList{};
+	const auto* node = walkKnobs(tree, segments, addressing, trackPath, "target", canonical);
 
 	auto below = std::vector<std::pair<const KnobNode*, QStringList>>{};
-	node->collectKnobs(below, segments);
+	node->collectKnobs(below, canonical);
 	for (const auto& [knobNode, knobSegments] : below)
 	{
 		knobs.append(knobEntry(addressing, knobNode->knob, Addressing::knobPath(trackPath, knobSegments)));
 	}
-	return {{"target", QJsonObject{{"path", Addressing::knobPath(trackPath, segments)}}}, {"knobs", knobs}};
+	return {{"target", QJsonObject{{"path", Addressing::knobPath(trackPath, canonical)}}}, {"knobs", knobs}};
 }
 
 // ---------------------------------------------------------------------------
@@ -1375,7 +1435,7 @@ QJsonObject setParam(const QJsonObject& raw, const Context& context)
 	const auto target = Resolver(context.gen, addressing).resolve("knob", params.string("knob"));
 	const auto value = params.value("value");
 
-	if (target.clip || (!target.knob && target.knobSegments.value_or(QStringList{}).isEmpty()))
+	if (target.clip || (!target.knob && target.knobSegments.value_or(std::vector<Segment>{}).empty()))
 	{
 		raiseParam("knob", "Param 'knob' must address a knob.", {{"reason", "wrong_object"}});
 	}
@@ -1397,10 +1457,11 @@ QJsonObject setParam(const QJsonObject& raw, const Context& context)
 	}
 	else
 	{
-		const auto* node = walkKnobs(tree, *target.knobSegments, addressing, "knob");
+		auto canonical = QStringList{};
+		const auto* node = walkKnobs(tree, *target.knobSegments, addressing, trackPath, "knob", canonical);
 		if (!node->knob) { raiseParam("knob", "This path is a group, not a knob.", {{"reason", "wrong_object"}}); }
 		knob = node->knob;
-		path = Addressing::knobPath(trackPath, *target.knobSegments);
+		path = Addressing::knobPath(trackPath, canonical);
 	}
 
 	// setValue takes one checkpoint, and none if the value does not change

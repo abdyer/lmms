@@ -42,9 +42,11 @@ foreach(LMMS_TEST_SRC IN LISTS LMMS_TESTS)
 endforeach()
 
 if(LMMS_HAVE_CONTROL_SOCKET)
-	# ControlApiTest loads the real TripleOscillator plugin from the build tree.
-	# The plugin finds the LMMS symbols in the test executable.
-	add_dependencies(ControlApiTest tripleoscillator)
+	# ControlApiTest loads the real plugins from the build tree: TripleOscillator,
+	# and every instrument plugin for the knob path test.
+	# The plugins find the LMMS symbols in the test executable.
+	get_property(PLUGINS_BUILT GLOBAL PROPERTY PLUGINS_BUILT)
+	add_dependencies(ControlApiTest ${PLUGINS_BUILT})
 	set_target_properties(ControlApiTest PROPERTIES ENABLE_EXPORTS ON)
 	set_tests_properties(ControlApiTest PROPERTIES
 		ENVIRONMENT "LMMS_PLUGIN_DIR=${CMAKE_BINARY_DIR}/plugins"
