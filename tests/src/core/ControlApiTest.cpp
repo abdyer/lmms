@@ -39,6 +39,8 @@
 #include "lmmsconfig.h"
 #include "MidiClip.h"
 #include "Note.h"
+#include "PatternStore.h"
+#include "PatternTrack.h"
 #include "ProjectJournal.h"
 #include "SampleClip.h"
 #include "Song.h"
@@ -236,7 +238,9 @@ private slots:
 		QCOMPARE(drums["type"].toString(), QString("sample"));
 		QCOMPARE(drums["path"].toString(), QString("tracks/\"Drums\""));
 		QVERIFY(!drums.contains("instrument"));
-		QVERIFY(!drums.contains("volume"));
+		QCOMPARE(drums["volume"].toDouble(), 100.0);
+		QCOMPARE(drums["pan"].toDouble(), 0.0);
+		QVERIFY(drums.contains("mixer_channel"));
 	}
 
 	void listTracksByPathIndexAndHandle()
@@ -698,7 +702,8 @@ private slots:
 	void methodsListTheEditMethods()
 	{
 		const auto methods = ControlApi::methods();
-		for (const auto* name : {"add_instrument_track", "remove_track", "add_midi_clip", "set_notes", "set_param"})
+		for (const auto* name : {"add_instrument_track", "remove_track", "rename_track", "add_midi_clip", "set_notes",
+			"set_param"})
 		{
 			QVERIFY2(methods.contains(name), name);
 		}
@@ -759,14 +764,117 @@ private slots:
 		QCOMPARE(error.data["reason"].toString(), QString("not_found"));
 	}
 
-	void removeTrackOfWrongType()
+	void removeTrackOfEveryKind()
 	{
+		addInstrumentTrack("Bass");
 		Track::create(Track::Type::Sample, Engine::getSong())->setName("Drums");
-		const auto error = fail("remove_track", {{"track", "tracks/\"Drums\""}});
-		QCOMPARE(error.code, int{ControlError::InvalidParams});
-		QCOMPARE(error.data["reason"].toString(), QString("wrong_track_type"));
-		QCOMPARE(error.data["param"].toString(), QString("track"));
+		Track::create(Track::Type::Pattern, Engine::getSong())->setName("Beat");
+		Track::create(Track::Type::Automation, Engine::getSong())->setName("Sweep");
+
+		auto hooked = QList<Track*>{};
+		m_api->setTrackViewRemover([&](Track* track) { hooked << track; });
+		for (const auto& [name, type] : std::vector<std::pair<QString, QString>>{
+			{"Drums", "sample"}, {"Beat", "pattern"}, {"Sweep", "automation"}})
+		{
+			const auto removed = ok("remove_track", {{"track", QString("tracks/\"%1\"").arg(name)}})["removed"]
+				.toObject();
+			QCOMPARE(removed["name"].toString(), name);
+			QCOMPARE(removed["type"].toString(), type);
+			QCOMPARE(removed["path"].toString(), QString("tracks/\"%1\"").arg(name));
+		}
+		m_api->setTrackViewRemover(nullptr);
+
+		QCOMPARE(hooked.size(), 3);
 		QCOMPARE(Engine::getSong()->tracks().size(), std::size_t{1});
+		QCOMPARE(Engine::getSong()->tracks().front()->name(), QString("Bass"));
+	}
+
+	void removePatternTrackDeletesItsPatternEditorClips()
+	{
+		// The Pattern Editor track gets one clip for each pattern track
+		Track::create(Track::Type::Pattern, Engine::getSong())->setName("Verse");
+		Track::create(Track::Type::Pattern, Engine::getSong())->setName("Chorus");
+		auto* row = Track::create(Track::Type::Instrument, Engine::patternStore());
+		QCOMPARE(row->numOfClips(), 2);
+		auto* chorusClip = row->getClip(1);
+
+		const auto removed = ok("remove_track", {{"track", "tracks/\"Verse\""}})["removed"].toObject();
+		QCOMPARE(removed["type"].toString(), QString("pattern"));
+
+		// The Pattern Editor track stays, with only the clip of the other pattern
+		QCOMPARE(Engine::patternStore()->tracks().size(), std::size_t{1});
+		QCOMPARE(row->numOfClips(), 1);
+		QCOMPARE(row->getClip(0), chorusClip);
+		QCOMPARE(dynamic_cast<PatternTrack*>(Engine::getSong()->tracks().front())->patternIndex(), 0);
+	}
+
+	void renameTrack()
+	{
+		addInstrumentTrack("Bass");
+		Track::create(Track::Type::Sample, Engine::getSong())->setName("Drums");
+		const auto handle = ok("list_tracks", {{"track", "tracks/1"}})["tracks"].toArray()[0]
+			.toObject()["handle"].toString();
+		Engine::projectJournal()->clearJournal();
+
+		const auto track = ok("rename_track", {{"track", "tracks/\"Drums\""}, {"name", "Breaks"}});
+		QCOMPARE(track["handle"].toString(), handle);
+		QCOMPARE(track["path"].toString(), QString("tracks/\"Breaks\""));
+		QCOMPARE(track["name"].toString(), QString("Breaks"));
+		QCOMPARE(track["index"].toInt(), 1);
+		QCOMPARE(track["type"].toString(), QString("sample"));
+		QCOMPARE(Engine::getSong()->tracks().back()->name(), QString("Breaks"));
+
+		// One undo step restores the old name
+		Engine::projectJournal()->undo();
+		QVERIFY(!Engine::projectJournal()->canUndo());
+		QCOMPARE(Engine::getSong()->tracks().back()->name(), QString("Drums"));
+	}
+
+	void renameTrackOfEveryKind()
+	{
+		Track::create(Track::Type::Pattern, Engine::getSong())->setName("Beat");
+		Track::create(Track::Type::Automation, Engine::getSong())->setName("Sweep");
+		QCOMPARE(ok("rename_track", {{"track", "tracks/0"}, {"name", "Groove"}})["name"].toString(), QString("Groove"));
+		QCOMPARE(ok("rename_track", {{"track", "tracks/1"}, {"name", " Filter "}})["name"].toString(),
+			QString(" Filter "));
+		QCOMPARE(Engine::getSong()->tracks().front()->name(), QString("Groove"));
+		QCOMPARE(Engine::getSong()->tracks().back()->name(), QString(" Filter "));
+	}
+
+	void renameTrackToSameNameIsNoOp()
+	{
+		addInstrumentTrack("Bass");
+		Engine::projectJournal()->clearJournal();
+		QCOMPARE(ok("rename_track", {{"track", "tracks/0"}, {"name", "Bass"}})["name"].toString(), QString("Bass"));
+		QVERIFY(!Engine::projectJournal()->canUndo());
+	}
+
+	void renameTrackToDuplicateName()
+	{
+		addInstrumentTrack("Bass");
+		addInstrumentTrack("Lead");
+		ok("rename_track", {{"track", "tracks/1"}, {"name", "Bass"}});
+		const auto error = fail("list_tracks", {{"track", "tracks/\"Bass\""}});
+		QCOMPARE(error.data["reason"].toString(), QString("ambiguous_path"));
+	}
+
+	void renameTrackBadName()
+	{
+		addInstrumentTrack("Bass");
+		Engine::projectJournal()->clearJournal();
+		for (const auto& name : {QString(""), QString("   "), QString("\t")})
+		{
+			const auto error = fail("rename_track", {{"track", "tracks/0"}, {"name", name}});
+			QCOMPARE(error.code, int{ControlError::InvalidParams});
+			QCOMPARE(error.data["reason"].toString(), QString("bad_value"));
+			QCOMPARE(error.data["param"].toString(), QString("name"));
+		}
+		auto error = fail("rename_track", {{"track", "tracks/0"}, {"name", 3}});
+		QCOMPARE(error.data["param"].toString(), QString("name"));
+		error = fail("rename_track", {{"track", "tracks/0"}});
+		QCOMPARE(error.data["param"].toString(), QString("name"));
+		QCOMPARE(Engine::getSong()->tracks().front()->name(), QString("Bass"));
+		QVERIFY(!Engine::projectJournal()->canUndo());
 	}
 
 	void addMidiClipAutoResizes()
@@ -1394,10 +1502,10 @@ private slots:
 #endif
 	}
 
-	void methodsListAllSeventeenMethods()
+	void methodsListAllEighteenMethods()
 	{
 		const auto methods = ControlApi::methods();
-		QCOMPARE(methods.size(), 17);
+		QCOMPARE(methods.size(), 18);
 		for (const auto* name : {"set_tempo", "transport", "set_loop", "undo", "redo", "save_project"})
 		{
 			QVERIFY2(methods.contains(name), name);

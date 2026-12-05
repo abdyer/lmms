@@ -58,6 +58,7 @@
 #include "PluginFactory.h"
 #include "ProjectJournal.h"
 #include "SampleClip.h"
+#include "SampleTrack.h"
 #include "Song.h"
 #include "Timeline.h"
 #include "Track.h"
@@ -698,6 +699,12 @@ QJsonObject trackEntry(const Addressing& addressing, Track* track, int index)
 		entry["pan"] = cleanFloat(it->panningModel()->value());
 		entry["mixer_channel"] = it->mixerChannelModel()->value();
 	}
+	else if (auto* st = dynamic_cast<SampleTrack*>(track))
+	{
+		entry["volume"] = cleanFloat(st->volumeModel()->value());
+		entry["pan"] = cleanFloat(st->panningModel()->value());
+		entry["mixer_channel"] = st->mixerChannelModel()->value();
+	}
 	return entry;
 }
 
@@ -1176,15 +1183,40 @@ QJsonObject addInstrumentTrack(const QJsonObject& raw, const Context& context)
 	return trackEntry(Addressing{context.gen}, track, indexOf<Track>(tracks, track));
 }
 
+QJsonObject renameTrack(const QJsonObject& raw, const Context& context)
+{
+	const auto params = Params(raw, {"track", "name"});
+	const auto addressing = Addressing{context.gen};
+	auto* track = Resolver(context.gen, addressing).track("track", params.string("track"));
+	const auto name = params.string("name");
+	if (name.trimmed().isEmpty())
+	{
+		raiseParam("name", "The name must contain a character that is not a space.", {{"reason", "bad_value"}});
+	}
+
+	// The GUI rename takes no checkpoint. The API takes one, so that undo
+	// restores the old name. The same name is a no-op with no checkpoint.
+	if (name != track->name())
+	{
+		track->addJournalCheckPoint();
+		track->setName(name);
+	}
+
+	const auto tracks = songTracks();
+	return trackEntry(addressing, track, indexOf<Track>(tracks, track));
+}
+
 QJsonObject removeTrack(const QJsonObject& raw, const Context& context)
 {
 	const auto params = Params(raw, {"track"});
 	const auto addressing = Addressing{context.gen};
-	auto* track = instrumentTrack(Resolver(context.gen, addressing), "track", params.string("track"));
+	auto* track = Resolver(context.gen, addressing).track("track", params.string("track"));
 
 	auto removed = addressing.ref(track);
 	removed["name"] = track->name();
-	// Track deletion is not journalled, the same as in the GUI
+	removed["type"] = trackType(track);
+	// Track deletion is not journalled, the same as in the GUI. A pattern track
+	// also deletes its clips in the Pattern Editor tracks (~PatternTrack).
 	deleteTrack(track, context);
 	return {{"removed", removed}};
 }
@@ -1680,6 +1712,7 @@ const std::map<QString, Method>& methodTable()
 		{"list_params", listParams},
 		{"add_instrument_track", addInstrumentTrack},
 		{"remove_track", removeTrack},
+		{"rename_track", renameTrack},
 		{"add_midi_clip", addMidiClip},
 		{"set_notes", setNotes},
 		{"set_param", setParam},
