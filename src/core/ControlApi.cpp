@@ -25,6 +25,7 @@
 #include "ControlApi.h"
 
 #include <algorithm>
+#include <array>
 #include <climits>
 #include <cmath>
 #include <exception>
@@ -36,10 +37,14 @@
 
 #include <QDebug>
 #include <QDir>
+#include <QDirIterator>
+#include <QDomDocument>
+#include <QFile>
 #include <QFileInfo>
 #include <QHash>
 #include <QJsonArray>
 #include <QRandomGenerator>
+#include <QScopeGuard>
 #include <QSet>
 
 #include "AudioEngine.h"
@@ -54,10 +59,13 @@
 #include "MidiPort.h"
 #include "Note.h"
 #include "panning.h"
+#include "PathUtil.h"
 #include "PatternClip.h"
 #include "PluginFactory.h"
 #include "ProjectJournal.h"
+#include "SampleCache.h"
 #include "SampleClip.h"
+#include "SampleDecoder.h"
 #include "SampleTrack.h"
 #include "Song.h"
 #include "Timeline.h"
@@ -886,6 +894,65 @@ std::vector<const Plugin::Descriptor*> instrumentDescriptors()
 	return out;
 }
 
+const Plugin::Descriptor* instrumentDescriptor(const QString& name)
+{
+	for (const auto* d : instrumentDescriptors())
+	{
+		if (name == d->name) { return d; }
+	}
+	return nullptr;
+}
+
+//! The plugins that load_file loads into. VeSTige runs the code of the file it
+//! loads and opens a window, and LV2 instruments load no files.
+const QStringList& filePlugins()
+{
+	static const auto plugins = QStringList{"audiofileprocessor", "gigplayer", "opulenz", "patman", "sf2player",
+		"slicert", "zynaddsubfx"};
+	return plugins;
+}
+
+//! True for the plugins that make no sound until a file is loaded. The plugin
+//! descriptors have no such field: supportedFileTypes only says that a plugin
+//! can load a file.
+bool needsFile(const QString& plugin)
+{
+	static const auto plugins = QSet<QString>{"audiofileprocessor", "gigplayer", "patman", "sf2player", "slicert",
+		"vestige"};
+	return plugins.contains(plugin);
+}
+
+//! The file extensions that load_file accepts for a plugin, without dots
+QStringList fileTypes(const Plugin::Descriptor* descriptor)
+{
+	const auto name = QString(descriptor->name);
+	// VeSTige is not a load_file plugin. SlicerT has no file types in its
+	// descriptor, but it loads the same samples as AudioFileProcessor.
+	if (name == "vestige") { return {}; }
+	if (name == "slicert")
+	{
+		const auto* afp = instrumentDescriptor("audiofileprocessor");
+		return afp ? fileTypes(afp) : QStringList{};
+	}
+	if (!descriptor->supportedFileTypes) { return {}; }
+	return QString(descriptor->supportedFileTypes).split(',', Qt::SkipEmptyParts);
+}
+
+QStringList fileTypes(const QString& plugin)
+{
+	const auto* descriptor = instrumentDescriptor(plugin);
+	return descriptor ? fileTypes(descriptor) : QStringList{};
+}
+
+//! The file that an instrument stores in the project (its "src" attribute)
+QString storedFile(Instrument* instrument)
+{
+	auto doc = QDomDocument{};
+	auto root = doc.createElement("root");
+	doc.appendChild(root);
+	return instrument->saveState(doc, root).attribute("src");
+}
+
 MidiClip* midiClip(const Resolver& resolver, const QString& param, const QString& address)
 {
 	auto* clip = resolver.clip(param, address);
@@ -1049,20 +1116,12 @@ QJsonObject listPlugins(const QJsonObject& raw, const Context&)
 	auto list = QJsonArray{};
 	for (const auto* d : descriptors)
 	{
-		auto fileTypes = QJsonArray{};
-		if (d->supportedFileTypes)
-		{
-			for (const auto& type : QString(d->supportedFileTypes).split(',', Qt::SkipEmptyParts))
-			{
-				fileTypes.append(type);
-			}
-		}
 		list.append(QJsonObject{
 			{"name", QString(d->name)},
 			{"display_name", QString(d->displayName)},
 			{"description", QString(d->description)},
-			{"needs_file", d->supportedFileTypes != nullptr},
-			{"file_types", fileTypes},
+			{"needs_file", needsFile(d->name)},
+			{"file_types", QJsonArray::fromStringList(fileTypes(d))},
 		});
 	}
 	return {{"plugins", list}};
@@ -1613,6 +1672,293 @@ QJsonObject redo(const QJsonObject& raw, const Context&)
 	return {};
 }
 
+// ---------------------------------------------------------------------------
+// Files
+// ---------------------------------------------------------------------------
+
+//! Gives the absolute path of a file for load_file, or raises an error. The path
+//! is absolute or has an LMMS base prefix such as "factorysample:". Symlinks are
+//! allowed: the checks use the target.
+QString loadPath(const QString& path)
+{
+	auto absolute = QString{};
+	if (PathUtil::baseLookup(path) == PathUtil::Base::Absolute)
+	{
+		// No PathUtil::oldRelativeUpgrade: a bare relative path is an error
+		if (!QDir::isAbsolutePath(path))
+		{
+			raiseParam("path", "Param 'path' must be an absolute path or start with an LMMS folder prefix "
+				"such as 'factorysample:'.", {{"reason", "not_absolute"}});
+		}
+		absolute = path;
+	}
+	else
+	{
+		auto error = false;
+		absolute = PathUtil::toAbsolute(path, &error);
+		if (error || !QDir::isAbsolutePath(absolute))
+		{
+			raiseParam("path", "LMMS does not know the folder of this prefix.", {{"reason", "file_not_found"}});
+		}
+	}
+	absolute = QDir::cleanPath(absolute);
+
+	const auto info = QFileInfo(absolute);
+	if (!info.exists()) { raiseParam("path", "The file does not exist.", {{"reason", "file_not_found"}}); }
+	if (!info.isFile()) { raiseParam("path", "The path is not a file.", {{"reason", "not_a_file"}}); }
+	return absolute;
+}
+
+//! True if the file has these bytes at this offset
+bool hasBytes(const QString& file, qint64 offset, const QByteArray& bytes)
+{
+	auto f = QFile(file);
+	if (!f.open(QIODevice::ReadOnly) || !f.seek(offset)) { return false; }
+	return f.read(bytes.size()) == bytes;
+}
+
+//! Checks that a file has the format the plugin loads, with no lock and no dialog.
+//! For a sample, it gives the decoded buffer: hold it until the load, so the
+//! plugin gets it from the cache and does not decode again.
+std::shared_ptr<const SampleBuffer> checkFileContent(const QString& plugin, const QString& file)
+{
+	auto good = true;
+	auto buffer = std::shared_ptr<const SampleBuffer>{};
+	if (plugin == "audiofileprocessor" || plugin == "slicert")
+	{
+		// SampleCache::fetchBuffer opens a dialog for a bad file, SampleDecoder does not
+		good = SampleDecoder::decode(file).has_value();
+		if (good) { buffer = SampleCache::instance().fetchBuffer(PathUtil::stringToPath(file)); }
+	}
+	else if (plugin == "sf2player") { good = hasBytes(file, 0, "RIFF") && hasBytes(file, 8, "sfbk"); }
+	else if (plugin == "gigplayer") { good = hasBytes(file, 0, "RIFF") && hasBytes(file, 8, "DLS "); }
+	else if (plugin == "patman") { good = hasBytes(file, 0, "GF1PATCH1"); }
+	else if (plugin == "opulenz") { good = hasBytes(file, 0, "SBI\x1a"); }
+	else if (plugin == "zynaddsubfx") { good = QFileInfo(file).size() > 0 && QFile(file).open(QIODevice::ReadOnly); }
+
+	if (!good)
+	{
+		raiseParam("path", QString("The file is not a file that %1 can load.").arg(plugin), {{"reason", "bad_file"}});
+	}
+	return buffer;
+}
+
+//! Loads a file into the instrument plugin of a track. A failed check changes
+//! nothing. The load is one undo step on the track.
+QJsonObject loadFile(const QJsonObject& raw, const Context& context)
+{
+	const auto params = Params(raw, {"track", "path"});
+	const auto addressing = Addressing{context.gen};
+	auto* track = instrumentTrack(Resolver(context.gen, addressing), "track", params.string("track"));
+	const auto path = params.string("path");
+
+	auto* instrument = track->instrument();
+	const auto plugin = instrument && instrument->descriptor() ? QString(instrument->descriptor()->name) : QString{};
+	if (!filePlugins().contains(plugin))
+	{
+		raiseParam("track", QString("The plugin of this track cannot load files. These plugins can: %1.")
+			.arg(filePlugins().join(", ")),
+			{{"reason", "no_file_support"}, {"plugin", plugin},
+			 {"plugins", QJsonArray::fromStringList(filePlugins())}});
+	}
+
+	const auto file = loadPath(path);
+	const auto extension = QFileInfo(file).suffix().toLower();
+	const auto valid = fileTypes(plugin);
+	if (!valid.contains(extension))
+	{
+		auto plugins = QJsonArray{};
+		for (const auto& other : filePlugins())
+		{
+			if (fileTypes(other).contains(extension)) { plugins.append(other); }
+		}
+		raiseParam("path", QString("%1 does not load .%2 files.").arg(plugin, extension),
+			{{"reason", "unsupported_file_type"}, {"valid", QJsonArray::fromStringList(valid)}, {"plugins", plugins}});
+	}
+	const auto buffer = checkFileContent(plugin, file);
+
+	// One checkpoint on the track. Plugins that set knobs during the load (Sf2
+	// Player, SlicerT, OpulenZ) would add one step for each knob, so journalling
+	// is off for the load. Undo loads the instrument again from the checkpoint.
+	auto* song = Engine::getSong();
+	song->clearErrors();
+	track->addJournalCheckPoint();
+	{
+		auto* journal = Engine::projectJournal();
+		const auto journalling = journal->isJournalling();
+		journal->setJournalling(false);
+		const auto restore = qScopeGuard([journal, journalling] { journal->setJournalling(journalling); });
+
+		// Sf2 Player and GIG Player stop the audio with their own synth mutex during
+		// the load. ZynAddSubFX waits for its remote process, which can take long.
+		if (plugin == "sf2player" || plugin == "gigplayer" || plugin == "zynaddsubfx")
+		{
+			instrument->loadFile(file);
+		}
+		else
+		{
+			const auto guard = Engine::audioEngine()->requestChangesGuard();
+			instrument->loadFile(file);
+		}
+	}
+	qInfo().noquote() << "Control socket: loaded" << file << "into" << plugin;
+
+	// ZynAddSubFX, PatMan and OpulenZ report no error. A file that passed the
+	// check counts as loaded. OpulenZ and ZynAddSubFX keep only the settings from
+	// the file, not its path (and ZynAddSubFX saves its state through its remote process).
+	const auto storesPath = plugin != "opulenz" && plugin != "zynaddsubfx";
+	const auto stored = storesPath ? storedFile(instrument) : QString{};
+	const auto checksPath = storesPath && plugin != "patman";
+	if ((checksPath && stored != PathUtil::toShortestRelative(file)) || (plugin == "sf2player" && song->hasErrors()))
+	{
+		song->clearErrors();
+		raise(ControlError::NotAllowed,
+			QString("%1 did not load the file. Call undo to restore the track.").arg(plugin),
+			{{"reason", "load_failed"}, {"param", "path"}, {"file", file}});
+	}
+
+	const auto tracks = songTracks();
+	auto result = trackEntry(addressing, track, indexOf<Track>(tracks, track));
+	result["file"] = storesPath ? QJsonValue{stored} : QJsonValue{};
+	return result;
+}
+
+//! The limit param of find_files
+int findLimit(const Params& params)
+{
+	constexpr auto Default = 50;
+	constexpr auto Max = 500;
+	if (!params.has("limit")) { return Default; }
+	const auto value = params.value("limit");
+	if (!value.isDouble()) { raiseParam("limit", "Param 'limit' must be a number.", {{"reason", "bad_value"}}); }
+	const auto number = value.toDouble();
+	if (number != std::floor(number))
+	{
+		raiseParam("limit", "Param 'limit' must be a whole number.", {{"reason", "not_whole"}});
+	}
+	if (number < 1 || number > Max)
+	{
+		raiseParam("limit", QString("Param 'limit' must be from 1 to %1.").arg(Max),
+			{{"reason", "out_of_range"}, {"min", 1}, {"max", Max}});
+	}
+	return static_cast<int>(number);
+}
+
+//! The file extensions that find_files keeps, lower case and without dots
+QSet<QString> findExtensions(const Params& params)
+{
+	if (params.has("plugin") && params.has("extensions"))
+	{
+		raiseParam("extensions", "Give 'plugin' or 'extensions', not both.", {{"reason", "conflicting_params"}});
+	}
+
+	auto out = QSet<QString>{};
+	if (params.has("plugin"))
+	{
+		const auto plugin = params.string("plugin");
+		const auto it = std::find_if(filePlugins().begin(), filePlugins().end(),
+			[&plugin](const QString& name) { return name.compare(plugin, Qt::CaseInsensitive) == 0; });
+		if (it == filePlugins().end())
+		{
+			raiseParam("plugin", QString("There is no plugin named '%1' that loads files.").arg(plugin),
+				{{"reason", "unknown_plugin"}, {"valid", QJsonArray::fromStringList(filePlugins())}});
+		}
+		for (const auto& type : fileTypes(*it)) { out.insert(type.toLower()); }
+	}
+	else if (params.has("extensions"))
+	{
+		const auto list = params.array("extensions");
+		for (const auto& item : list)
+		{
+			auto extension = item.toString();
+			if (extension.startsWith('.')) { extension.remove(0, 1); }
+			if (!item.isString() || extension.isEmpty())
+			{
+				raiseParam("extensions", "Each extension must be a string such as \"wav\".", {{"reason", "bad_value"}});
+			}
+			out.insert(extension.toLower());
+		}
+		if (out.isEmpty())
+		{
+			raiseParam("extensions", "Param 'extensions' must not be empty.", {{"reason", "bad_value"}});
+		}
+	}
+	else
+	{
+		for (const auto& plugin : filePlugins())
+		{
+			for (const auto& type : fileTypes(plugin)) { out.insert(type.toLower()); }
+		}
+	}
+	return out;
+}
+
+//! Searches the LMMS sample, SoundFont, GIG and preset folders for files that
+//! load_file can load. It does not list a folder.
+QJsonObject findFiles(const QJsonObject& raw, const Context&)
+{
+	const auto params = Params(raw, {"query", "plugin", "extensions", "limit"});
+	const auto words = params.has("query")
+		? params.string("query").split(' ', Qt::SkipEmptyParts)
+		: QStringList{};
+	const auto extensions = findExtensions(params);
+	const auto limit = findLimit(params);
+
+	using PathUtil::Base;
+	static constexpr auto bases = std::array{Base::FactorySample, Base::UserSample, Base::UserSoundfont,
+		Base::DefaultSoundfont, Base::UserGIG, Base::DefaultGIG, Base::Preset, Base::FactoryPresets};
+
+	// The user sample folder holds the default SoundFont and GIG folders, and two
+	// bases can be the same folder. Each folder is searched once and each file is kept once.
+	auto searched = QSet<QString>{};
+	auto seen = QSet<QString>{};
+	auto found = std::vector<QJsonObject>{};
+	for (const auto base : bases)
+	{
+		auto error = false;
+		const auto location = PathUtil::baseLocation(base, &error);
+		const auto canonical = QDir(location).canonicalPath();
+		if (error || location.isEmpty() || canonical.isEmpty() || searched.contains(canonical)) { continue; }
+		searched.insert(canonical);
+
+		auto it = QDirIterator(QDir(location).absolutePath(), QDir::Files, QDirIterator::Subdirectories);
+		while (it.hasNext())
+		{
+			it.next();
+			const auto info = it.fileInfo();
+			if (!extensions.contains(info.suffix().toLower())) { continue; }
+			const auto key = QDir(info.absolutePath()).canonicalPath() + '/' + info.fileName();
+			if (seen.contains(key)) { continue; }
+			seen.insert(key);
+
+			const auto path = PathUtil::toShortestRelative(info.absoluteFilePath());
+			const auto relative = PathUtil::stripPrefix(path);
+			const auto matches = std::all_of(words.begin(), words.end(),
+				[&relative](const QString& word) { return relative.contains(word, Qt::CaseInsensitive); });
+			if (!matches) { continue; }
+			found.push_back({
+				{"path", path},
+				{"absolute", info.absoluteFilePath()},
+				{"size", static_cast<double>(info.size())},
+			});
+		}
+	}
+
+	std::sort(found.begin(), found.end(), [](const QJsonObject& a, const QJsonObject& b) {
+		return a["path"].toString() < b["path"].toString();
+	});
+	auto files = QJsonArray{};
+	for (auto i = std::size_t{0}; i < found.size() && i < static_cast<std::size_t>(limit); ++i)
+	{
+		files.append(found[i]);
+	}
+	return {
+		{"files", files},
+		{"total", static_cast<int>(found.size())},
+		{"truncated", found.size() > static_cast<std::size_t>(limit)},
+	};
+}
+
 //! Gives the file that save_project writes to, or raises an error. It never asks the user.
 QString saveTarget(const Params& params, const QString& currentFile)
 {
@@ -1710,9 +2056,11 @@ const std::map<QString, Method>& methodTable()
 		{"get_notes", getNotes},
 		{"list_plugins", listPlugins},
 		{"list_params", listParams},
+		{"find_files", findFiles},
 		{"add_instrument_track", addInstrumentTrack},
 		{"remove_track", removeTrack},
 		{"rename_track", renameTrack},
+		{"load_file", loadFile},
 		{"add_midi_clip", addMidiClip},
 		{"set_notes", setNotes},
 		{"set_param", setParam},

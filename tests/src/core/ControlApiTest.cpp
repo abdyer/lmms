@@ -22,7 +22,10 @@
  *
  */
 
+#include <algorithm>
+
 #include <QDir>
+#include <QDomDocument>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -30,6 +33,7 @@
 #include <QTemporaryDir>
 #include <QtTest>
 
+#include "AudioEngine.h"
 #include "AutomatableModel.h"
 #include "ConfigManager.h"
 #include "ControlApi.h"
@@ -39,10 +43,13 @@
 #include "lmmsconfig.h"
 #include "MidiClip.h"
 #include "Note.h"
+#include "PathUtil.h"
+#include "PlayHandle.h"
 #include "PatternStore.h"
 #include "PatternTrack.h"
 #include "ProjectJournal.h"
 #include "SampleClip.h"
+#include "SampleTrack.h"
 #include "Song.h"
 #include "Timeline.h"
 
@@ -118,6 +125,80 @@ private:
 			if (item.toObject()["name"].toString() == name) { return item.toObject(); }
 		}
 		return {};
+	}
+
+	//! Writes a short 16-bit mono WAV file and gives its path
+	static QString writeWav(const QString& path, int frames = 441)
+	{
+		auto data = QByteArray{};
+		const auto putU32 = [&data](quint32 v) {
+			for (int i = 0; i < 4; ++i) { data.append(char((v >> (8 * i)) & 0xff)); }
+		};
+		const auto putU16 = [&data](quint16 v) { data.append(char(v & 0xff)); data.append(char(v >> 8)); };
+		const auto bytes = static_cast<quint32>(frames * 2);
+		data.append("RIFF");
+		putU32(36 + bytes);
+		data.append("WAVEfmt ");
+		putU32(16);
+		putU16(1); // PCM
+		putU16(1); // mono
+		putU32(44100);
+		putU32(44100 * 2);
+		putU16(2);
+		putU16(16);
+		data.append("data");
+		putU32(bytes);
+		for (int i = 0; i < frames; ++i) { putU16(static_cast<quint16>((i % 100) * 300)); }
+		writeFile(path, data);
+		return path;
+	}
+
+	static void writeFile(const QString& path, const QByteArray& content)
+	{
+		QDir().mkpath(QFileInfo(path).absolutePath());
+		QFile file(path);
+		[&] { QVERIFY(file.open(QIODevice::WriteOnly)); }();
+		file.write(content);
+	}
+
+	//! The file that the instrument of a track stores in the project ("src")
+	static QString storedFile(InstrumentTrack* track)
+	{
+		auto doc = QDomDocument{};
+		auto root = doc.createElement("root");
+		doc.appendChild(root);
+		return track->instrument()->saveState(doc, root).attribute("src");
+	}
+
+	//! Adds an instrument track with a plugin through the API. Gives the track,
+	//! or nullptr if the plugin did not load.
+	InstrumentTrack* addPluginTrack(const QString& plugin)
+	{
+		const auto reply = m_api->call("add_instrument_track", {{"plugin", plugin}});
+		if (!reply.ok) { return nullptr; }
+		auto* track = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks().back());
+		waitForInstrumentPlayHandle(track);
+		return track;
+	}
+
+	//! Waits until the audio thread has taken the play handle of a single-stream
+	//! instrument (Sf2 Player, GIG Player, OpulenZ, ZynAddSubFX). Until then the
+	//! handle is in the queue of new play handles, which
+	//! AudioEngine::removePlayHandlesOfTypes does not search: a track deleted
+	//! then leaves a handle that plays a deleted instrument.
+	static void waitForInstrumentPlayHandle(InstrumentTrack* track)
+	{
+		if (!track->instrument() || !track->instrument()->isSingleStreamed()) { return; }
+		const auto taken = [track] {
+			auto* engine = Engine::audioEngine();
+			engine->requestChangeInModel();
+			const auto found = std::ranges::any_of(engine->playHandles(), [track](const PlayHandle* handle) {
+				return handle->type() == PlayHandle::Type::InstrumentPlayHandle && handle->isFromTrack(track);
+			});
+			engine->doneChangeInModel();
+			return found;
+		};
+		QTRY_VERIFY_WITH_TIMEOUT(taken(), 5000);
 	}
 
 private slots:
@@ -1502,11 +1583,394 @@ private slots:
 #endif
 	}
 
-	void methodsListAllEighteenMethods()
+	// -----------------------------------------------------------------------
+	// Files
+	// -----------------------------------------------------------------------
+
+	void listPluginsNeedsFileAndFileTypes()
+	{
+		// needs_file is true when the plugin makes no sound until a file is loaded.
+		// Every instrument plugin must be in this table, so a new plugin fails here.
+		static const auto needsFile = QHash<QString, bool>{
+			{"audiofileprocessor", true}, {"bitinvader", false}, {"carlapatchbay", false}, {"carlarack", false},
+			{"freeboy", false}, {"gigplayer", true}, {"kicker", false}, {"lb302", false}, {"malletsstk", false},
+			{"monstro", false}, {"nes", false}, {"opulenz", false}, {"organic", false}, {"patman", true},
+			{"sf2player", true}, {"sfxr", false}, {"sid", false}, {"slicert", true}, {"tripleoscillator", false},
+			{"vestige", true}, {"vibedstrings", false}, {"watsyn", false}, {"xpressive", false},
+			{"zynaddsubfx", false},
+		};
+		const auto plugins = ok("list_plugins")["plugins"].toArray();
+		QVERIFY(!plugins.isEmpty());
+		auto afpTypes = QJsonArray{};
+		for (const auto& item : plugins)
+		{
+			const auto plugin = item.toObject();
+			const auto name = plugin["name"].toString();
+			QVERIFY2(needsFile.contains(name), qPrintable("Add this plugin to the needs_file table: " + name));
+			QVERIFY2(plugin["needs_file"].toBool() == needsFile[name], qPrintable(name));
+			if (name == "audiofileprocessor") { afpTypes = plugin["file_types"].toArray(); }
+		}
+		QVERIFY(afpTypes.contains("wav"));
+		const auto slicert = findByName(plugins, "slicert");
+		if (!slicert.isEmpty()) { QCOMPARE(slicert["file_types"].toArray(), afpTypes); }
+		const auto vestige = findByName(plugins, "vestige");
+		if (!vestige.isEmpty()) { QCOMPARE(vestige["file_types"].toArray(), QJsonArray{}); }
+		const auto zyn = findByName(plugins, "zynaddsubfx");
+		if (!zyn.isEmpty()) { QCOMPARE(zyn["file_types"].toArray(), QJsonArray{"xiz"}); }
+	}
+
+	void loadFileIntoAudioFileProcessor()
+	{
+		auto* track = addPluginTrack("audiofileprocessor");
+		QVERIFY(track);
+		QTemporaryDir dir;
+		const auto wav = writeWav(dir.filePath("Kick One.wav"));
+		Engine::projectJournal()->clearJournal();
+
+		const auto result = ok("load_file", {{"track", "tracks/0"}, {"path", wav}});
+		QCOMPARE(result["file"].toString(), PathUtil::toShortestRelative(wav));
+		QCOMPARE(result["type"].toString(), QString("instrument"));
+		QCOMPARE(result["index"].toInt(), 0);
+		QCOMPARE(result["instrument"].toObject()["name"].toString(), QString("audiofileprocessor"));
+		// AFP names the track after the file
+		QCOMPARE(result["name"].toString(), track->name());
+		QCOMPARE(storedFile(track), PathUtil::toShortestRelative(wav));
+
+		// One undo step
+		QCOMPARE(ok("undo"), QJsonObject{});
+		QCOMPARE(fail("undo").data["reason"].toString(), QString("nothing_to_undo"));
+	}
+
+	void loadFileExtensionIgnoresCase()
+	{
+		QVERIFY(addPluginTrack("audiofileprocessor"));
+		QTemporaryDir dir;
+		const auto wav = writeWav(dir.filePath("LOUD.WAV"));
+		ok("load_file", {{"track", "tracks/0"}, {"path", wav}});
+	}
+
+	void loadFileWithFactorySamplePrefix()
+	{
+		auto* track = addPluginTrack("audiofileprocessor");
+		QVERIFY(track);
+		const auto path = QString("factorysample:drums/kick01.ogg");
+		if (!QFileInfo::exists(PathUtil::toAbsolute(path))) { QSKIP("The factory samples are not found"); }
+		const auto result = ok("load_file", {{"track", "tracks/0"}, {"path", path}});
+		QCOMPARE(result["file"].toString(), path);
+		QCOMPARE(storedFile(track), path);
+	}
+
+	void loadFileFollowsSymlink()
+	{
+#ifdef LMMS_BUILD_WIN32
+		QSKIP("Windows needs extra rights to make a symlink");
+#else
+		auto* track = addPluginTrack("audiofileprocessor");
+		QVERIFY(track);
+		QTemporaryDir dir;
+		const auto wav = writeWav(dir.filePath("real.wav"));
+		const auto link = dir.filePath("link.wav");
+		QVERIFY(QFile::link(wav, link));
+		ok("load_file", {{"track", "tracks/0"}, {"path", link}});
+		QVERIFY(!storedFile(track).isEmpty());
+#endif
+	}
+
+	void loadFileSameFileAgainTakesCheckpoint()
+	{
+		QVERIFY(addPluginTrack("audiofileprocessor"));
+		QTemporaryDir dir;
+		const auto wav = writeWav(dir.filePath("a.wav"));
+		ok("load_file", {{"track", "tracks/0"}, {"path", wav}});
+		Engine::projectJournal()->clearJournal();
+		ok("load_file", {{"track", "tracks/0"}, {"path", wav}});
+		QVERIFY(Engine::projectJournal()->canUndo());
+	}
+
+	void loadFileUndoRestoresOldFileAndKnobHandlesAreStale()
+	{
+		auto* track = addPluginTrack("audiofileprocessor");
+		QVERIFY(track);
+		QTemporaryDir dir;
+		const auto first = writeWav(dir.filePath("first.wav"));
+		const auto second = writeWav(dir.filePath("second.wav"), 882);
+		ok("load_file", {{"track", "tracks/0"}, {"path", first}});
+
+		const auto knobs = ok("list_params", {{"target", "tracks/0"}})["groups"].toArray();
+		auto knobHandle = QString{};
+		auto knobPath = QString{};
+		for (const auto& group : knobs)
+		{
+			for (const auto& knob : ok("list_params", {{"target", group.toObject()["path"]}})["knobs"].toArray())
+			{
+				if (knob.toObject()["name"].toString() == "Amplify")
+				{
+					knobHandle = knob.toObject()["handle"].toString();
+					knobPath = knob.toObject()["path"].toString();
+				}
+			}
+		}
+		QVERIFY2(!knobHandle.isEmpty(), "AFP has no Amplify knob");
+
+		Engine::projectJournal()->clearJournal();
+		ok("load_file", {{"track", "tracks/0"}, {"path", second}});
+		QCOMPARE(storedFile(track), PathUtil::toShortestRelative(second));
+		QCOMPARE(ok("undo"), QJsonObject{});
+		QCOMPARE(storedFile(track), PathUtil::toShortestRelative(first));
+
+		// The instrument was loaded again from its saved settings: the knob is a new object
+		const auto error = fail("list_params", {{"target", knobHandle}});
+		QCOMPARE(error.code, int{ControlError::NotFound});
+		qInfo() << "A knob handle after undo of a load gives" << error.data["reason"].toString();
+		ok("list_params", {{"target", knobPath}});
+	}
+
+	void loadFileIntoSlicerT()
+	{
+		auto* track = addPluginTrack("slicert");
+		if (!track) { QSKIP("SlicerT did not load"); }
+		QTemporaryDir dir;
+		const auto wav = writeWav(dir.filePath("loop.wav"), 44100);
+		Engine::projectJournal()->clearJournal();
+		const auto result = ok("load_file", {{"track", "tracks/0"}, {"path", wav}});
+		QCOMPARE(result["file"].toString(), PathUtil::toShortestRelative(wav));
+		QCOMPARE(storedFile(track), PathUtil::toShortestRelative(wav));
+		// SlicerT sets "Original bpm" during the load: still one undo step
+		QCOMPARE(ok("undo"), QJsonObject{});
+		QVERIFY(!Engine::projectJournal()->canUndo());
+	}
+
+	void loadFileIntoOpulenZIsOneUndoStep()
+	{
+		auto* track = addPluginTrack("opulenz");
+		if (!track) { QSKIP("OpulenZ did not load"); }
+		// An SBI file: signature, 32-byte name, 16 bytes of operator settings
+		auto sbi = QByteArray("SBI\x1a");
+		sbi.append(QByteArray("Test organ").leftJustified(32, '\0'));
+		for (int i = 0; i < 16; ++i) { sbi.append(char(0x21 + i * 7)); }
+		QTemporaryDir dir;
+		const auto path = dir.filePath("organ.sbi");
+		writeFile(path, sbi);
+		Engine::projectJournal()->clearJournal();
+
+		const auto result = ok("load_file", {{"track", "tracks/0"}, {"path", path}});
+		QVERIFY(result["file"].isNull());
+		// OpulenZ sets its operator knobs during the load: still one undo step
+		QCOMPARE(ok("undo"), QJsonObject{});
+		QVERIFY(!Engine::projectJournal()->canUndo());
+		// The undo made a new OpulenZ, with a new play handle
+		waitForInstrumentPlayHandle(track);
+	}
+
+	void loadFilePathErrors()
+	{
+		QVERIFY(addPluginTrack("audiofileprocessor"));
+		QTemporaryDir dir;
+		Engine::projectJournal()->clearJournal();
+
+		const auto check = [this](const QString& path, const char* reason) {
+			const auto error = fail("load_file", {{"track", "tracks/0"}, {"path", path}});
+			QCOMPARE(error.code, int{ControlError::InvalidParams});
+			QCOMPARE(error.data["param"].toString(), QString("path"));
+			QCOMPARE(error.data["reason"].toString(), QString(reason));
+		};
+		check("drums/kick01.ogg", "not_absolute");
+		check(dir.filePath("missing.wav"), "file_not_found");
+		check("factorysample:no/such/file.wav", "file_not_found");
+		QDir(dir.path()).mkdir("folder.wav");
+		check(dir.filePath("folder.wav"), "not_a_file");
+		// A failed check changes nothing and takes no checkpoint
+		QVERIFY(!Engine::projectJournal()->canUndo());
+	}
+
+	void loadFileBadWav()
+	{
+		auto* track = addPluginTrack("audiofileprocessor");
+		QVERIFY(track);
+		QTemporaryDir dir;
+		const auto good = writeWav(dir.filePath("good.wav"));
+		ok("load_file", {{"track", "tracks/0"}, {"path", good}});
+		const auto bad = dir.filePath("bad.wav");
+		writeFile(bad, "RIFF0000WAVEthis is not audio");
+		Engine::projectJournal()->clearJournal();
+
+		const auto error = fail("load_file", {{"track", "tracks/0"}, {"path", bad}});
+		QCOMPARE(error.code, int{ControlError::InvalidParams});
+		QCOMPARE(error.data["reason"].toString(), QString("bad_file"));
+		QCOMPARE(error.data["param"].toString(), QString("path"));
+		QCOMPARE(storedFile(track), PathUtil::toShortestRelative(good));
+		QVERIFY(!Engine::projectJournal()->canUndo());
+	}
+
+	void loadFileFakeSoundFont()
+	{
+		auto* track = addPluginTrack("sf2player");
+		if (!track) { QSKIP("Sf2 Player did not load"); }
+		QTemporaryDir dir;
+		const auto fake = dir.filePath("fake.sf2");
+		writeFile(fake, "RIFF0000WAVEnot a soundfont");
+		Engine::projectJournal()->clearJournal();
+		const auto error = fail("load_file", {{"track", "tracks/0"}, {"path", fake}});
+		QCOMPARE(error.data["reason"].toString(), QString("bad_file"));
+		QVERIFY(storedFile(track).isEmpty());
+		QVERIFY(!Engine::projectJournal()->canUndo());
+	}
+
+	void loadFileSignatureChecks()
+	{
+		QTemporaryDir dir;
+		const auto check = [&](const QString& plugin, const QString& file, const QByteArray& content) {
+			Engine::getSong()->clearProject();
+			if (!addPluginTrack(plugin)) { qWarning() << plugin << "did not load, skipped"; return; }
+			const auto path = dir.filePath(file);
+			writeFile(path, content);
+			const auto error = fail("load_file", {{"track", "tracks/0"}, {"path", path}});
+			QVERIFY2(error.data["reason"].toString() == "bad_file", qPrintable(plugin));
+		};
+		check("gigplayer", "fake.gig", "RIFF0000sfbk");
+		check("patman", "fake.pat", "GF2PATCH110");
+		check("opulenz", "fake.sbi", "SBX\x1a");
+		check("zynaddsubfx", "empty.xiz", "");
+	}
+
+	void loadFileUnsupportedType()
+	{
+		QVERIFY(addPluginTrack("audiofileprocessor"));
+		QTemporaryDir dir;
+		const auto sf2 = dir.filePath("font.sf2");
+		writeFile(sf2, "RIFF0000sfbk");
+		const auto error = fail("load_file", {{"track", "tracks/0"}, {"path", sf2}});
+		QCOMPARE(error.code, int{ControlError::InvalidParams});
+		QCOMPARE(error.data["param"].toString(), QString("path"));
+		QCOMPARE(error.data["reason"].toString(), QString("unsupported_file_type"));
+		QVERIFY(error.data["valid"].toArray().contains("wav"));
+		QCOMPARE(error.data["plugins"].toArray(), QJsonArray{"sf2player"});
+	}
+
+	void loadFileNoFileSupport()
+	{
+		if (!hasTripleOscillator(addInstrumentTrack("Lead"))) { QSKIP("TripleOscillator cannot load"); }
+		QTemporaryDir dir;
+		const auto wav = writeWav(dir.filePath("a.wav"));
+		const auto error = fail("load_file", {{"track", "tracks/0"}, {"path", wav}});
+		QCOMPARE(error.code, int{ControlError::InvalidParams});
+		QCOMPARE(error.data["param"].toString(), QString("track"));
+		QCOMPARE(error.data["reason"].toString(), QString("no_file_support"));
+	}
+
+	void loadFileWrongTrackType()
+	{
+		Track::create(Track::Type::Sample, Engine::getSong());
+		QTemporaryDir dir;
+		const auto wav = writeWav(dir.filePath("a.wav"));
+		const auto error = fail("load_file", {{"track", "tracks/0"}, {"path", wav}});
+		QCOMPARE(error.data["reason"].toString(), QString("wrong_track_type"));
+	}
+
+	void findFilesInUserFolders()
+	{
+		QTemporaryDir dir;
+		const auto oldWorkingDir = ConfigManager::inst()->workingDir();
+		ConfigManager::inst()->setWorkingDir(dir.path());
+		const auto restore = qScopeGuard([&] { ConfigManager::inst()->setWorkingDir(oldWorkingDir); });
+
+		const auto kick = writeWav(dir.filePath("samples/zzq drums/zzqkick.wav"));
+		writeWav(dir.filePath("samples/zzq drums/zzqsnare.wav"));
+		writeFile(dir.filePath("samples/zzq drums/zzqnotes.txt"), "text");
+		writeFile(dir.filePath("samples/soundfonts/zzqpiano.sf2"), "RIFF0000sfbk");
+		writeFile(dir.filePath("presets/zzqbass.xiz"), "<xml/>");
+		writeFile(dir.filePath("presets/zzqbass.xpf"), "<xml/>");
+
+		// All words must match, case ignored
+		auto result = ok("find_files", {{"query", "ZZQ kick"}});
+		auto files = result["files"].toArray();
+		QCOMPARE(files.size(), 1);
+		const auto file = files[0].toObject();
+		QCOMPARE(file["path"].toString(), QString("usersample:zzq drums/zzqkick.wav"));
+		QCOMPARE(QFileInfo(file["absolute"].toString()).canonicalFilePath(), QFileInfo(kick).canonicalFilePath());
+		QCOMPARE(file["size"].toInt(), static_cast<int>(QFileInfo(kick).size()));
+		QCOMPARE(result["total"].toInt(), 1);
+		QCOMPARE(result["truncated"].toBool(), false);
+
+		// Default: only files that an in-scope plugin loads; each file once, sorted
+		result = ok("find_files", {{"query", "zzq"}});
+		auto paths = QStringList{};
+		for (const auto& f : result["files"].toArray()) { paths << f.toObject()["path"].toString(); }
+		QCOMPARE(paths.size(), 4);
+		QVERIFY(paths.contains("usersample:zzq drums/zzqsnare.wav"));
+		QVERIFY(paths.contains("preset:zzqbass.xiz"));
+		auto sorted = paths;
+		sorted.sort();
+		QCOMPARE(paths, sorted);
+		for (const auto& path : paths) { QVERIFY2(!path.endsWith(".txt") && !path.endsWith(".xpf"), qPrintable(path)); }
+
+		// A path is ready for load_file
+		for (const auto& f : result["files"].toArray())
+		{
+			const auto entry = f.toObject();
+			QCOMPARE(QFileInfo(PathUtil::toAbsolute(entry["path"].toString())).canonicalFilePath(),
+				QFileInfo(entry["absolute"].toString()).canonicalFilePath());
+		}
+
+		// Filter by plugin or by extensions
+		result = ok("find_files", {{"query", "zzq"}, {"plugin", "sf2player"}});
+		QCOMPARE(result["files"].toArray().size(), 1);
+		QVERIFY(result["files"][0].toObject()["path"].toString().endsWith("zzqpiano.sf2"));
+		result = ok("find_files", {{"query", "zzq"}, {"extensions", QJsonArray{".TXT", "xpf"}}});
+		QCOMPARE(result["files"].toArray().size(), 2);
+
+		// Limit
+		result = ok("find_files", {{"query", "zzq"}, {"limit", 1}});
+		QCOMPARE(result["files"].toArray().size(), 1);
+		QCOMPARE(result["total"].toInt(), 4);
+		QCOMPARE(result["truncated"].toBool(), true);
+
+		// load_file takes a found path
+		QVERIFY(addPluginTrack("audiofileprocessor"));
+		const auto loaded = ok("load_file", {{"track", "tracks/0"}, {"path", "usersample:zzq drums/zzqkick.wav"}});
+		QCOMPARE(loaded["file"].toString(), QString("usersample:zzq drums/zzqkick.wav"));
+	}
+
+	void findFilesFindsFactorySamples()
+	{
+		if (!QFileInfo::exists(PathUtil::toAbsolute("factorysample:drums/kick01.ogg")))
+		{
+			QSKIP("The factory samples are not found");
+		}
+		const auto result = ok("find_files", {{"query", "drums/kick01"}});
+		auto found = false;
+		for (const auto& f : result["files"].toArray())
+		{
+			if (f.toObject()["path"].toString() == "factorysample:drums/kick01.ogg") { found = true; }
+		}
+		QVERIFY(found);
+		QVERIFY(ok("find_files")["files"].toArray().size() <= 50);
+	}
+
+	void findFilesBadParams()
+	{
+		const auto check = [this](const QJsonObject& params, const char* param, const char* reason) {
+			const auto error = fail("find_files", params);
+			QCOMPARE(error.code, int{ControlError::InvalidParams});
+			QCOMPARE(error.data["param"].toString(), QString(param));
+			QCOMPARE(error.data["reason"].toString(), QString(reason));
+		};
+		check({{"plugin", "sf2player"}, {"extensions", QJsonArray{"sf2"}}}, "extensions", "conflicting_params");
+		check({{"plugin", "tripleoscillator"}}, "plugin", "unknown_plugin");
+		check({{"limit", 0}}, "limit", "out_of_range");
+		check({{"limit", 501}}, "limit", "out_of_range");
+		check({{"limit", 2.5}}, "limit", "not_whole");
+		check({{"extensions", QJsonArray{1}}}, "extensions", "bad_value");
+		check({{"extensions", QJsonArray{}}}, "extensions", "bad_value");
+		QVERIFY(fail("find_files", {{"plugin", "nope"}}).data["valid"].toArray().contains("audiofileprocessor"));
+	}
+
+	void methodsListAllTwentyMethods()
 	{
 		const auto methods = ControlApi::methods();
-		QCOMPARE(methods.size(), 18);
-		for (const auto* name : {"set_tempo", "transport", "set_loop", "undo", "redo", "save_project"})
+		QCOMPARE(methods.size(), 20);
+		for (const auto* name : {"set_tempo", "transport", "set_loop", "undo", "redo", "save_project", "load_file",
+			"find_files"})
 		{
 			QVERIFY2(methods.contains(name), name);
 		}
