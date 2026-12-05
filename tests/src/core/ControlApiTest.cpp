@@ -605,7 +605,7 @@ private slots:
 		QCOMPARE(matches[1].toObject()["handle"].toString(), twinHandle);
 
 		// The path with the suffix selects one knob, and list_params gives that path
-		const auto knob = ok("list_params", {{"target", "tracks/\"Bass\"/knobs/\"Volume\"#1"}})["knobs"][0].toObject();
+		const auto knob = ok("list_params", {{"target", "tracks/\"Bass\"/knobs/\"Volume\"#1"}})["knobs"].toArray()[0].toObject();
 		QCOMPARE(knob["handle"].toString(), twinHandle);
 		QCOMPARE(knob["path"].toString(), QString("tracks/\"Bass\"/knobs/\"Volume\"#1"));
 		const auto summary = ok("list_params", {{"target", "tracks/\"Bass\""}})["knobs"].toArray();
@@ -1902,7 +1902,7 @@ private slots:
 		// Filter by plugin or by extensions
 		result = ok("find_files", {{"query", "zzq"}, {"plugin", "sf2player"}});
 		QCOMPARE(result["files"].toArray().size(), 1);
-		QVERIFY(result["files"][0].toObject()["path"].toString().endsWith("zzqpiano.sf2"));
+		QVERIFY(result["files"].toArray()[0].toObject()["path"].toString().endsWith("zzqpiano.sf2"));
 		result = ok("find_files", {{"query", "zzq"}, {"extensions", QJsonArray{".TXT", "xpf"}}});
 		QCOMPARE(result["files"].toArray().size(), 2);
 
