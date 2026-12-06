@@ -51,4 +51,8 @@ if(LMMS_HAVE_CONTROL_SOCKET)
 	set_tests_properties(ControlApiTest PROPERTIES
 		ENVIRONMENT "LMMS_PLUGIN_DIR=${CMAKE_BINARY_DIR}/plugins"
 	)
+	if(LMMS_HAVE_WEAKCARLA)
+		# The Carla plugins link to the dummy Carla library, which cannot make a Carla instrument
+		target_compile_definitions(ControlApiTest PRIVATE LMMS_TEST_DUMMY_CARLA)
+	endif()
 endif()
