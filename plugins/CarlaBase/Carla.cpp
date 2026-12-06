@@ -188,7 +188,12 @@ CarlaInstrument::CarlaInstrument(InstrumentTrack* const instrumentTrack, const D
     fTimeInfo.bbt.valid = true; // always valid
 
     fHandle = fDescriptor->instantiate(&fHost);
-    Q_ASSERT(fHandle != nullptr);
+    if (fHandle == nullptr)
+    {
+        // Carla can fail to start, for example when its engine cannot open.
+        // The instrument then makes no sound and has no parameters.
+        qWarning("Carla: the plugin did not start");
+    }
 
     if (fHandle != nullptr && fDescriptor->activate != nullptr)
         fDescriptor->activate(fHandle);
@@ -205,7 +210,7 @@ CarlaInstrument::CarlaInstrument(InstrumentTrack* const instrumentTrack, const D
     m_paramsCompleter->setCompletionMode(QCompleter::PopupCompletion);
 
     // Add static amount of CarlaParamFloatModel's.
-    const auto paramCount = fDescriptor->get_parameter_count(fHandle);
+    const auto paramCount = fHandle != nullptr ? fDescriptor->get_parameter_count(fHandle) : 0;
     m_paramModels.reserve(paramCount);
     for (auto i = std::size_t{0}; i < paramCount; ++i)
     {
@@ -593,6 +598,7 @@ gui::PluginView* CarlaInstrument::instantiateView(QWidget* parent)
 
 void CarlaInstrument::sampleRateChanged()
 {
+    if (fHandle == nullptr) { return; }
     fDescriptor->dispatcher(fHandle, NATIVE_PLUGIN_OPCODE_SAMPLE_RATE_CHANGED, 0, 0, nullptr, handleGetSampleRate());
 }
 
