@@ -190,8 +190,11 @@ private slots:
 
 	void cleanupTestCase()
 	{
+		std::fprintf(stderr, "STEP cleanupTestCase begin\n"); std::fflush(stderr);
 		delete m_api;
+		std::fprintf(stderr, "STEP api deleted\n"); std::fflush(stderr);
 		Engine::destroy();
+		std::fprintf(stderr, "STEP engine destroyed\n"); std::fflush(stderr);
 	}
 
 	void init()
@@ -1972,5 +1975,13 @@ private slots:
 	}
 };
 
-QTEST_GUILESS_MAIN(ControlApiTest)
+int main(int argc, char** argv)
+{
+	QCoreApplication app(argc, argv);
+	ControlApiTest tc;
+	const auto rc = QTest::qExec(&tc, argc, argv);
+	std::fprintf(stderr, "STEP qExec returned %d\n", rc); std::fflush(stderr);
+	std::fflush(stdout);
+	return rc;
+}
 #include "ControlApiTest.moc"
