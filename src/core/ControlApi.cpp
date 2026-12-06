@@ -1402,36 +1402,41 @@ QJsonObject editClip(const QJsonObject& raw, const Context& context)
 	}
 
 	// Check everything first: an error changes nothing
-	const auto start = params.has("start") ? std::optional<int>{params.integer("start", 0)} : std::nullopt;
-	const auto length = params.has("length") ? std::optional<int>{params.integer("length", 1)} : std::nullopt;
+	// Plain values with flags, not std::optional<int>: GCC gives a false
+	// -Wmaybe-uninitialized warning on the optional, and CI uses -Werror
+	const auto hasStart = params.has("start");
+	const auto start = hasStart ? params.integer("start", 0) : 0;
+	const auto hasLength = params.has("length");
+	const auto length = hasLength ? params.integer("length", 1) : 0;
 	const auto name = params.has("name") ? std::optional<QString>{params.string("name")} : std::nullopt;
 	if (params.has("muted") && !params.value("muted").isBool())
 	{
 		raiseParam("muted", "Param 'muted' must be true or false.");
 	}
-	const auto muted = params.has("muted") ? std::optional<bool>{params.value("muted").toBool()} : std::nullopt;
-	if (isPatternCell(clip) && (start || length))
+	const auto hasMuted = params.has("muted");
+	const auto muted = hasMuted && params.value("muted").toBool();
+	if (isPatternCell(clip) && (hasStart || hasLength))
 	{
-		fixedClip(start ? "start" : "length",
+		fixedClip(hasStart ? "start" : "length",
 			"A Pattern Editor clip cannot move or change its length. Use set_steps to change its steps.");
 	}
 
-	const auto moves = start && *start != clip->startPosition().getTicks();
-	const auto resizes = length && *length != clip->length().getTicks();
+	const auto moves = hasStart && start != clip->startPosition().getTicks();
+	const auto resizes = hasLength && length != clip->length().getTicks();
 	const auto renames = name && *name != clip->name();
-	const auto mutes = muted && *muted != clip->isMuted();
+	const auto mutes = hasMuted && muted != clip->isMuted();
 
 	// One checkpoint on the clip, as the GUI takes before a move or a resize.
 	// The clip state holds the start, length, name and mute. No change: no checkpoint.
 	if (moves || resizes || renames || mutes)
 	{
 		clip->addJournalCheckPoint();
-		if (moves) { clip->movePosition(TimePos{*start}); }
+		if (moves) { clip->movePosition(TimePos{start}); }
 		if (resizes)
 		{
 			// The GUI also turns auto-resize off when the user resizes a clip
 			clip->setAutoResize(false);
-			clip->changeLength(TimePos{*length});
+			clip->changeLength(TimePos{length});
 		}
 		if (renames) { clip->setName(*name); }
 		if (mutes)
@@ -1441,7 +1446,7 @@ QJsonObject editClip(const QJsonObject& raw, const Context& context)
 			const auto journalling = journal->isJournalling();
 			journal->setJournalling(false);
 			const auto restore = qScopeGuard([journal, journalling] { journal->setJournalling(journalling); });
-			clip->setMuted(*muted);
+			clip->setMuted(muted);
 			emit clip->dataChanged();
 		}
 		Engine::getSong()->setModified();
