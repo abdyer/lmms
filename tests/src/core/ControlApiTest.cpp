@@ -683,6 +683,11 @@ private slots:
 		for (const auto& plugin : ok("list_plugins")["plugins"].toArray())
 		{
 			const auto name = plugin.toObject()["name"].toString();
+#ifdef LMMS_BUILD_LINUX
+			// On Linux CI, Carla does not start in this test executable, and its
+			// constructor then uses a null handle (Q_ASSERT is off in a release build).
+			if (name.startsWith("carla")) { skipped << name; continue; }
+#endif
 			const auto reply = m_api->call("add_instrument_track", {{"plugin", name}});
 			if (!reply.ok) { skipped << name; }
 		}
