@@ -1296,9 +1296,90 @@ QJsonObject addMidiClip(const QJsonObject& raw, const Context& context)
 		clip->setAutoResize(false);
 		clip->changeLength(TimePos{*length});
 	}
+	Engine::getSong()->setModified();
 
 	const auto clips = timelineClips(track);
 	return clipEntry(addressing, clip, indexOf<Clip>(clips, clip));
+}
+
+//! Changes the start, length, name or mute of a Song Editor clip of any kind
+QJsonObject editClip(const QJsonObject& raw, const Context& context)
+{
+	const auto params = Params(raw, {"clip", "start", "length", "name", "muted"});
+	const auto addressing = Addressing{context.gen};
+	auto* clip = Resolver(context.gen, addressing).clip("clip", params.string("clip"));
+	if (raw.size() == 1)
+	{
+		raise(ControlError::InvalidParams, "Give at least one of 'start', 'length', 'name' and 'muted'.",
+			{{"reason", "no_params"}});
+	}
+
+	// Check everything first: an error changes nothing
+	const auto start = params.has("start") ? std::optional<int>{params.integer("start", 0)} : std::nullopt;
+	const auto length = params.has("length") ? std::optional<int>{params.integer("length", 1)} : std::nullopt;
+	const auto name = params.has("name") ? std::optional<QString>{params.string("name")} : std::nullopt;
+	if (params.has("muted") && !params.value("muted").isBool())
+	{
+		raiseParam("muted", "Param 'muted' must be true or false.");
+	}
+	const auto muted = params.has("muted") ? std::optional<bool>{params.value("muted").toBool()} : std::nullopt;
+
+	const auto moves = start && *start != clip->startPosition().getTicks();
+	const auto resizes = length && *length != clip->length().getTicks();
+	const auto renames = name && *name != clip->name();
+	const auto mutes = muted && *muted != clip->isMuted();
+
+	// One checkpoint on the clip, as the GUI takes before a move or a resize.
+	// The clip state holds the start, length, name and mute. No change: no checkpoint.
+	if (moves || resizes || renames || mutes)
+	{
+		clip->addJournalCheckPoint();
+		if (moves) { clip->movePosition(TimePos{*start}); }
+		if (resizes)
+		{
+			// The GUI also turns auto-resize off when the user resizes a clip
+			clip->setAutoResize(false);
+			clip->changeLength(TimePos{*length});
+		}
+		if (renames) { clip->setName(*name); }
+		if (mutes)
+		{
+			// The mute model takes its own checkpoint, which would be a second undo step
+			auto* journal = Engine::projectJournal();
+			const auto journalling = journal->isJournalling();
+			journal->setJournalling(false);
+			const auto restore = qScopeGuard([journal, journalling] { journal->setJournalling(journalling); });
+			clip->setMuted(*muted);
+			emit clip->dataChanged();
+		}
+		Engine::getSong()->setModified();
+	}
+
+	const auto clips = timelineClips(clip->getTrack());
+	return clipEntry(addressing, clip, indexOf<Clip>(clips, clip));
+}
+
+//! Removes a Song Editor clip of any kind. One undo step brings it back.
+QJsonObject removeClip(const QJsonObject& raw, const Context& context)
+{
+	const auto params = Params(raw, {"clip"});
+	const auto addressing = Addressing{context.gen};
+	auto* clip = Resolver(context.gen, addressing).clip("clip", params.string("clip"));
+	auto* track = clip->getTrack();
+
+	const auto clips = timelineClips(track);
+	auto removed = clipEntry(addressing, clip, indexOf<Clip>(clips, clip));
+
+	// One checkpoint on the track, as the GUI takes. The GUI deletes the clip
+	// later (deleteLater), but the API deletes it now, so that the next call
+	// cannot find it. ~Clip removes the clip from its track and closes its view.
+	track->addJournalCheckPoint();
+	{
+		const auto guard = Engine::audioEngine()->requestChangesGuard();
+		delete clip;
+	}
+	Engine::getSong()->setModified();
+	return {{"removed", removed}};
 }
 
 //! One note of a set_notes request, checked
@@ -1456,6 +1537,7 @@ QJsonObject setNotes(const QJsonObject& raw, const Context& context)
 			clip->addNote(Note{TimePos{add.length}, TimePos{add.start}, add.key,
 				static_cast<volume_t>(add.volume), static_cast<panning_t>(add.pan)}, false);
 		}
+		Engine::getSong()->setModified();
 	}
 
 	auto clipRef = addressing.ref(clip);
@@ -2062,6 +2144,8 @@ const std::map<QString, Method>& methodTable()
 		{"rename_track", renameTrack},
 		{"load_file", loadFile},
 		{"add_midi_clip", addMidiClip},
+		{"edit_clip", editClip},
+		{"remove_clip", removeClip},
 		{"set_notes", setNotes},
 		{"set_param", setParam},
 		{"set_tempo", setTempo},

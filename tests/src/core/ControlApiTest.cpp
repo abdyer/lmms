@@ -762,8 +762,8 @@ private slots:
 	void methodsListTheEditMethods()
 	{
 		const auto methods = ControlApi::methods();
-		for (const auto* name : {"add_instrument_track", "remove_track", "rename_track", "add_midi_clip", "set_notes",
-			"set_param"})
+		for (const auto* name : {"add_instrument_track", "remove_track", "rename_track", "add_midi_clip", "edit_clip",
+			"remove_clip", "set_notes", "set_param"})
 		{
 			QVERIFY2(methods.contains(name), name);
 		}
@@ -1161,6 +1161,222 @@ private slots:
 		track->createClip(TimePos{0});
 		const auto error = fail("set_notes", {{"clip", "tracks/\"Drums\"/clips/0"}, {"replace", QJsonArray{}}});
 		QCOMPARE(error.data["reason"].toString(), QString("wrong_clip_kind"));
+	}
+
+	void editClipMovesResizesRenamesMutes()
+	{
+		auto* track = addInstrumentTrack("Bass");
+		auto* clip = addMidiClip(track, 0);
+		clip->addNote(Note{TimePos{48}, TimePos{0}, 60}, false);
+		addMidiClip(track, 384);
+		const auto handle = ok("list_clips", {{"track", "tracks/0"}})["clips"].toArray()[0]
+			.toObject()["handle"].toString();
+		Engine::projectJournal()->clearJournal();
+		QSignalSpy moved(clip, &Clip::positionChanged);
+		QSignalSpy resized(clip, &Clip::lengthChanged);
+
+		const auto result = ok("edit_clip", {{"clip", handle}, {"start", 768}, {"length", 96}, {"name", "Fill"},
+			{"muted", true}});
+		QCOMPARE(result["handle"].toString(), handle);
+		QCOMPARE(result["index"].toInt(), 1);
+		QCOMPARE(result["path"].toString(), QString("tracks/\"Bass\"/clips/1"));
+		QCOMPARE(result["kind"].toString(), QString("midi"));
+		QCOMPARE(result["start"].toInt(), 768);
+		QCOMPARE(result["length"].toInt(), 96);
+		QCOMPARE(result["name"].toString(), QString("Fill"));
+		QCOMPARE(result["muted"].toBool(), true);
+		QCOMPARE(moved.count(), 1);
+		QCOMPARE(resized.count(), 1);
+
+		// A new note does not resize the clip: the API turns auto-resize off
+		ok("set_notes", {{"clip", handle}, {"add", QJsonArray{QJsonObject{{"start", 192}, {"length", 48}, {"key", 62}}}}});
+		QCOMPARE(clip->length().getTicks(), 96);
+		Engine::projectJournal()->undo();
+
+		// One undo step restores all four values
+		Engine::projectJournal()->undo();
+		QVERIFY(!Engine::projectJournal()->canUndo());
+		QCOMPARE(clip->startPosition().getTicks(), 0);
+		QCOMPARE(clip->length().getTicks(), 192);
+		QCOMPARE(clip->name(), QString());
+		QVERIFY(!clip->isMuted());
+		QCOMPARE(ok("get_notes", {{"clip", handle}})["notes"].toArray().size(), 1);
+	}
+
+	void editClipOfEveryKind()
+	{
+		auto* drums = Track::create(Track::Type::Sample, Engine::getSong());
+		drums->setName("Drums");
+		drums->createClip(TimePos{0});
+		auto* beat = Track::create(Track::Type::Pattern, Engine::getSong());
+		beat->setName("Beat");
+		beat->createClip(TimePos{0});
+		Engine::projectJournal()->clearJournal();
+
+		for (const auto& [name, kind] : std::vector<std::pair<QString, QString>>{
+			{"Drums", "sample"}, {"Beat", "pattern"}})
+		{
+			const auto result = ok("edit_clip", {{"clip", QString("tracks/\"%1\"/clips/0").arg(name)},
+				{"start", 192}, {"length", 384}, {"name", "Verse"}, {"muted", true}});
+			QCOMPARE(result["kind"].toString(), kind);
+			QCOMPARE(result["start"].toInt(), 192);
+			QCOMPARE(result["length"].toInt(), 384);
+			QCOMPARE(result["name"].toString(), QString("Verse"));
+			QCOMPARE(result["muted"].toBool(), true);
+		}
+		QCOMPARE(beat->getClip(0)->length().getTicks(), 384);
+
+		// Each call is one undo step
+		Engine::projectJournal()->undo();
+		Engine::projectJournal()->undo();
+		QVERIFY(!Engine::projectJournal()->canUndo());
+		QCOMPARE(drums->getClip(0)->startPosition().getTicks(), 0);
+		QCOMPARE(beat->getClip(0)->startPosition().getTicks(), 0);
+		QVERIFY(!beat->getClip(0)->isMuted());
+	}
+
+	void editClipOneValue()
+	{
+		auto* clip = addMidiClip(addInstrumentTrack("Bass"), 96);
+		Engine::projectJournal()->clearJournal();
+		const auto result = ok("edit_clip", {{"clip", "tracks/0/clips/0"}, {"muted", true}});
+		QCOMPARE(result["start"].toInt(), 96);
+		QCOMPARE(result["length"].toInt(), 192);
+		QVERIFY(clip->isMuted());
+		QVERIFY(clip->getAutoResize());
+
+		Engine::projectJournal()->undo();
+		QVERIFY(!Engine::projectJournal()->canUndo());
+		QVERIFY(!clip->isMuted());
+	}
+
+	void editClipNoOpTakesNoCheckpoint()
+	{
+		auto* clip = addMidiClip(addInstrumentTrack("Bass"), 96);
+		clip->setName("Riff");
+		Engine::projectJournal()->clearJournal();
+		ok("edit_clip", {{"clip", "tracks/0/clips/0"}, {"start", 96}, {"length", 192}, {"name", "Riff"},
+			{"muted", false}});
+		QVERIFY(!Engine::projectJournal()->canUndo());
+		QVERIFY(clip->getAutoResize());
+	}
+
+	void editClipBadParams()
+	{
+		auto* clip = addMidiClip(addInstrumentTrack("Bass"), 0);
+		Engine::projectJournal()->clearJournal();
+
+		auto error = fail("edit_clip", {{"clip", "tracks/0/clips/0"}});
+		QCOMPARE(error.code, int{ControlError::InvalidParams});
+		QCOMPARE(error.data["reason"].toString(), QString("no_params"));
+
+		error = fail("edit_clip", {{"clip", "tracks/0"}, {"name", "x"}});
+		QCOMPARE(error.data["reason"].toString(), QString("wrong_object"));
+
+		for (const auto& [param, value] : std::vector<std::pair<QString, QJsonValue>>{
+			{"start", -1}, {"start", 1.5}, {"length", 0}, {"name", 3}, {"muted", "yes"}, {"muted", 1},
+			{"color", "red"}})
+		{
+			error = fail("edit_clip", {{"clip", "tracks/0/clips/0"}, {param, value}});
+			QCOMPARE(error.code, int{ControlError::InvalidParams});
+			QCOMPARE(error.data["param"].toString(), param);
+		}
+
+		// An error changes nothing, and a valid value next to a bad one is not set
+		error = fail("edit_clip", {{"clip", "tracks/0/clips/0"}, {"name", "Riff"}, {"length", -5}});
+		QCOMPARE(error.data["param"].toString(), QString("length"));
+		QCOMPARE(clip->name(), QString());
+		QCOMPARE(clip->length().getTicks(), 192);
+		QVERIFY(!Engine::projectJournal()->canUndo());
+	}
+
+	void removeClipCanBeUndone()
+	{
+		auto* track = addInstrumentTrack("Bass");
+		addMidiClip(track, 0)->addNote(Note{TimePos{48}, TimePos{0}, 60}, false);
+		addMidiClip(track, 384);
+		const auto handle = ok("list_clips", {{"track", "tracks/0"}})["clips"].toArray()[0]
+			.toObject()["handle"].toString();
+		Engine::projectJournal()->clearJournal();
+		QSignalSpy destroyed(track->getClip(0), &Clip::destroyedClip);
+
+		const auto removed = ok("remove_clip", {{"clip", handle}})["removed"].toObject();
+		QCOMPARE(removed["handle"].toString(), handle);
+		QCOMPARE(removed["path"].toString(), QString("tracks/\"Bass\"/clips/0"));
+		QCOMPARE(removed["kind"].toString(), QString("midi"));
+		QCOMPARE(removed["start"].toInt(), 0);
+		QCOMPARE(destroyed.count(), 1);
+		QCOMPARE(track->numOfClips(), 1);
+		QCOMPARE(track->getClip(0)->startPosition().getTicks(), 384);
+		QCOMPARE(fail("get_notes", {{"clip", handle}}).data["reason"].toString(), QString("not_found"));
+
+		// One undo step brings the clip back. The track checkpoint makes its clips
+		// again with new journal ids (JournallingObject::restoreState reads no id),
+		// so the old handle stays stale and the client must list again.
+		Engine::projectJournal()->undo();
+		QVERIFY(!Engine::projectJournal()->canUndo());
+		QCOMPARE(track->numOfClips(), 2);
+		QCOMPARE(fail("get_notes", {{"clip", handle}}).data["reason"].toString(), QString("not_found"));
+		const auto notes = ok("get_notes", {{"clip", "tracks/0/clips/0"}})["notes"].toArray();
+		QCOMPARE(notes.size(), 1);
+		QCOMPARE(notes[0].toObject()["key"].toInt(), 60);
+	}
+
+	void removeClipOfEveryKind()
+	{
+		auto* drums = Track::create(Track::Type::Sample, Engine::getSong());
+		drums->setName("Drums");
+		drums->createClip(TimePos{0});
+		auto* beat = Track::create(Track::Type::Pattern, Engine::getSong());
+		beat->setName("Beat");
+		beat->createClip(TimePos{0});
+
+		QCOMPARE(ok("remove_clip", {{"clip", "tracks/\"Drums\"/clips/0"}})["removed"].toObject()["kind"].toString(),
+			QString("sample"));
+		QCOMPARE(ok("remove_clip", {{"clip", "tracks/\"Beat\"/clips/0"}})["removed"].toObject()["kind"].toString(),
+			QString("pattern"));
+		QCOMPARE(drums->numOfClips(), 0);
+		QCOMPARE(beat->numOfClips(), 0);
+	}
+
+	void removeClipBadParams()
+	{
+		addMidiClip(addInstrumentTrack("Bass"), 0);
+		Engine::projectJournal()->clearJournal();
+		auto error = fail("remove_clip", {{"clip", "tracks/0"}});
+		QCOMPARE(error.data["reason"].toString(), QString("wrong_object"));
+		error = fail("remove_clip", {{"clip", "tracks/0/clips/1"}});
+		QCOMPARE(error.code, int{ControlError::NotFound});
+		error = fail("remove_clip", {});
+		QCOMPARE(error.data["param"].toString(), QString("clip"));
+		QCOMPARE(Engine::getSong()->tracks().front()->numOfClips(), 1);
+		QVERIFY(!Engine::projectJournal()->canUndo());
+	}
+
+	void clipAndNoteEditsMarkTheProjectModified_data()
+	{
+		QTest::addColumn<QString>("method");
+		QTest::addColumn<QJsonObject>("params");
+		QTest::newRow("add_midi_clip") << "add_midi_clip" << QJsonObject{{"track", "tracks/0"}, {"start", 768}};
+		QTest::newRow("set_notes") << "set_notes" << QJsonObject{{"clip", "tracks/0/clips/0"},
+			{"add", QJsonArray{QJsonObject{{"start", 0}, {"length", 48}, {"key", 60}}}}};
+		QTest::newRow("edit_clip") << "edit_clip" << QJsonObject{{"clip", "tracks/0/clips/0"}, {"name", "Riff"}};
+		QTest::newRow("remove_clip") << "remove_clip" << QJsonObject{{"clip", "tracks/0/clips/0"}};
+		QTest::newRow("rename_track") << "rename_track" << QJsonObject{{"track", "tracks/0"}, {"name", "Lead"}};
+	}
+
+	void clipAndNoteEditsMarkTheProjectModified()
+	{
+		QFETCH(QString, method);
+		QFETCH(QJsonObject, params);
+		newProjectWithNoFile();
+		addMidiClip(addInstrumentTrack("Bass"), 0);
+		QTemporaryDir dir;
+		ok("save_project", {{"path", dir.filePath("song.mmp")}});
+		QVERIFY(!Engine::getSong()->isModified());
+
+		ok(method, params);
+		QVERIFY(Engine::getSong()->isModified());
 	}
 
 	void setParamFloat()
@@ -1957,10 +2173,10 @@ private slots:
 		QVERIFY(fail("find_files", {{"plugin", "nope"}}).data["valid"].toArray().contains("audiofileprocessor"));
 	}
 
-	void methodsListAllTwentyMethods()
+	void methodsListAllTwentyTwoMethods()
 	{
 		const auto methods = ControlApi::methods();
-		QCOMPARE(methods.size(), 20);
+		QCOMPARE(methods.size(), 22);
 		for (const auto* name : {"set_tempo", "transport", "set_loop", "undo", "redo", "save_project", "load_file",
 			"find_files"})
 		{
