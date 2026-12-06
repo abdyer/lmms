@@ -2183,12 +2183,442 @@ private slots:
 		QVERIFY(fail("find_files", {{"plugin", "nope"}}).data["valid"].toArray().contains("audiofileprocessor"));
 	}
 
-	void methodsListAllTwentyTwoMethods()
+	// -----------------------------------------------------------------------
+	// Pattern Editor
+	// -----------------------------------------------------------------------
+
+	//! Adds a pattern track to the Song Editor
+	PatternTrack* addPatternTrack(const QString& name)
+	{
+		auto* track = dynamic_cast<PatternTrack*>(Track::create(Track::Type::Pattern, Engine::getSong()));
+		track->setName(name);
+		return track;
+	}
+
+	//! Adds an instrument row to the Pattern Editor. It has one clip for each pattern.
+	Track* addPatternRow(const QString& name)
+	{
+		auto* row = Track::create(Track::Type::Instrument, Engine::patternStore());
+		row->setName(name);
+		return row;
+	}
+
+	static MidiClip* cell(Track* row, int pattern)
+	{
+		return dynamic_cast<MidiClip*>(row->getClip(pattern));
+	}
+
+	void patternEditorPathsAndHandles()
+	{
+		addInstrumentTrack("Bass");
+		addPatternTrack("Beat");
+		addPatternTrack("Fill");
+		addPatternRow("Kick");
+		addPatternRow("Snare");
+
+		// list_tracks gives the Song Editor tracks only
+		const auto tracks = ok("list_tracks")["tracks"].toArray();
+		QCOMPARE(tracks.size(), 3);
+		QCOMPARE(tracks[1].toObject()["container"].toString(), QString("song"));
+		QCOMPARE(tracks[1].toObject()["pattern"].toInt(), 0);
+		QCOMPARE(tracks[2].toObject()["pattern"].toInt(), 1);
+		QVERIFY(!tracks[0].toObject().contains("pattern"));
+
+		// A row by name, index and handle
+		auto row = ok("list_tracks", {{"track", "pattern_editor/\"Snare\""}})["tracks"].toArray();
+		QCOMPARE(row.size(), 1);
+		const auto entry = row[0].toObject();
+		QCOMPARE(entry["path"].toString(), QString("pattern_editor/\"Snare\""));
+		QCOMPARE(entry["index"].toInt(), 1);
+		QCOMPARE(entry["container"].toString(), QString("pattern_editor"));
+		QCOMPARE(entry["clip_count"].toInt(), 2);
+		QCOMPARE(ok("list_tracks", {{"track", "pattern_editor/1"}})["tracks"].toArray()[0].toObject()["handle"],
+			entry["handle"]);
+		QCOMPARE(ok("list_tracks", {{"track", entry["handle"]}})["tracks"].toArray()[0].toObject()["path"],
+			entry["path"]);
+
+		// The clips of a row are in pattern order, and a clip handle resolves
+		const auto clips = ok("list_clips", {{"track", "pattern_editor/\"Kick\""}})["clips"].toArray();
+		QCOMPARE(clips.size(), 2);
+		const auto second = clips[1].toObject();
+		QCOMPARE(second["path"].toString(), QString("pattern_editor/\"Kick\"/clips/1"));
+		QCOMPARE(second["pattern"].toInt(), 1);
+		QCOMPARE(second["steps"].toInt(), 16);
+		QCOMPARE(second["beat"].toBool(), true);
+		QCOMPARE(ok("get_notes", {{"clip", second["handle"]}})["clip"].toObject()["path"], second["path"]);
+
+		// Knobs of a row
+		QVERIFY(!ok("list_params", {{"target", "pattern_editor/\"Kick\""}})["knobs"].toArray().isEmpty());
+
+		auto error = fail("list_clips", {{"track", "pattern_editor/\"Hat\""}});
+		QCOMPARE(error.data["reason"].toString(), QString("path_not_found"));
+		QCOMPARE(error.data["names"].toArray(), (QJsonArray{"Kick", "Snare"}));
+		error = fail("get_notes", {{"clip", "pattern_editor/\"Kick\"/clips/2"}});
+		QCOMPARE(error.data["reason"].toString(), QString("path_not_found"));
+		error = fail("list_tracks", {{"track", "tracks/\"Kick\""}});
+		QCOMPARE(error.data["reason"].toString(), QString("path_not_found"));
+	}
+
+	void addPatternTrackAddsAPattern()
+	{
+		auto* row = addPatternRow("Kick");
+		QCOMPARE(row->numOfClips(), 1); // LMMS adds a pattern for the first row
+
+		const auto track = ok("add_pattern_track", {{"name", "Chorus"}});
+		QCOMPARE(track["type"].toString(), QString("pattern"));
+		QCOMPARE(track["name"].toString(), QString("Chorus"));
+		QCOMPARE(track["pattern"].toInt(), 1);
+		QCOMPARE(track["index"].toInt(), 1);
+		QCOMPARE(track["path"].toString(), QString("tracks/\"Chorus\""));
+		QCOMPARE(row->numOfClips(), 2);
+
+		QCOMPARE(ok("add_pattern_track")["name"].toString(), QString("Pattern 2"));
+		QCOMPARE(fail("add_pattern_track", {{"name", " "}}).data["reason"].toString(), QString("bad_value"));
+		QCOMPARE(row->numOfClips(), 3);
+	}
+
+	void addInstrumentTrackToPatternEditor()
+	{
+		if (!hasTripleOscillator(addInstrumentTrack("Probe")))
+		{
+			QSKIP("TripleOscillator cannot load in this test executable");
+		}
+		const auto row = ok("add_instrument_track", {{"plugin", "tripleoscillator"}, {"name", "Kick"},
+			{"container", "pattern_editor"}});
+		QCOMPARE(row["path"].toString(), QString("pattern_editor/\"Kick\""));
+		QCOMPARE(row["container"].toString(), QString("pattern_editor"));
+		QCOMPARE(row["index"].toInt(), 0);
+		QCOMPARE(Engine::patternStore()->tracks().size(), std::size_t{1});
+
+		// There was no pattern, so LMMS added a pattern track
+		QCOMPARE(row["clip_count"].toInt(), 1);
+		const auto tracks = ok("list_tracks")["tracks"].toArray();
+		QCOMPARE(tracks.size(), 2);
+		QCOMPARE(tracks[1].toObject()["type"].toString(), QString("pattern"));
+
+		const auto error = fail("add_instrument_track", {{"plugin", "tripleoscillator"}, {"container", "piano"}});
+		QCOMPARE(error.data["reason"].toString(), QString("unknown_option"));
+		QCOMPARE(error.data["param"].toString(), QString("container"));
+		QCOMPARE(Engine::getSong()->tracks().size(), std::size_t{2});
+	}
+
+	void addPatternClip()
+	{
+		addPatternTrack("Beat");
+		cell(addPatternRow("Kick"), 0)->addSteps(); // The pattern is 2 bars long
+		Engine::projectJournal()->clearJournal();
+
+		const auto clip = ok("add_pattern_clip", {{"track", "tracks/\"Beat\""}, {"start", 768}});
+		QCOMPARE(clip["kind"].toString(), QString("pattern"));
+		QCOMPARE(clip["pattern"].toInt(), 0);
+		QCOMPARE(clip["start"].toInt(), 768);
+		QCOMPARE(clip["length"].toInt(), 384);
+		QCOMPARE(clip["path"].toString(), QString("tracks/\"Beat\"/clips/0"));
+		QVERIFY(Engine::getSong()->isModified());
+
+		QCOMPARE(ok("add_pattern_clip", {{"track", "tracks/0"}, {"start", 0}, {"length", 96}})["length"].toInt(), 96);
+
+		// Each call is one undo step
+		Engine::projectJournal()->undo();
+		Engine::projectJournal()->undo();
+		QVERIFY(!Engine::projectJournal()->canUndo());
+		QCOMPARE(Engine::getSong()->tracks().front()->numOfClips(), 0);
+	}
+
+	void addClipToTheWrongTrack()
+	{
+		addInstrumentTrack("Bass");
+		addPatternTrack("Beat");
+		addPatternRow("Kick");
+
+		auto error = fail("add_pattern_clip", {{"track", "tracks/\"Bass\""}, {"start", 0}});
+		QCOMPARE(error.data["reason"].toString(), QString("wrong_track_type"));
+		QCOMPARE(error.data["type"].toString(), QString("instrument"));
+		error = fail("add_midi_clip", {{"track", "tracks/\"Beat\""}, {"start", 0}});
+		QCOMPARE(error.data["reason"].toString(), QString("wrong_track_type"));
+		error = fail("add_midi_clip", {{"track", "pattern_editor/0"}, {"start", 0}});
+		QCOMPARE(error.code, int{ControlError::NotAllowed});
+		QCOMPARE(error.data["reason"].toString(), QString("fixed_clip"));
+		QCOMPARE(Engine::patternStore()->tracks().front()->numOfClips(), 1);
+	}
+
+	void listPatterns()
+	{
+		addPatternTrack("Beat");
+		addPatternTrack("Fill");
+		auto* kick = addPatternRow("Kick");
+		addPatternRow("Snare");
+		cell(kick, 1)->setStep(0, true);
+		cell(kick, 1)->setStep(4, true);
+		cell(kick, 1)->addSteps();
+
+		const auto result = ok("list_patterns");
+		const auto patterns = result["patterns"].toArray();
+		QCOMPARE(patterns.size(), 2);
+		const auto fill = patterns[1].toObject();
+		QCOMPARE(fill["index"].toInt(), 1);
+		QCOMPARE(fill["name"].toString(), QString("Fill"));
+		QCOMPARE(fill["track"].toObject()["path"].toString(), QString("tracks/\"Fill\""));
+		QCOMPARE(fill["length"].toInt(), 384);
+		QCOMPARE(fill["steps"].toInt(), 32);
+		QCOMPARE(patterns[0].toObject()["steps"].toInt(), 16);
+
+		const auto rows = result["rows"].toArray();
+		QCOMPARE(rows.size(), 2);
+		const auto row = rows[0].toObject();
+		QCOMPARE(row["path"].toString(), QString("pattern_editor/\"Kick\""));
+		QCOMPARE(row["type"].toString(), QString("instrument"));
+		const auto clips = row["clips"].toArray();
+		QCOMPARE(clips.size(), 2);
+		QCOMPARE(clips[1].toObject()["on"].toArray(), (QJsonArray{0, 4}));
+		QCOMPARE(clips[1].toObject()["steps"].toInt(), 32);
+		QCOMPARE(clips[1].toObject()["pattern"].toInt(), 1);
+		QCOMPARE(clips[0].toObject()["on"].toArray(), QJsonArray{});
+
+		// One pattern, by number or by its track
+		for (const auto& pattern : {QJsonValue{1}, QJsonValue{"tracks/\"Fill\""}})
+		{
+			const auto one = ok("list_patterns", {{"pattern", pattern}});
+			QCOMPARE(one["patterns"].toArray().size(), 1);
+			const auto cells = one["rows"].toArray()[0].toObject()["clips"].toArray();
+			QCOMPARE(cells.size(), 1);
+			QCOMPARE(cells[0].toObject()["pattern"].toInt(), 1);
+		}
+		QCOMPARE(fail("list_patterns", {{"pattern", 2}}).data["reason"].toString(), QString("bad_value"));
+		QCOMPARE(fail("list_patterns", {{"pattern", "pattern_editor/0"}}).data["reason"].toString(),
+			QString("wrong_track_type"));
+	}
+
+	void listPatternsOfEmptyProject()
+	{
+		const auto result = ok("list_patterns");
+		QCOMPARE(result["patterns"].toArray(), QJsonArray{});
+		QCOMPARE(result["rows"].toArray(), QJsonArray{});
+	}
+
+	void setStepsOnAndOff()
+	{
+		addPatternTrack("Beat");
+		auto* clip = cell(addPatternRow("Kick"), 0);
+		clip->setStep(2, true);
+		Engine::projectJournal()->clearJournal();
+
+		const auto result = ok("set_steps", {{"clip", "pattern_editor/\"Kick\"/clips/0"},
+			{"on", QJsonArray{0, 4, QJsonObject{{"step", 8}, {"volume", 60}, {"key", 64}, {"pan", -20}}}},
+			{"off", QJsonArray{2, 3}}});
+		QCOMPARE(result["on"].toArray(), (QJsonArray{0, 4, 8}));
+		QCOMPARE(result["beat"].toBool(), true);
+		QCOMPARE(result["steps"].toInt(), 16);
+		QVERIFY(Engine::getSong()->isModified());
+		QCOMPARE(clip->notes().size(), std::size_t{3});
+		for (const auto* note : clip->notes()) { QCOMPARE(note->type(), Note::Type::Step); }
+		const auto* eight = clip->noteAtStep(8);
+		QCOMPARE(eight->key(), 64);
+		QCOMPARE(eight->getVolume(), volume_t{60});
+		QCOMPARE(eight->getPanning(), panning_t{-20});
+		QCOMPARE(eight->pos().getTicks(), 96);
+		QCOMPARE(clip->noteAtStep(0)->key(), DefaultKey);
+
+		const auto notes = ok("get_notes", {{"clip", "pattern_editor/0/clips/0"}})["notes"].toArray();
+		QCOMPARE(notes.size(), 3);
+		QCOMPARE(notes[2].toObject()["step"].toBool(), true);
+
+		// One undo step
+		Engine::projectJournal()->undo();
+		QVERIFY(!Engine::projectJournal()->canUndo());
+		QCOMPARE(clip->notes().size(), std::size_t{1});
+		QVERIFY(clip->noteAtStep(2));
+	}
+
+	void setStepsChangesOneStepAndKeepsTheOthers()
+	{
+		addPatternTrack("Beat");
+		auto* clip = cell(addPatternRow("Kick"), 0);
+		ok("set_steps", {{"clip", "pattern_editor/0/clips/0"},
+			{"on", QJsonArray{QJsonObject{{"step", 4}, {"key", 50}}, 6}}});
+		Engine::projectJournal()->clearJournal();
+
+		// A step that is on gets new values; the values not given stay
+		ok("set_steps", {{"clip", "pattern_editor/0/clips/0"}, {"on", QJsonArray{QJsonObject{{"step", 4}, {"volume", 150}}}}});
+		QCOMPARE(clip->notes().size(), std::size_t{2});
+		QCOMPARE(clip->noteAtStep(4)->key(), 50);
+		QCOMPARE(clip->noteAtStep(4)->getVolume(), volume_t{150});
+
+		// No change: no checkpoint
+		Engine::projectJournal()->clearJournal();
+		ok("set_steps", {{"clip", "pattern_editor/0/clips/0"}, {"on", QJsonArray{6, QJsonObject{{"step", 4}, {"key", 50}}}},
+			{"off", QJsonArray{0}}, {"steps", 16}});
+		QVERIFY(!Engine::projectJournal()->canUndo());
+	}
+
+	void setStepsChangesTheStepCount()
+	{
+		addPatternTrack("Beat");
+		auto* kick = addPatternRow("Kick");
+		auto* clip = cell(kick, 0);
+		Engine::projectJournal()->clearJournal();
+
+		auto result = ok("set_steps", {{"clip", "pattern_editor/0/clips/0"}, {"steps", 48}, {"on", QJsonArray{40}}});
+		QCOMPARE(result["steps"].toInt(), 48);
+		QCOMPARE(result["length"].toInt(), 576);
+		QCOMPARE(result["on"].toArray(), QJsonArray{40});
+		QCOMPARE(ok("list_patterns")["patterns"].toArray()[0].toObject()["length"].toInt(), 576);
+
+		// Fewer steps removes the steps after the end
+		result = ok("set_steps", {{"clip", "pattern_editor/0/clips/0"}, {"steps", 16}});
+		QCOMPARE(result["steps"].toInt(), 16);
+		QCOMPARE(result["on"].toArray(), QJsonArray{});
+		QVERIFY(clip->notes().empty());
+
+		Engine::projectJournal()->undo();
+		QCOMPARE(clip->steps(), 48);
+		QVERIFY(clip->noteAtStep(40));
+		Engine::projectJournal()->undo();
+		QVERIFY(!Engine::projectJournal()->canUndo());
+		QCOMPARE(clip->steps(), 16);
+	}
+
+	void setStepsErrorsChangeNothing_data()
+	{
+		QTest::addColumn<QJsonObject>("params");
+		QTest::addColumn<QString>("param");
+		QTest::addColumn<QString>("reason");
+		QTest::newRow("no params") << QJsonObject{} << "" << "no_params";
+		QTest::newRow("step too big") << QJsonObject{{"on", QJsonArray{0, 32}}} << "on" << "bad_step";
+		QTest::newRow("negative step") << QJsonObject{{"off", QJsonArray{-1}}} << "off" << "bad_step";
+		QTest::newRow("step not whole") << QJsonObject{{"on", QJsonArray{1.5}}} << "on" << "bad_step";
+		QTest::newRow("no step field") << QJsonObject{{"on", QJsonArray{QJsonObject{{"key", 60}}}}} << "on"
+			<< "bad_step";
+		QTest::newRow("unknown field") << QJsonObject{{"on", QJsonArray{QJsonObject{{"step", 0}, {"length", 6}}}}}
+			<< "on" << "bad_step";
+		QTest::newRow("bad volume") << QJsonObject{{"on", QJsonArray{0, QJsonObject{{"step", 1}, {"volume", 201}}}}}
+			<< "on" << "bad_step";
+		QTest::newRow("on and off") << QJsonObject{{"on", QJsonArray{0, 3}}, {"off", QJsonArray{3}}} << "off"
+			<< "conflicting_params";
+		QTest::newRow("steps not a multiple") << QJsonObject{{"steps", 24}} << "steps" << "bad_value";
+		QTest::newRow("steps too small") << QJsonObject{{"steps", 0}} << "steps" << "";
+		QTest::newRow("step after new count") << QJsonObject{{"steps", 16}, {"on", QJsonArray{20}}} << "on"
+			<< "bad_step";
+	}
+
+	void setStepsErrorsChangeNothing()
+	{
+		QFETCH(QJsonObject, params);
+		QFETCH(QString, param);
+		QFETCH(QString, reason);
+		addPatternTrack("Beat");
+		auto* clip = cell(addPatternRow("Kick"), 0);
+		clip->addSteps();
+		clip->setStep(20, true);
+		Engine::projectJournal()->clearJournal();
+
+		params["clip"] = "pattern_editor/0/clips/0";
+		const auto error = fail("set_steps", params);
+		QCOMPARE(error.code, int{ControlError::InvalidParams});
+		QCOMPARE(error.data["param"].toString(), param);
+		QCOMPARE(error.data["reason"].toString(), reason);
+		QCOMPARE(clip->steps(), 32);
+		QCOMPARE(clip->notes().size(), std::size_t{1});
+		QVERIFY(!Engine::projectJournal()->canUndo());
+	}
+
+	void setStepsNeedsAPatternEditorClip()
+	{
+		addMidiClip(addInstrumentTrack("Bass"), 0);
+		const auto error = fail("set_steps", {{"clip", "tracks/0/clips/0"}, {"on", QJsonArray{0}}});
+		QCOMPARE(error.data["reason"].toString(), QString("wrong_clip_kind"));
+		QVERIFY(dynamic_cast<MidiClip*>(Engine::getSong()->tracks().front()->getClip(0))->notes().empty());
+	}
+
+	void setNotesKeepsStepNotes()
+	{
+		addPatternTrack("Beat");
+		auto* clip = cell(addPatternRow("Kick"), 0);
+		clip->setStep(0, true);
+		clip->setStep(8, true);
+
+		// get_notes, then set_notes with the same notes keeps a beat clip
+		auto notes = ok("get_notes", {{"clip", "pattern_editor/0/clips/0"}})["notes"].toArray();
+		auto replace = QJsonArray{};
+		for (const auto& note : notes)
+		{
+			auto object = note.toObject();
+			object["volume"] = 120;
+			replace.append(object);
+		}
+		ok("set_notes", {{"clip", "pattern_editor/0/clips/0"}, {"replace", replace}});
+		QCOMPARE(clip->type(), MidiClip::Type::BeatClip);
+		QCOMPARE(clip->noteAtStep(8)->getVolume(), volume_t{120});
+
+		// A regular note makes it a melody clip
+		const auto result = ok("set_notes", {{"clip", "pattern_editor/0/clips/0"}, {"add", QJsonArray{
+			QJsonObject{{"start", 24}, {"length", 48}, {"key", 60}}}}});
+		QCOMPARE(clip->type(), MidiClip::Type::MelodyClip);
+		QCOMPARE(ok("list_clips", {{"track", "pattern_editor/0"}})["clips"].toArray()[0].toObject()["beat"].toBool(),
+			false);
+		Q_UNUSED(result);
+
+		const auto error = fail("set_notes", {{"clip", "pattern_editor/0/clips/0"}, {"add", QJsonArray{
+			QJsonObject{{"start", 0}, {"length", 12}, {"key", 61}, {"step", 1}}}}});
+		QCOMPARE(error.data["reason"].toString(), QString("bad_note"));
+	}
+
+	void patternEditorClipsAreFixed()
+	{
+		addPatternTrack("Beat");
+		auto* clip = addPatternRow("Kick")->getClip(0);
+		Engine::projectJournal()->clearJournal();
+
+		for (const auto& [param, value] : std::vector<std::pair<QString, QJsonValue>>{{"start", 192}, {"length", 96}})
+		{
+			const auto error = fail("edit_clip", {{"clip", "pattern_editor/0/clips/0"}, {param, value}, {"name", "x"}});
+			QCOMPARE(error.code, int{ControlError::NotAllowed});
+			QCOMPARE(error.data["reason"].toString(), QString("fixed_clip"));
+			QCOMPARE(error.data["param"].toString(), param);
+		}
+		auto error = fail("remove_clip", {{"clip", "pattern_editor/0/clips/0"}});
+		QCOMPARE(error.data["reason"].toString(), QString("fixed_clip"));
+		QVERIFY(!Engine::projectJournal()->canUndo());
+		QCOMPARE(clip->name(), QString());
+
+		// A name and a mute are allowed
+		const auto edited = ok("edit_clip", {{"clip", "pattern_editor/0/clips/0"}, {"name", "Verse"}, {"muted", true}});
+		QCOMPARE(edited["name"].toString(), QString("Verse"));
+		QVERIFY(clip->isMuted());
+	}
+
+	void removePatternEditorRow()
+	{
+		addPatternTrack("Beat");
+		addPatternRow("Kick");
+		auto* snare = addPatternRow("Snare");
+
+		auto hooked = QList<Track*>{};
+		m_api->setTrackViewRemover([&](Track* track) { hooked << track; });
+		const auto removed = ok("remove_track", {{"track", "pattern_editor/\"Snare\""}})["removed"].toObject();
+		m_api->setTrackViewRemover(nullptr);
+
+		QCOMPARE(removed["path"].toString(), QString("pattern_editor/\"Snare\""));
+		QCOMPARE(hooked, QList<Track*>{snare});
+		QCOMPARE(Engine::patternStore()->tracks().size(), std::size_t{1});
+		QCOMPARE(Engine::getSong()->tracks().size(), std::size_t{1});
+	}
+
+	void renamePatternEditorRow()
+	{
+		addPatternTrack("Beat");
+		addPatternRow("Kick");
+		const auto row = ok("rename_track", {{"track", "pattern_editor/0"}, {"name", "Kick 2"}});
+		QCOMPARE(row["path"].toString(), QString("pattern_editor/\"Kick 2\""));
+		QCOMPARE(row["index"].toInt(), 0);
+	}
+
+	void methodsListAllTwentySixMethods()
 	{
 		const auto methods = ControlApi::methods();
-		QCOMPARE(methods.size(), 22);
+		QCOMPARE(methods.size(), 26);
 		for (const auto* name : {"set_tempo", "transport", "set_loop", "undo", "redo", "save_project", "load_file",
-			"find_files"})
+			"find_files", "add_pattern_track", "add_pattern_clip", "list_patterns", "set_steps"})
 		{
 			QVERIFY2(methods.contains(name), name);
 		}

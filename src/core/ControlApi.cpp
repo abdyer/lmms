@@ -61,6 +61,8 @@
 #include "panning.h"
 #include "PathUtil.h"
 #include "PatternClip.h"
+#include "PatternStore.h"
+#include "PatternTrack.h"
 #include "PluginFactory.h"
 #include "ProjectJournal.h"
 #include "SampleCache.h"
@@ -266,11 +268,11 @@ bool isIndex(const Segment& seg)
 // The object model as the control socket sees it
 // ---------------------------------------------------------------------------
 
-//! Tracks that the control socket shows, in Song Editor order
-std::vector<Track*> songTracks()
+//! Tracks of a container that the control socket shows, in editor order
+std::vector<Track*> shownTracks(const TrackContainer* container)
 {
 	auto out = std::vector<Track*>{};
-	for (auto* track : Engine::getSong()->tracks())
+	for (auto* track : container->tracks())
 	{
 		switch (track->type())
 		{
@@ -287,6 +289,41 @@ std::vector<Track*> songTracks()
 	return out;
 }
 
+//! Tracks of the Song Editor
+std::vector<Track*> songTracks()
+{
+	return shownTracks(Engine::getSong());
+}
+
+//! Tracks of the Pattern Editor. Each one is a row, and its clip n is pattern n.
+std::vector<Track*> patternRows()
+{
+	return shownTracks(Engine::patternStore());
+}
+
+bool isPatternRow(const Track* track)
+{
+	return track->trackContainer() == Engine::patternStore();
+}
+
+//! True for a clip in the Pattern Editor (a cell). The GUI does not move, resize or delete a cell.
+bool isPatternCell(const Clip* clip)
+{
+	return clip->getTrack() && isPatternRow(clip->getTrack());
+}
+
+//! The tracks of the editor that holds track
+std::vector<Track*> siblingTracks(const Track* track)
+{
+	return isPatternRow(track) ? patternRows() : songTracks();
+}
+
+//! The first segment of the paths of the tracks of an editor
+QString pathRoot(const Track* track)
+{
+	return isPatternRow(track) ? "pattern_editor" : "tracks";
+}
+
 QString trackType(const Track* track)
 {
 	switch (track->type())
@@ -299,10 +336,12 @@ QString trackType(const Track* track)
 	}
 }
 
-//! Clips of a track in timeline order: by start, then by creation order
+//! Clips of a track in timeline order: by start, then by creation order.
+//! A Pattern Editor row keeps its own order, so that clip n is pattern n.
 std::vector<Clip*> timelineClips(const Track* track)
 {
 	auto clips = std::vector<Clip*>(track->getClips().begin(), track->getClips().end());
+	if (isPatternRow(track)) { return clips; }
 	std::stable_sort(clips.begin(), clips.end(),
 		[](const Clip* a, const Clip* b) { return a->startPosition() < b->startPosition(); });
 	return clips;
@@ -429,12 +468,12 @@ public:
 
 	QString trackPath(const Track* track) const
 	{
-		const auto tracks = songTracks();
+		const auto tracks = siblingTracks(track);
 		const auto same = std::count_if(tracks.begin(), tracks.end(),
 			[&](const Track* t) { return t->name() == track->name(); });
-		if (same == 1) { return "tracks/" + quote(track->name()); }
+		if (same == 1) { return pathRoot(track) + '/' + quote(track->name()); }
 		const auto index = std::find(tracks.begin(), tracks.end(), track) - tracks.begin();
-		return QString("tracks/%1").arg(index);
+		return QString("%1/%2").arg(pathRoot(track)).arg(index);
 	}
 
 	QString clipPath(const Clip* clip) const
@@ -487,7 +526,11 @@ public:
 
 	Target resolve(const QString& param, const QString& address) const
 	{
-		if (address == "tracks" || address.startsWith("tracks/")) { return resolvePath(param, address); }
+		if (address == "tracks" || address.startsWith("tracks/") || address == "pattern_editor"
+			|| address.startsWith("pattern_editor/"))
+		{
+			return resolvePath(param, address);
+		}
 		return resolveHandle(param, address);
 	}
 
@@ -544,9 +587,10 @@ private:
 		return nullptr;
 	}
 
-	static bool inSong(const Track* track)
+	//! True for a track that the Song Editor or the Pattern Editor shows
+	static bool isShown(const Track* track)
 	{
-		const auto tracks = songTracks();
+		const auto tracks = siblingTracks(track);
 		return std::find(tracks.begin(), tracks.end(), track) != tracks.end();
 	}
 
@@ -573,14 +617,14 @@ private:
 		{
 			target.track = dynamic_cast<Track*>(object);
 			if (!target.track) { stale(param, handle, "wrong_kind", "This handle is not a track."); }
-			if (!inSong(target.track)) { stale(param, handle, "not_found", "This object no longer exists."); }
+			if (!isShown(target.track)) { stale(param, handle, "not_found", "This object no longer exists."); }
 		}
 		else if (kind == "clip")
 		{
 			target.clip = dynamic_cast<Clip*>(object);
 			if (!target.clip) { stale(param, handle, "wrong_kind", "This handle is not a clip."); }
 			target.track = target.clip->getTrack();
-			if (!target.track || !inSong(target.track))
+			if (!target.track || !isShown(target.track))
 			{
 				stale(param, handle, "not_found", "This object no longer exists.");
 			}
@@ -590,7 +634,7 @@ private:
 			target.knob = dynamic_cast<AutomatableModel*>(object);
 			if (!target.knob) { stale(param, handle, "wrong_kind", "This handle is not a knob."); }
 			target.track = ownerTrack(target.knob);
-			if (!target.track || !inSong(target.track))
+			if (!target.track || !isShown(target.track))
 			{
 				stale(param, handle, "not_found", "This object no longer exists.");
 			}
@@ -598,9 +642,8 @@ private:
 		return target;
 	}
 
-	Track* resolveTrackSegment(const QString& param, const Segment& segment) const
+	Track* resolveTrackSegment(const QString& param, const std::vector<Track*>& tracks, const Segment& segment) const
 	{
-		const auto tracks = songTracks();
 		if (isIndex(segment))
 		{
 			const auto index = segment.index();
@@ -645,7 +688,8 @@ private:
 		}
 
 		auto target = Target{};
-		target.track = resolveTrackSegment(param, segments[1]);
+		const auto tracks = segments[0].text == "pattern_editor" ? patternRows() : songTracks();
+		target.track = resolveTrackSegment(param, tracks, segments[1]);
 		if (segments.size() == 2) { return target; }
 
 		const auto& section = segments[2];
@@ -694,6 +738,8 @@ QJsonObject trackEntry(const Addressing& addressing, Track* track, int index)
 	entry["muted"] = track->isMuted();
 	entry["solo"] = track->isSolo();
 	entry["clip_count"] = track->numOfClips();
+	entry["container"] = isPatternRow(track) ? "pattern_editor" : "song";
+	if (auto* pt = dynamic_cast<PatternTrack*>(track)) { entry["pattern"] = pt->patternIndex(); }
 	if (auto* it = dynamic_cast<InstrumentTrack*>(track))
 	{
 		auto instrument = QJsonObject{};
@@ -728,6 +774,16 @@ QJsonObject clipEntry(const Addressing& addressing, Clip* clip, int index)
 	if (const auto* midi = dynamic_cast<const MidiClip*>(clip))
 	{
 		entry["note_count"] = static_cast<int>(midi->notes().size());
+	}
+	if (auto* pattern = dynamic_cast<PatternClip*>(clip)) { entry["pattern"] = pattern->patternIndex(); }
+	if (isPatternCell(clip))
+	{
+		entry["pattern"] = index;
+		if (const auto* midi = dynamic_cast<const MidiClip*>(clip))
+		{
+			entry["steps"] = midi->steps();
+			entry["beat"] = midi->type() == MidiClip::Type::BeatClip;
+		}
 	}
 	return entry;
 }
@@ -983,6 +1039,25 @@ int indexOf(const std::vector<T*>& list, const T* item)
 	return static_cast<int>(std::find(list.begin(), list.end(), item) - list.begin());
 }
 
+//! The Pattern Editor has one clip for each pattern on each row, at the bar of
+//! the pattern. The GUI does not move, resize, add or delete such a clip.
+[[noreturn]] void fixedClip(const QString& param, const QString& message)
+{
+	raise(ControlError::NotAllowed, message, {{"reason", "fixed_clip"}, {"param", param}});
+}
+
+//! The "index" of a track: its place in the editor that holds it
+int trackIndex(const Track* track)
+{
+	return indexOf<Track>(siblingTracks(track), track);
+}
+
+//! The "index" of a clip: its place in timelineClips
+int clipIndex(const Clip* clip)
+{
+	return indexOf<Clip>(timelineClips(clip->getTrack()), clip);
+}
+
 //! Deletes a track the way the GUI does, under the audio engine's model lock
 void deleteTrack(Track* track, const Context& context)
 {
@@ -1042,9 +1117,9 @@ QJsonObject listTracks(const QJsonObject& raw, const Context& context)
 	const auto& gen = context.gen;
 	const auto params = Params(raw, {"track"});
 	const auto addressing = Addressing{gen};
-	const auto tracks = songTracks();
 	Track* only = nullptr;
 	if (params.has("track")) { only = Resolver(gen, addressing).track("track", params.string("track")); }
+	const auto tracks = only ? siblingTracks(only) : songTracks();
 
 	auto list = QJsonArray{};
 	for (auto i = std::size_t{0}; i < tracks.size(); ++i)
@@ -1206,9 +1281,15 @@ QJsonObject listParams(const QJsonObject& raw, const Context& context)
 
 QJsonObject addInstrumentTrack(const QJsonObject& raw, const Context& context)
 {
-	const auto params = Params(raw, {"plugin", "name"});
+	const auto params = Params(raw, {"plugin", "name", "container"});
 	const auto plugin = params.string("plugin");
 	const auto name = params.has("name") ? std::optional<QString>{params.string("name")} : std::nullopt;
+	const auto container = params.has("container") ? params.string("container") : QString("song");
+	if (container != "song" && container != "pattern_editor")
+	{
+		raiseParam("container", QString("There is no container named '%1'.").arg(container),
+			{{"reason", "unknown_option"}, {"valid", QJsonArray{"song", "pattern_editor"}}});
+	}
 
 	// Plugin::instantiate opens a modal dialog for an unknown name, so check first
 	const Plugin::Descriptor* descriptor = nullptr;
@@ -1228,7 +1309,11 @@ QJsonObject addInstrumentTrack(const QJsonObject& raw, const Context& context)
 			{{"reason", "unknown_plugin"}, {"valid", valid}});
 	}
 
-	auto* track = dynamic_cast<InstrumentTrack*>(Track::create(Track::Type::Instrument, Engine::getSong()));
+	// A Pattern Editor row gets one clip for each pattern. If there is no
+	// pattern, LMMS also adds a pattern track to the Song Editor.
+	TrackContainer* parent = container == "song" ? static_cast<TrackContainer*>(Engine::getSong())
+		: static_cast<TrackContainer*>(Engine::patternStore());
+	auto* track = dynamic_cast<InstrumentTrack*>(Track::create(Track::Type::Instrument, parent));
 	const auto* instrument = track->loadInstrument(descriptor->name);
 	if (!instrument || !instrument->descriptor() || QString(instrument->descriptor()->name) != descriptor->name)
 	{
@@ -1238,8 +1323,7 @@ QJsonObject addInstrumentTrack(const QJsonObject& raw, const Context& context)
 	}
 	if (name) { track->setName(*name); }
 
-	const auto tracks = songTracks();
-	return trackEntry(Addressing{context.gen}, track, indexOf<Track>(tracks, track));
+	return trackEntry(Addressing{context.gen}, track, trackIndex(track));
 }
 
 QJsonObject renameTrack(const QJsonObject& raw, const Context& context)
@@ -1261,8 +1345,7 @@ QJsonObject renameTrack(const QJsonObject& raw, const Context& context)
 		track->setName(name);
 	}
 
-	const auto tracks = songTracks();
-	return trackEntry(addressing, track, indexOf<Track>(tracks, track));
+	return trackEntry(addressing, track, trackIndex(track));
 }
 
 QJsonObject removeTrack(const QJsonObject& raw, const Context& context)
@@ -1285,6 +1368,10 @@ QJsonObject addMidiClip(const QJsonObject& raw, const Context& context)
 	const auto params = Params(raw, {"track", "start", "length"});
 	const auto addressing = Addressing{context.gen};
 	auto* track = instrumentTrack(Resolver(context.gen, addressing), "track", params.string("track"));
+	if (isPatternRow(track))
+	{
+		fixedClip("track", "A Pattern Editor row has one clip for each pattern. Use add_pattern_track.");
+	}
 	const auto start = params.integer("start", 0);
 	const auto length = params.has("length") ? std::optional<int>{params.integer("length", 1)} : std::nullopt;
 
@@ -1298,11 +1385,11 @@ QJsonObject addMidiClip(const QJsonObject& raw, const Context& context)
 	}
 	Engine::getSong()->setModified();
 
-	const auto clips = timelineClips(track);
-	return clipEntry(addressing, clip, indexOf<Clip>(clips, clip));
+	return clipEntry(addressing, clip, clipIndex(clip));
 }
 
-//! Changes the start, length, name or mute of a Song Editor clip of any kind
+//! Changes the start, length, name or mute of a clip of any kind. A Pattern
+//! Editor clip takes only a new name or mute.
 QJsonObject editClip(const QJsonObject& raw, const Context& context)
 {
 	const auto params = Params(raw, {"clip", "start", "length", "name", "muted"});
@@ -1323,6 +1410,11 @@ QJsonObject editClip(const QJsonObject& raw, const Context& context)
 		raiseParam("muted", "Param 'muted' must be true or false.");
 	}
 	const auto muted = params.has("muted") ? std::optional<bool>{params.value("muted").toBool()} : std::nullopt;
+	if (isPatternCell(clip) && (start || length))
+	{
+		fixedClip(start ? "start" : "length",
+			"A Pattern Editor clip cannot move or change its length. Use set_steps to change its steps.");
+	}
 
 	const auto moves = start && *start != clip->startPosition().getTicks();
 	const auto resizes = length && *length != clip->length().getTicks();
@@ -1355,8 +1447,7 @@ QJsonObject editClip(const QJsonObject& raw, const Context& context)
 		Engine::getSong()->setModified();
 	}
 
-	const auto clips = timelineClips(clip->getTrack());
-	return clipEntry(addressing, clip, indexOf<Clip>(clips, clip));
+	return clipEntry(addressing, clip, clipIndex(clip));
 }
 
 //! Removes a Song Editor clip of any kind. One undo step brings it back.
@@ -1365,10 +1456,13 @@ QJsonObject removeClip(const QJsonObject& raw, const Context& context)
 	const auto params = Params(raw, {"clip"});
 	const auto addressing = Addressing{context.gen};
 	auto* clip = Resolver(context.gen, addressing).clip("clip", params.string("clip"));
+	if (isPatternCell(clip))
+	{
+		fixedClip("clip", "A Pattern Editor clip cannot be removed. To clear it, use set_notes with replace [].");
+	}
 	auto* track = clip->getTrack();
 
-	const auto clips = timelineClips(track);
-	auto removed = clipEntry(addressing, clip, indexOf<Clip>(clips, clip));
+	auto removed = clipEntry(addressing, clip, clipIndex(clip));
 
 	// One checkpoint on the track, as the GUI takes. The GUI deletes the clip
 	// later (deleteLater), but the API deletes it now, so that the next call
@@ -1382,6 +1476,290 @@ QJsonObject removeClip(const QJsonObject& raw, const Context& context)
 	return {{"removed", removed}};
 }
 
+//! Adds a pattern track to the Song Editor. It is a new pattern: each Pattern
+//! Editor row gets one clip for it. Cannot be undone, the same as in the GUI.
+QJsonObject addPatternTrack(const QJsonObject& raw, const Context& context)
+{
+	const auto params = Params(raw, {"name"});
+	const auto name = params.has("name") ? std::optional<QString>{params.string("name")} : std::nullopt;
+	if (name && name->trimmed().isEmpty())
+	{
+		raiseParam("name", "The name must contain a character that is not a space.", {{"reason", "bad_value"}});
+	}
+
+	// The same as Song::addPatternTrack. The PatternTrack constructor also
+	// selects the new pattern in the Pattern Editor.
+	auto* track = Track::create(Track::Type::Pattern, Engine::getSong());
+	if (name) { track->setName(*name); }
+	Engine::getSong()->setModified();
+	return trackEntry(Addressing{context.gen}, track, trackIndex(track));
+}
+
+PatternTrack* patternTrack(const Resolver& resolver, const QString& param, const QString& address)
+{
+	auto* track = resolver.track(param, address);
+	auto* patternTrack = dynamic_cast<PatternTrack*>(track);
+	if (!patternTrack)
+	{
+		raiseParam(param, "This track is not a pattern track.",
+			{{"reason", "wrong_track_type"}, {"type", trackType(track)}});
+	}
+	return patternTrack;
+}
+
+//! Adds a clip of a pattern to a pattern track in the Song Editor
+QJsonObject addPatternClip(const QJsonObject& raw, const Context& context)
+{
+	const auto params = Params(raw, {"track", "start", "length"});
+	const auto addressing = Addressing{context.gen};
+	auto* track = patternTrack(Resolver(context.gen, addressing), "track", params.string("track"));
+	const auto start = params.integer("start", 0);
+	const auto length = params.has("length") ? std::optional<int>{params.integer("length", 1)} : std::nullopt;
+
+	// One undo step on the track, as the GUI does before it adds a clip.
+	// With no length, the clip has the length of the pattern.
+	track->addJournalCheckPoint();
+	auto* clip = track->createClip(TimePos{start});
+	if (length)
+	{
+		clip->setAutoResize(false);
+		clip->changeLength(TimePos{*length});
+	}
+	Engine::getSong()->setModified();
+	return clipEntry(addressing, clip, clipIndex(clip));
+}
+
+//! The steps of a Pattern Editor clip that have a step note
+QJsonArray stepsOn(MidiClip* clip)
+{
+	auto on = QJsonArray{};
+	for (auto step = 0; step < clip->steps(); ++step)
+	{
+		if (clip->noteAtStep(step)) { on.append(step); }
+	}
+	return on;
+}
+
+//! A Pattern Editor clip entry with the steps that are on
+QJsonObject cellEntry(const Addressing& addressing, Clip* clip, int index)
+{
+	auto entry = clipEntry(addressing, clip, index);
+	if (auto* midi = dynamic_cast<MidiClip*>(clip)) { entry["on"] = stepsOn(midi); }
+	return entry;
+}
+
+//! Lists the patterns, the Pattern Editor rows, and the clip of each row for each pattern
+QJsonObject listPatterns(const QJsonObject& raw, const Context& context)
+{
+	const auto params = Params(raw, {"pattern"});
+	const auto addressing = Addressing{context.gen};
+	auto* store = Engine::patternStore();
+	const auto count = store->numOfPatterns();
+
+	auto only = std::optional<int>{};
+	if (params.has("pattern"))
+	{
+		const auto value = params.value("pattern");
+		auto index = 0;
+		if (value.isString())
+		{
+			only = patternTrack(Resolver(context.gen, addressing), "pattern", value.toString())->patternIndex();
+		}
+		else if (Params::toWhole(value, index) && index >= 0 && index < count) { only = index; }
+		else
+		{
+			raiseParam("pattern", "Param 'pattern' must be a pattern track address or a pattern number.",
+				{{"reason", "bad_value"}, {"count", count}});
+		}
+	}
+
+	const auto rows = patternRows();
+	auto patterns = QJsonArray{};
+	for (auto* track : songTracks())
+	{
+		auto* pattern = dynamic_cast<PatternTrack*>(track);
+		if (!pattern || (only && pattern->patternIndex() != *only)) { continue; }
+		const auto index = pattern->patternIndex();
+		// The steps of the first instrument row, as the Pattern Editor shows them
+		auto steps = TimePos::stepsPerBar();
+		for (auto* row : rows)
+		{
+			if (row->type() == Track::Type::Instrument && index < row->numOfClips())
+			{
+				steps = dynamic_cast<MidiClip*>(row->getClip(index))->steps();
+				break;
+			}
+		}
+		patterns.append(QJsonObject{
+			{"index", index},
+			{"track", addressing.ref(track)},
+			{"name", track->name()},
+			{"length", static_cast<int>(store->lengthOfPattern(index)) * TimePos::ticksPerBar()},
+			{"steps", steps},
+		});
+	}
+
+	auto rowList = QJsonArray{};
+	for (auto i = std::size_t{0}; i < rows.size(); ++i)
+	{
+		auto* row = rows[i];
+		auto entry = addressing.ref(row);
+		entry["index"] = static_cast<int>(i);
+		entry["type"] = trackType(row);
+		entry["name"] = row->name();
+		entry["muted"] = row->isMuted();
+		auto cells = QJsonArray{};
+		for (auto p = 0; p < row->numOfClips(); ++p)
+		{
+			if (!only || p == *only) { cells.append(cellEntry(addressing, row->getClip(p), p)); }
+		}
+		entry["clips"] = cells;
+		rowList.append(entry);
+	}
+	return {{"patterns", patterns}, {"rows", rowList}};
+}
+
+//! One step of a set_steps "on" list, checked
+struct StepInput
+{
+	int step = 0;
+	std::optional<int> key;
+	std::optional<int> volume;
+	std::optional<int> pan;
+};
+
+//! Turns steps of a Pattern Editor clip on and off, and changes its step count
+QJsonObject setSteps(const QJsonObject& raw, const Context& context)
+{
+	const auto params = Params(raw, {"clip", "on", "off", "steps"});
+	const auto addressing = Addressing{context.gen};
+	auto* clip = midiClip(Resolver(context.gen, addressing), "clip", params.string("clip"));
+	if (!isPatternCell(clip))
+	{
+		raiseParam("clip", "set_steps needs a Pattern Editor clip. Use set_notes for this clip.",
+			{{"reason", "wrong_clip_kind"}, {"kind", clipKind(clip)}});
+	}
+	if (raw.size() == 1)
+	{
+		raise(ControlError::InvalidParams, "Give at least one of 'on', 'off' and 'steps'.", {{"reason", "no_params"}});
+	}
+
+	// Check everything first: an error changes nothing
+	const auto perBar = TimePos::stepsPerBar();
+	auto steps = clip->steps();
+	if (params.has("steps"))
+	{
+		steps = params.integer("steps", perBar);
+		if (steps % perBar != 0)
+		{
+			raiseParam("steps", QString("Param 'steps' must be a multiple of %1.").arg(perBar),
+				{{"reason", "bad_value"}, {"step_multiple", perBar}});
+		}
+	}
+	const auto stepAt = [steps](const QString& param, int index, const QJsonValue& value) {
+		auto out = 0;
+		if (!Params::toWhole(value, out) || out < 0 || out >= steps)
+		{
+			raiseParam(param, QString("%1[%2]: a step must be a whole number from 0 to %3.")
+				.arg(param).arg(index).arg(steps - 1),
+				{{"reason", "bad_step"}, {"index", index}, {"steps", steps}});
+		}
+		return out;
+	};
+	const auto field = [](const QJsonObject& entry, const QString& name, int min, int max, int index)
+		-> std::optional<int> {
+		if (!entry.contains(name)) { return std::nullopt; }
+		auto out = 0;
+		if (!Params::toWhole(entry.value(name), out) || out < min || out > max)
+		{
+			raiseParam("on", QString("on[%1]: '%2' must be a whole number from %3 to %4.")
+				.arg(index).arg(name).arg(min).arg(max), {{"reason", "bad_step"}, {"index", index}});
+		}
+		return out;
+	};
+
+	auto ons = std::vector<StepInput>{};
+	auto onSet = QSet<int>{};
+	if (params.has("on"))
+	{
+		const auto list = params.array("on");
+		for (auto i = 0; i < list.size(); ++i)
+		{
+			auto input = StepInput{};
+			if (list[i].isObject())
+			{
+				const auto entry = list[i].toObject();
+				for (auto it = entry.begin(); it != entry.end(); ++it)
+				{
+					if (!QStringList{"step", "key", "volume", "pan"}.contains(it.key()))
+					{
+						raiseParam("on", QString("on[%1]: unknown field '%2'.").arg(i).arg(it.key()),
+							{{"reason", "bad_step"}, {"index", i}});
+					}
+				}
+				input.step = stepAt("on", i, entry.value("step"));
+				input.key = field(entry, "key", 0, NumKeys - 1, i);
+				input.volume = field(entry, "volume", MinVolume, MaxVolume, i);
+				input.pan = field(entry, "pan", PanningLeft, PanningRight, i);
+			}
+			else { input.step = stepAt("on", i, list[i]); }
+			ons.push_back(input);
+			onSet.insert(input.step);
+		}
+	}
+	auto offs = std::vector<int>{};
+	if (params.has("off"))
+	{
+		const auto list = params.array("off");
+		for (auto i = 0; i < list.size(); ++i)
+		{
+			const auto step = stepAt("off", i, list[i]);
+			if (onSet.contains(step))
+			{
+				raiseParam("off", QString("Step %1 is in 'on' and in 'off'.").arg(step),
+					{{"reason", "conflicting_params"}, {"step", step}});
+			}
+			offs.push_back(step);
+		}
+	}
+
+	// A step note to add, or nullopt if the step is already on with these values
+	const auto wanted = [clip](const StepInput& input) -> std::optional<Note> {
+		const auto* old = clip->noteAtStep(input.step);
+		const auto key = input.key.value_or(old ? old->key() : DefaultKey);
+		const auto volume = input.volume.value_or(old ? old->getVolume() : DefaultVolume);
+		const auto pan = input.pan.value_or(old ? old->getPanning() : DefaultPanning);
+		if (old && old->key() == key && old->getVolume() == volume && old->getPanning() == pan) { return std::nullopt; }
+		// The same length as MidiClip::addStepNote
+		auto note = Note{old ? old->length() : TimePos{DefaultTicksPerBar / 16}, TimePos::stepPosition(input.step),
+			key, static_cast<volume_t>(volume), static_cast<panning_t>(pan)};
+		note.setType(Note::Type::Step);
+		return note;
+	};
+	auto changes = steps != clip->steps();
+	for (const auto step : offs) { changes = changes || clip->noteAtStep(step); }
+	for (const auto& input : ons) { changes = changes || wanted(input).has_value(); }
+
+	// Edit: one checkpoint on the clip, and none if there is nothing to do
+	if (changes)
+	{
+		clip->addJournalCheckPoint();
+		while (clip->steps() < steps) { clip->addSteps(); }
+		while (clip->steps() > steps) { clip->removeSteps(); }
+		for (const auto step : offs) { clip->setStep(step, false); }
+		for (const auto& input : ons)
+		{
+			if (const auto note = wanted(input))
+			{
+				clip->setStep(input.step, false);
+				clip->addNote(*note, false);
+			}
+		}
+		Engine::getSong()->setModified();
+	}
+	return cellEntry(addressing, clip, clipIndex(clip));
+}
+
 //! One note of a set_notes request, checked
 struct NoteInput
 {
@@ -1390,6 +1768,8 @@ struct NoteInput
 	int key = 0;
 	int volume = DefaultVolume;
 	int pan = DefaultPanning;
+	//! A step note of the Pattern Editor, which plays the whole sample
+	bool step = false;
 };
 
 [[noreturn]] void badNote(const QString& param, int index, const QString& message)
@@ -1425,10 +1805,14 @@ std::vector<NoteInput> readNotes(const QJsonArray& list, const QString& param)
 		const auto note = list[i].toObject();
 		for (auto it = note.begin(); it != note.end(); ++it)
 		{
-			if (!QStringList{"start", "length", "key", "volume", "pan"}.contains(it.key()))
+			if (!QStringList{"start", "length", "key", "volume", "pan", "step"}.contains(it.key()))
 			{
 				badNote(param, i, QString("Unknown field '%1'.").arg(it.key()));
 			}
+		}
+		if (note.contains("step") && !note.value("step").isBool())
+		{
+			badNote(param, i, "'step' must be true or false.");
 		}
 		out.push_back(NoteInput{
 			noteField(note, "start", 0, INT_MAX, std::nullopt, param, i),
@@ -1436,6 +1820,7 @@ std::vector<NoteInput> readNotes(const QJsonArray& list, const QString& param)
 			noteField(note, "key", 0, NumKeys - 1, std::nullopt, param, i),
 			noteField(note, "volume", MinVolume, MaxVolume, int{DefaultVolume}, param, i),
 			noteField(note, "pan", PanningLeft, PanningRight, int{DefaultPanning}, param, i),
+			note.value("step").toBool(),
 		});
 	}
 	return out;
@@ -1534,8 +1919,10 @@ QJsonObject setNotes(const QJsonObject& raw, const Context& context)
 		for (const auto& add : adds)
 		{
 			// Do not quantize: the position is exact, and there may be no GUI
-			clip->addNote(Note{TimePos{add.length}, TimePos{add.start}, add.key,
-				static_cast<volume_t>(add.volume), static_cast<panning_t>(add.pan)}, false);
+			auto note = Note{TimePos{add.length}, TimePos{add.start}, add.key,
+				static_cast<volume_t>(add.volume), static_cast<panning_t>(add.pan)};
+			if (add.step) { note.setType(Note::Type::Step); }
+			clip->addNote(note, false);
 		}
 		Engine::getSong()->setModified();
 	}
@@ -1899,8 +2286,7 @@ QJsonObject loadFile(const QJsonObject& raw, const Context& context)
 			{{"reason", "load_failed"}, {"param", "path"}, {"file", file}});
 	}
 
-	const auto tracks = songTracks();
-	auto result = trackEntry(addressing, track, indexOf<Track>(tracks, track));
+	auto result = trackEntry(addressing, track, trackIndex(track));
 	result["file"] = storesPath ? QJsonValue{stored} : QJsonValue{};
 	return result;
 }
@@ -2144,6 +2530,10 @@ const std::map<QString, Method>& methodTable()
 		{"rename_track", renameTrack},
 		{"load_file", loadFile},
 		{"add_midi_clip", addMidiClip},
+		{"add_pattern_track", addPatternTrack},
+		{"add_pattern_clip", addPatternClip},
+		{"list_patterns", listPatterns},
+		{"set_steps", setSteps},
 		{"edit_clip", editClip},
 		{"remove_clip", removeClip},
 		{"set_notes", setNotes},

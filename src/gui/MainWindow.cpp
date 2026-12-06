@@ -1276,17 +1276,20 @@ void MainWindow::startControlServer(const QString& name)
 	// remove_track and a failed add_instrument_track call this hook before
 	// the core deletes the track. Delete the view first, as
 	// TrackContainerView::deleteTrackView does: ~InstrumentTrackView reads
-	// its track.
+	// its track. The track can be in the Song Editor or in the Pattern Editor.
 	server->api().setTrackViewRemover([](Track* track) {
-		SongEditor* editor = getGUI()->songEditor()->m_editor;
-		const auto views = editor->trackViews();
-		for (TrackView* view : views)
+		for (TrackContainerView* editor : {static_cast<TrackContainerView*>(getGUI()->songEditor()->m_editor),
+			static_cast<TrackContainerView*>(getGUI()->patternEditor()->m_editor)})
 		{
-			if (view->getTrack() == track)
+			const auto views = editor->trackViews();
+			for (TrackView* view : views)
 			{
-				editor->removeTrackView(view);
-				delete view;
-				return;
+				if (view->getTrack() == track)
+				{
+					editor->removeTrackView(view);
+					delete view;
+					return;
+				}
 			}
 		}
 	});

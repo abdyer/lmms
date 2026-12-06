@@ -93,6 +93,12 @@ public:
 		return m_clipType;
 	}
 
+	//! The number of steps that the Pattern Editor shows for this clip
+	int steps() const
+	{
+		return m_steps;
+	}
+
 
 	// next/previous track based on position in the containing track
 	MidiClip * previousMidiClip() const;
