@@ -1979,7 +1979,21 @@ int main(int argc, char** argv)
 {
 	QCoreApplication app(argc, argv);
 	ControlApiTest tc;
-	const auto rc = QTest::qExec(&tc, argc, argv);
+	const auto out = QDir::temp().filePath("ControlApiTest-out.txt");
+	const auto rc = QTest::qExec(&tc, QStringList{QString::fromLocal8Bit(argv[0]), "-o", out + ",txt"});
+	QFile f(out);
+	if (f.open(QIODevice::ReadOnly))
+	{
+		for (const auto& line : f.readAll().split('\n'))
+		{
+			if (line.startsWith("FAIL") || line.startsWith("   Loc") || line.startsWith("   Actual") || line.startsWith("   Expected")
+				|| line.startsWith("QWARN") || line.startsWith("QFATAL") || line.startsWith("SKIP") || line.startsWith("Totals"))
+			{
+				std::fprintf(stderr, "OUT %s\n", line.constData());
+			}
+		}
+	}
+	std::fflush(stderr);
 	std::fprintf(stderr, "STEP qExec returned %d\n", rc); std::fflush(stderr);
 	std::fflush(stdout);
 	return rc;
