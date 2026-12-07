@@ -116,6 +116,24 @@ bool AutomationClip::addObject( AutomatableModel * _obj, bool _search_dup )
 
 
 
+bool AutomationClip::removeObject(AutomatableModel* obj)
+{
+	QMutexLocker m(&m_clipMutex);
+
+	const auto it = std::find(m_objects.begin(), m_objects.end(), obj);
+	if (it == m_objects.end()) { return false; }
+	m_objects.erase(it);
+
+	disconnect(obj, SIGNAL(destroyed(lmms::jo_id_t)), this, SLOT(objectDestroyed(lmms::jo_id_t)));
+
+	emit dataChanged();
+
+	return true;
+}
+
+
+
+
 void AutomationClip::setProgressionType(
 					ProgressionType _new_progression_type )
 {

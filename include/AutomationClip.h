@@ -69,6 +69,10 @@ public:
 
 	bool addObject( AutomatableModel * _obj, bool _search_dup = true );
 
+	//! @brief Unlinks a model from this clip. The points do not change.
+	//! @return False if the model is not linked to this clip
+	bool removeObject(AutomatableModel* obj);
+
 	const AutomatableModel * firstObject() const;
 	const objectVector& objects() const;
 

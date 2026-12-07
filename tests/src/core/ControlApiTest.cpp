@@ -32,6 +32,7 @@
 #include <QtTest>
 
 #include "AutomatableModel.h"
+#include "AutomationClip.h"
 #include "ConfigManager.h"
 #include "ControlApi.h"
 #include "Engine.h"
@@ -2614,12 +2615,472 @@ private slots:
 		QCOMPARE(row["index"].toInt(), 0);
 	}
 
-	void methodsListAllTwentySixMethods()
+	// -----------------------------------------------------------------------
+	// Automation
+	// -----------------------------------------------------------------------
+
+	Track* addAutomationTrack(const QString& name, TrackContainer* container = Engine::getSong())
+	{
+		auto* track = Track::create(Track::Type::Automation, container);
+		track->setName(name);
+		return track;
+	}
+
+	AutomationClip* addAutomationClip(Track* track, int start)
+	{
+		auto* clip = dynamic_cast<AutomationClip*>(track->createClip(TimePos{start}));
+		clip->movePosition(TimePos{start});
+		return clip;
+	}
+
+	//! A Song Editor automation clip with no points, linked to the volume of a track "Bass".
+	//! The automation track is tracks/1 ("Auto").
+	AutomationClip* volumeClip()
+	{
+		auto* bass = addInstrumentTrack("Bass");
+		auto* clip = addAutomationClip(addAutomationTrack("Auto"), 0);
+		clip->addObject(bass->volumeModel());
+		clip->clear();
+		return clip;
+	}
+
+	static QJsonObject point(int start, double value)
+	{
+		return {{"start", start}, {"value", value}};
+	}
+
+	void addAutomationTrack()
+	{
+		Engine::projectJournal()->clearJournal();
+		const auto track = ok("add_automation_track", {{"name", "Pan"}});
+		QCOMPARE(track["type"].toString(), QString("automation"));
+		QCOMPARE(track["name"].toString(), QString("Pan"));
+		QCOMPARE(track["path"].toString(), QString("tracks/\"Pan\""));
+		QCOMPARE(track["index"].toInt(), 0);
+		QCOMPARE(Engine::getSong()->tracks().size(), std::size_t{1});
+		QCOMPARE(Engine::getSong()->tracks().front()->type(), Track::Type::Automation);
+		QVERIFY(Engine::getSong()->isModified());
+
+		// Cannot be undone, the same as in the GUI
+		QVERIFY(!Engine::projectJournal()->canUndo());
+
+		QVERIFY(ok("add_automation_track")["handle"].toString().startsWith(m_api->gen() + ":track:"));
+		QCOMPARE(fail("add_automation_track", {{"name", "  "}}).data["reason"].toString(), QString("bad_value"));
+		QCOMPARE(Engine::getSong()->tracks().size(), std::size_t{2});
+	}
+
+	void addAutomationClip()
+	{
+		addAutomationTrack("Auto");
+		Engine::projectJournal()->clearJournal();
+
+		// With no length, the clip resizes with its points
+		auto clip = ok("add_automation_clip", {{"track", "tracks/\"Auto\""}, {"start", 384}});
+		QCOMPARE(clip["kind"].toString(), QString("automation"));
+		QCOMPARE(clip["start"].toInt(), 384);
+		QCOMPARE(clip["length"].toInt(), 192);
+		QCOMPARE(clip["path"].toString(), QString("tracks/\"Auto\"/clips/0"));
+		QVERIFY(Engine::getSong()->isModified());
+
+		clip = ok("add_automation_clip", {{"track", "tracks/0"}, {"start", 0}, {"length", 6144}});
+		QCOMPARE(clip["length"].toInt(), 6144);
+		QCOMPARE(clip["index"].toInt(), 0);
+
+		// Each call is one undo step
+		Engine::projectJournal()->undo();
+		Engine::projectJournal()->undo();
+		QVERIFY(!Engine::projectJournal()->canUndo());
+		QCOMPARE(Engine::getSong()->tracks().front()->numOfClips(), 0);
+	}
+
+	void addAutomationClipBadParams()
+	{
+		addInstrumentTrack("Bass");
+		addAutomationTrack("Auto");
+		addAutomationTrack("Row", Engine::patternStore());
+		Engine::projectJournal()->clearJournal();
+
+		auto error = fail("add_automation_clip", {{"track", "tracks/\"Bass\""}, {"start", 0}});
+		QCOMPARE(error.data["reason"].toString(), QString("wrong_track_type"));
+		QCOMPARE(error.data["type"].toString(), QString("instrument"));
+		error = fail("add_automation_clip", {{"track", "tracks/\"Auto\""}, {"start", -1}});
+		QCOMPARE(error.data["param"].toString(), QString("start"));
+		error = fail("add_automation_clip", {{"track", "tracks/\"Auto\""}, {"start", 0}, {"length", 0}});
+		QCOMPARE(error.data["param"].toString(), QString("length"));
+		error = fail("add_automation_clip", {{"track", "pattern_editor/\"Row\""}, {"start", 0}});
+		QCOMPARE(error.code, int{ControlError::NotAllowed});
+		QCOMPARE(error.data["reason"].toString(), QString("fixed_clip"));
+		QVERIFY(!Engine::projectJournal()->canUndo());
+		QCOMPARE(Engine::getSong()->tracks().back()->numOfClips(), 0);
+	}
+
+	void getAutomation()
+	{
+		auto* clip = volumeClip();
+		clip->putValue(TimePos{0}, 100, false);
+		clip->putValues(TimePos{96}, 50, 150, false);
+		clip->setProgressionType(AutomationClip::ProgressionType::Linear);
+
+		const auto result = ok("get_automation", {{"clip", "tracks/\"Auto\"/clips/0"}});
+		QCOMPARE(result["clip"].toObject()["path"].toString(), QString("tracks/\"Auto\"/clips/0"));
+		QCOMPARE(result["clip"].toObject()["start"].toInt(), 0);
+		QCOMPARE(result["clip"].toObject()["length"].toInt(), 192);
+		QCOMPARE(result["progression"].toString(), QString("linear"));
+		QCOMPARE(result["tension"].toDouble(), 1.0);
+		QCOMPARE(result["min"].toDouble(), 0.0);
+		QCOMPARE(result["max"].toDouble(), 200.0);
+
+		const auto targets = result["targets"].toArray();
+		QCOMPARE(targets.size(), 1);
+		QCOMPARE(targets[0].toObject()["path"].toString(), QString("tracks/\"Bass\"/knobs/\"Volume\""));
+		QVERIFY(targets[0].toObject()["handle"].toString().startsWith(m_api->gen() + ":knob:"));
+
+		const auto points = result["points"].toArray();
+		QCOMPARE(points.size(), 2);
+		auto first = points[0].toObject();
+		QCOMPARE(first["start"].toInt(), 0);
+		QCOMPARE(first["value"].toDouble(), 100.0);
+		QCOMPARE(first["out_value"].toDouble(), 100.0);
+		QVERIFY(first.contains("in_tan"));
+		QVERIFY(first.contains("out_tan"));
+		QCOMPARE(first["locked_tan"].toBool(), false);
+		auto second = points[1].toObject();
+		QCOMPARE(second["start"].toInt(), 96);
+		QCOMPARE(second["value"].toDouble(), 50.0);
+		QCOMPARE(second["out_value"].toDouble(), 150.0);
+
+		// The knob handle of a target resolves
+		QCOMPARE(ok("list_params", {{"target", targets[0].toObject()["handle"]}})["knobs"].toArray().size(), 1);
+	}
+
+	void getAutomationOfTargetOutsideATrack()
+	{
+		auto* clip = addAutomationClip(addAutomationTrack("Auto"), 0);
+		clip->addObject(&Engine::getSong()->tempoModel());
+		const auto result = ok("get_automation", {{"clip", "tracks/0/clips/0"}});
+		const auto target = result["targets"].toArray()[0].toObject();
+		QVERIFY(target["path"].isNull());
+		QVERIFY(target["handle"].isNull());
+		QVERIFY(!target["name"].toString().isEmpty());
+		QCOMPARE(result["max"].toDouble(), static_cast<double>(Engine::getSong()->tempoModel().maxValue()));
+	}
+
+	void getAutomationNeedsAnAutomationClip()
+	{
+		addMidiClip(addInstrumentTrack("Bass"), 0);
+		const auto error = fail("get_automation", {{"clip", "tracks/0/clips/0"}});
+		QCOMPARE(error.data["reason"].toString(), QString("wrong_clip_kind"));
+		QCOMPARE(error.data["kind"].toString(), QString("midi"));
+		QCOMPARE(fail("set_automation", {{"clip", "tracks/0/clips/0"}, {"replace", QJsonArray{}}})
+			.data["reason"].toString(), QString("wrong_clip_kind"));
+		QCOMPARE(fail("set_automation_targets", {{"clip", "tracks/0/clips/0"}, {"add", QJsonArray{}}})
+			.data["reason"].toString(), QString("wrong_clip_kind"));
+	}
+
+	void setAutomationReplace()
+	{
+		auto* clip = volumeClip();
+		clip->putValue(TimePos{0}, 100, false);
+		Engine::projectJournal()->clearJournal();
+
+		const auto result = ok("set_automation", {{"clip", "tracks/1/clips/0"},
+			{"replace", QJsonArray{point(0, 20), point(96, 180), point(5, 60.5)}},
+			{"progression", "linear"}, {"tension", 0.5}});
+		QCOMPARE(result["added"].toInt(), 3);
+		QCOMPARE(result["removed"].toInt(), 1);
+		QCOMPARE(result["point_count"].toInt(), 3);
+		QCOMPARE(result["progression"].toString(), QString("linear"));
+		QCOMPARE(result["tension"].toDouble(), 0.5);
+		QCOMPARE(result["clip"].toObject()["path"].toString(), QString("tracks/\"Auto\"/clips/0"));
+		QVERIFY(Engine::getSong()->isModified());
+
+		// The positions are not quantized
+		const auto& map = clip->getTimeMap();
+		QCOMPARE(map.size(), 3);
+		QCOMPARE(map.firstKey(), 0);
+		QVERIFY(map.contains(5));
+		QCOMPARE(map[5].getInValue(), 60.5f);
+		QCOMPARE(map[96].getInValue(), 180.f);
+		QCOMPARE(clip->progressionType(), AutomationClip::ProgressionType::Linear);
+		QCOMPARE(clip->getTension(), 0.5f);
+
+		// One call is one undo step
+		Engine::projectJournal()->undo();
+		QVERIFY(!Engine::projectJournal()->canUndo());
+		QCOMPARE(clip->getTimeMap().size(), 1);
+		QCOMPARE(clip->getTimeMap()[0].getInValue(), 100.f);
+		QCOMPARE(clip->progressionType(), AutomationClip::ProgressionType::Discrete);
+	}
+
+	void setAutomationAddAndRemove()
+	{
+		auto* clip = volumeClip();
+		clip->putValue(TimePos{0}, 100, false);
+		clip->putValue(TimePos{48}, 120, false);
+		Engine::projectJournal()->clearJournal();
+
+		// Removes happen before adds, so this changes the value at 48
+		const auto result = ok("set_automation", {{"clip", "tracks/1/clips/0"},
+			{"remove", QJsonArray{48}}, {"add", QJsonArray{point(48, 10), point(192, 0)}}});
+		QCOMPARE(result["added"].toInt(), 2);
+		QCOMPARE(result["removed"].toInt(), 1);
+		QCOMPARE(result["point_count"].toInt(), 3);
+		QCOMPARE(clip->getTimeMap()[48].getInValue(), 10.f);
+		QCOMPARE(clip->getTimeMap()[0].getInValue(), 100.f);
+
+		Engine::projectJournal()->undo();
+		QVERIFY(!Engine::projectJournal()->canUndo());
+		QCOMPARE(clip->getTimeMap()[48].getInValue(), 120.f);
+		QCOMPARE(clip->getTimeMap().size(), 2);
+	}
+
+	void setAutomationOutValueAndTangents()
+	{
+		auto* clip = volumeClip();
+		ok("set_automation", {{"clip", "tracks/1/clips/0"}, {"progression", "cubic"}, {"replace", QJsonArray{
+			QJsonObject{{"start", 0}, {"value", 10}, {"out_value", 40}, {"in_tan", 0}, {"out_tan", 0.5}},
+			point(96, 100)}}});
+		QCOMPARE(clip->progressionType(), AutomationClip::ProgressionType::CubicHermite);
+
+		const auto points = ok("get_automation", {{"clip", "tracks/1/clips/0"}})["points"].toArray();
+		const auto first = points[0].toObject();
+		QCOMPARE(first["value"].toDouble(), 10.0);
+		QCOMPARE(first["out_value"].toDouble(), 40.0);
+		QCOMPARE(first["in_tan"].toDouble(), 0.0);
+		QCOMPARE(first["out_tan"].toDouble(), 0.5);
+		QCOMPARE(first["locked_tan"].toBool(), true);
+		QCOMPARE(points[1].toObject()["locked_tan"].toBool(), false);
+	}
+
+	void setAutomationValuesAreInKnobUnitsOnALogKnob()
+	{
+		auto* clip = volumeClip();
+		auto* knob = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks().front())->volumeModel();
+		knob->setScaleLogarithmic(true);
+
+		ok("set_automation", {{"clip", "tracks/1/clips/0"}, {"replace", QJsonArray{point(0, 50)}}});
+		// The clip stores the inverse scaled value, which the knob scales back
+		QCOMPARE(clip->getTimeMap()[0].getInValue(), knob->inverseScaledValue(50));
+		QVERIFY(clip->getTimeMap()[0].getInValue() != 50.f);
+		const auto value = ok("get_automation", {{"clip", "tracks/1/clips/0"}})["points"].toArray()[0]
+			.toObject()["value"].toDouble();
+		QVERIFY2(std::abs(value - 50.0) < 0.01, qPrintable(QString::number(value)));
+	}
+
+	void setAutomationNothingToDoTakesNoCheckpoint()
+	{
+		auto* clip = volumeClip();
+		clip->putValue(TimePos{0}, 100, false);
+		Engine::projectJournal()->clearJournal();
+		for (const auto& params : {
+			QJsonObject{{"clip", "tracks/1/clips/0"}},
+			QJsonObject{{"clip", "tracks/1/clips/0"}, {"add", QJsonArray{}}, {"remove", QJsonArray{}}},
+			QJsonObject{{"clip", "tracks/1/clips/0"}, {"progression", "discrete"}, {"tension", 1}}})
+		{
+			const auto result = ok("set_automation", params);
+			QCOMPARE(result["added"].toInt(), 0);
+			QCOMPARE(result["removed"].toInt(), 0);
+			QCOMPARE(result["point_count"].toInt(), 1);
+		}
+		QVERIFY(!Engine::projectJournal()->canUndo());
+
+		// replace [] clears the clip and takes a checkpoint
+		QCOMPARE(ok("set_automation", {{"clip", "tracks/1/clips/0"}, {"replace", QJsonArray{}}})["point_count"].toInt(),
+			0);
+		QVERIFY(Engine::projectJournal()->canUndo());
+	}
+
+	void setAutomationErrorsChangeNothing_data()
+	{
+		QTest::addColumn<QJsonObject>("params");
+		QTest::addColumn<QString>("param");
+		QTest::addColumn<QString>("reason");
+
+		const auto clip = QString("tracks/1/clips/0");
+		const auto tangents = QJsonObject{{"start", 96}, {"value", 1}, {"in_tan", 0}, {"out_tan", 0}};
+
+		QTest::newRow("replace with add") << QJsonObject{{"clip", clip},
+			{"replace", QJsonArray{}}, {"add", QJsonArray{point(0, 1)}}} << "replace" << "conflicting_params";
+		QTest::newRow("replace with remove") << QJsonObject{{"clip", clip},
+			{"replace", QJsonArray{}}, {"remove", QJsonArray{0}}} << "replace" << "conflicting_params";
+		QTest::newRow("value too high") << QJsonObject{{"clip", clip},
+			{"add", QJsonArray{point(96, 1), point(97, 201)}}} << "add" << "out_of_range";
+		QTest::newRow("out_value too low") << QJsonObject{{"clip", clip}, {"add", QJsonArray{
+			QJsonObject{{"start", 96}, {"value", 1}, {"out_value", -1}}}}} << "add" << "out_of_range";
+		QTest::newRow("value not a number") << QJsonObject{{"clip", clip},
+			{"add", QJsonArray{QJsonObject{{"start", 96}, {"value", "loud"}}}}} << "add" << "bad_point";
+		QTest::newRow("no value") << QJsonObject{{"clip", clip},
+			{"add", QJsonArray{QJsonObject{{"start", 96}}}}} << "add" << "bad_point";
+		QTest::newRow("negative start") << QJsonObject{{"clip", clip},
+			{"add", QJsonArray{point(-1, 1)}}} << "add" << "bad_point";
+		QTest::newRow("unknown field") << QJsonObject{{"clip", clip}, {"add", QJsonArray{
+			QJsonObject{{"start", 96}, {"value", 1}, {"curve", 1}}}}} << "add" << "bad_point";
+		QTest::newRow("not an object") << QJsonObject{{"clip", clip}, {"add", QJsonArray{96}}} << "add" << "bad_point";
+		QTest::newRow("duplicate with remaining point") << QJsonObject{{"clip", clip},
+			{"add", QJsonArray{point(96, 1), point(0, 1)}}} << "add" << "duplicate_point";
+		QTest::newRow("duplicate in replace") << QJsonObject{{"clip", clip},
+			{"replace", QJsonArray{point(5, 1), point(5, 2)}}} << "replace" << "duplicate_point";
+		QTest::newRow("point not found") << QJsonObject{{"clip", clip},
+			{"add", QJsonArray{point(96, 1)}}, {"remove", QJsonArray{0, 7}}} << "remove" << "point_not_found";
+		QTest::newRow("remove not a tick") << QJsonObject{{"clip", clip},
+			{"remove", QJsonArray{QJsonObject{{"start", 0}}}}} << "remove" << "bad_point";
+		QTest::newRow("tangents need cubic") << QJsonObject{{"clip", clip},
+			{"add", QJsonArray{tangents}}} << "add" << "bad_point";
+		QTest::newRow("one tangent") << QJsonObject{{"clip", clip}, {"progression", "cubic"}, {"add", QJsonArray{
+			QJsonObject{{"start", 96}, {"value", 1}, {"in_tan", 0}}}}} << "add" << "bad_point";
+		QTest::newRow("unknown progression") << QJsonObject{{"clip", clip},
+			{"progression", "smooth"}, {"add", QJsonArray{point(96, 1)}}} << "progression" << "unknown_option";
+		QTest::newRow("tension too high") << QJsonObject{{"clip", clip},
+			{"tension", 1.5}, {"add", QJsonArray{point(96, 1)}}} << "tension" << "out_of_range";
+		QTest::newRow("tension not a number") << QJsonObject{{"clip", clip},
+			{"tension", "high"}, {"add", QJsonArray{point(96, 1)}}} << "tension" << "bad_value";
+		QTest::newRow("add not an array") << QJsonObject{{"clip", clip}, {"add", point(96, 1)}} << "add" << "";
+	}
+
+	void setAutomationErrorsChangeNothing()
+	{
+		QFETCH(QJsonObject, params);
+		QFETCH(QString, param);
+		QFETCH(QString, reason);
+
+		auto* clip = volumeClip();
+		clip->putValue(TimePos{0}, 100, false);
+		Engine::projectJournal()->clearJournal();
+
+		const auto error = fail("set_automation", params);
+		QCOMPARE(error.code, int{ControlError::InvalidParams});
+		QCOMPARE(error.data["param"].toString(), param);
+		if (!reason.isEmpty()) { QCOMPARE(error.data["reason"].toString(), reason); }
+		QVERIFY(!Engine::projectJournal()->canUndo());
+		QCOMPARE(clip->getTimeMap().size(), 1);
+		QCOMPARE(clip->getTimeMap()[0].getInValue(), 100.f);
+		QCOMPARE(clip->progressionType(), AutomationClip::ProgressionType::Discrete);
+		QCOMPARE(clip->getTension(), 1.f);
+	}
+
+	void setAutomationTargetsLinksAndUnlinks()
+	{
+		auto* bass = addInstrumentTrack("Bass");
+		auto* lead = addInstrumentTrack("Lead");
+		auto* clip = addAutomationClip(addAutomationTrack("Auto"), 0);
+		Engine::projectJournal()->clearJournal();
+
+		auto result = ok("set_automation_targets", {{"clip", "tracks/2/clips/0"},
+			{"add", QJsonArray{"tracks/\"Bass\"/knobs/\"Volume\"", "tracks/\"Lead\"/knobs/\"Volume\""}}});
+		QCOMPARE(result["linked"].toInt(), 2);
+		QCOMPARE(result["unlinked"].toInt(), 0);
+		QCOMPARE(result["targets"].toArray().size(), 2);
+		QCOMPARE(result["targets"].toArray()[1].toObject()["path"].toString(),
+			QString("tracks/\"Lead\"/knobs/\"Volume\""));
+		QCOMPARE(result["max"].toDouble(), 200.0);
+		QCOMPARE(clip->objects().size(), std::size_t{2});
+		QVERIFY(clip->objects()[0] == bass->volumeModel());
+		QVERIFY(Engine::getSong()->isModified());
+		// LMMS puts a first point at the value of the first knob
+		QCOMPARE(clip->getTimeMap().size(), 1);
+		QCOMPARE(clip->getTimeMap()[0].getInValue(), 100.f);
+
+		// A knob that is already linked is no change
+		result = ok("set_automation_targets", {{"clip", "tracks/2/clips/0"},
+			{"add", QJsonArray{"tracks/\"Bass\"/knobs/\"Volume\""}}});
+		QCOMPARE(result["linked"].toInt(), 0);
+		QCOMPARE(clip->objects().size(), std::size_t{2});
+
+		// By handle too
+		const auto handle = ok("list_params", {{"target", "tracks/\"Bass\"/knobs/\"Volume\""}})["knobs"].toArray()[0]
+			.toObject()["handle"].toString();
+		result = ok("set_automation_targets", {{"clip", "tracks/2/clips/0"}, {"remove", QJsonArray{handle}}});
+		QCOMPARE(result["unlinked"].toInt(), 1);
+		QCOMPARE(clip->objects().size(), std::size_t{1});
+		QVERIFY(clip->objects()[0] == lead->volumeModel());
+		QVERIFY(!AutomationClip::isAutomated(bass->volumeModel()));
+
+		// No undo step: the GUI takes none, and undo does not restore links
+		QVERIFY(!Engine::projectJournal()->canUndo());
+	}
+
+	void setAutomationTargetsUnlinkLastKnobRescalesPoints()
+	{
+		auto* clip = volumeClip();
+		clip->putValues(TimePos{0}, 50, 150, false);
+		clip->putValue(TimePos{96}, 200, false);
+
+		// The same as the GUI: a clip with no knob is from 0 to 1, so the points move into that range
+		const auto result = ok("set_automation_targets", {{"clip", "tracks/1/clips/0"},
+			{"remove", QJsonArray{"tracks/0/knobs/\"Volume\""}}});
+		QCOMPARE(result["targets"].toArray().size(), 0);
+		QCOMPARE(result["min"].toDouble(), 0.0);
+		QCOMPARE(result["max"].toDouble(), 1.0);
+		QCOMPARE(clip->getTimeMap()[0].getInValue(), 0.25f);
+		QCOMPARE(clip->getTimeMap()[0].getOutValue(), 0.75f);
+		QCOMPARE(clip->getTimeMap()[96].getInValue(), 1.f);
+
+		// The points fit the pan range now
+		ok("set_automation_targets", {{"clip", "tracks/1/clips/0"}, {"add", QJsonArray{"tracks/0/knobs/\"Panning\""}}});
+		QCOMPARE(clip->objects().size(), std::size_t{1});
+	}
+
+	void setAutomationTargetsRangeMustFit()
+	{
+		auto* clip = volumeClip();
+		clip->putValue(TimePos{0}, 150, false);
+
+		// Pan is from -100 to 100, and the clip is from 0 to 200
+		auto error = fail("set_automation_targets", {{"clip", "tracks/1/clips/0"},
+			{"add", QJsonArray{"tracks/0/knobs/\"Panning\""}}});
+		QCOMPARE(error.data["reason"].toString(), QString("range_mismatch"));
+		QCOMPARE(error.data["param"].toString(), QString("add"));
+		QCOMPARE(error.data["index"].toInt(), 0);
+		QCOMPARE(clip->objects().size(), std::size_t{1});
+
+		// Without the volume, the point at 150 does not fit the pan range
+		error = fail("set_automation_targets", {{"clip", "tracks/1/clips/0"},
+			{"remove", QJsonArray{"tracks/0/knobs/\"Volume\""}}, {"add", QJsonArray{"tracks/0/knobs/\"Panning\""}}});
+		QCOMPARE(error.data["reason"].toString(), QString("points_out_of_range"));
+		QCOMPARE(clip->objects().size(), std::size_t{1});
+
+		// The link of the clip must have the same scale
+		auto* lead = addInstrumentTrack("Lead");
+		lead->volumeModel()->setScaleLogarithmic(true);
+		error = fail("set_automation_targets", {{"clip", "tracks/1/clips/0"},
+			{"add", QJsonArray{"tracks/\"Lead\"/knobs/\"Volume\""}}});
+		QCOMPARE(error.data["reason"].toString(), QString("range_mismatch"));
+	}
+
+	void setAutomationTargetsBadParams()
+	{
+		auto* clip = volumeClip();
+		addMidiClip(Engine::getSong()->tracks().front(), 0);
+
+		auto error = fail("set_automation_targets", {{"clip", "tracks/1/clips/0"},
+			{"remove", QJsonArray{"tracks/0/knobs/\"Panning\""}}});
+		QCOMPARE(error.code, int{ControlError::InvalidParams});
+		QCOMPARE(error.data["reason"].toString(), QString("target_not_found"));
+		QCOMPARE(error.data["index"].toInt(), 0);
+		error = fail("set_automation_targets", {{"clip", "tracks/1/clips/0"},
+			{"remove", QJsonArray{"tracks/0/knobs/\"Volume\""}}, {"add", QJsonArray{"tracks/0/knobs/\"Volume\""}}});
+		QCOMPARE(error.data["reason"].toString(), QString("conflicting_params"));
+		for (const auto* address : {"tracks/0", "tracks/0/clips/0", "tracks/0/knobs/\"Envelopes/LFOs\""})
+		{
+			error = fail("set_automation_targets", {{"clip", "tracks/1/clips/0"}, {"add", QJsonArray{address}}});
+			QCOMPARE(error.data["reason"].toString(), QString("wrong_object"));
+			QCOMPARE(error.data["param"].toString(), QString("add"));
+		}
+		error = fail("set_automation_targets", {{"clip", "tracks/1/clips/0"}, {"add", QJsonArray{5}}});
+		QCOMPARE(error.data["param"].toString(), QString("add"));
+		error = fail("set_automation_targets", {{"clip", "tracks/1/clips/0"}});
+		QCOMPARE(error.data["reason"].toString(), QString("no_params"));
+		QCOMPARE(clip->objects().size(), std::size_t{1});
+	}
+
+	void methodsListAllThirtyOneMethods()
 	{
 		const auto methods = ControlApi::methods();
-		QCOMPARE(methods.size(), 26);
+		QCOMPARE(methods.size(), 31);
 		for (const auto* name : {"set_tempo", "transport", "set_loop", "undo", "redo", "save_project", "load_file",
-			"find_files", "add_pattern_track", "add_pattern_clip", "list_patterns", "set_steps"})
+			"find_files", "add_pattern_track", "add_pattern_clip", "list_patterns", "set_steps",
+			"add_automation_track", "add_automation_clip", "get_automation", "set_automation",
+			"set_automation_targets"})
 		{
 			QVERIFY2(methods.contains(name), name);
 		}

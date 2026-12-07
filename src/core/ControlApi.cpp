@@ -452,6 +452,25 @@ KnobNode knobTree(Track* track)
 	return root;
 }
 
+//! The track that holds a knob, or nullptr (for example for a clip knob or the tempo)
+Track* ownerTrack(QObject* object)
+{
+	for (auto* o = object->parent(); o; o = o->parent())
+	{
+		if (qobject_cast<Clip*>(o)) { return nullptr; }
+		if (auto* track = qobject_cast<Track*>(o)) { return track; }
+		if (auto* instrument = dynamic_cast<Instrument*>(o)) { return instrument->instrumentTrack(); }
+	}
+	return nullptr;
+}
+
+//! True for a track that the Song Editor or the Pattern Editor shows
+bool isShown(const Track* track)
+{
+	const auto tracks = siblingTracks(track);
+	return std::find(tracks.begin(), tracks.end(), track) != tracks.end();
+}
+
 // ---------------------------------------------------------------------------
 // Handles and paths of objects
 // ---------------------------------------------------------------------------
@@ -574,24 +593,6 @@ private:
 		raise(ControlError::NotFound, QString("Nothing matches %1 in the path.").arg(segment),
 			{{"reason", "path_not_found"}, {"param", param}, {"segment", segment},
 			 {"names", QJsonArray::fromStringList(names)}});
-	}
-
-	static Track* ownerTrack(QObject* object)
-	{
-		for (auto* o = object->parent(); o; o = o->parent())
-		{
-			if (qobject_cast<Clip*>(o)) { return nullptr; }
-			if (auto* track = qobject_cast<Track*>(o)) { return track; }
-			if (auto* instrument = dynamic_cast<Instrument*>(o)) { return instrument->instrumentTrack(); }
-		}
-		return nullptr;
-	}
-
-	//! True for a track that the Song Editor or the Pattern Editor shows
-	static bool isShown(const Track* track)
-	{
-		const auto tracks = siblingTracks(track);
-		return std::find(tracks.begin(), tracks.end(), track) != tracks.end();
 	}
 
 	Target resolveHandle(const QString& param, const QString& handle) const
@@ -889,6 +890,48 @@ const KnobNode* walkKnobs(const KnobNode& tree, const std::vector<Segment>& segm
 		canonical << node->segment();
 	}
 	return node;
+}
+
+//! The path of a knob, as list_params gives it. Empty if no shown track holds the knob.
+QString knobPathOf(const Addressing& addressing, AutomatableModel* knob)
+{
+	auto* track = ownerTrack(knob);
+	if (!track || !isShown(track)) { return {}; }
+	// The nodes in knobs point into tree. Keep tree until the loop ends.
+	const auto tree = knobTree(track);
+	auto knobs = std::vector<std::pair<const KnobNode*, QStringList>>{};
+	tree.collectKnobs(knobs, {});
+	for (const auto& [node, segments] : knobs)
+	{
+		if (node->knob == knob) { return Addressing::knobPath(addressing.trackPath(track), segments); }
+	}
+	return {};
+}
+
+//! A knob and its path, as list_params gives it
+struct KnobRef
+{
+	AutomatableModel* knob = nullptr;
+	QString path;
+};
+
+//! Resolves a knob handle or a knob path. A track, a clip or a group of knobs is an error.
+KnobRef resolveKnob(const Addressing& addressing, const Resolver& resolver, const QString& param,
+	const QString& address)
+{
+	const auto target = resolver.resolve(param, address);
+	if (target.clip || (!target.knob && target.knobSegments.value_or(std::vector<Segment>{}).empty()))
+	{
+		raiseParam(param, QString("Param '%1' must address a knob.").arg(param), {{"reason", "wrong_object"}});
+	}
+	if (target.knob) { return {target.knob, knobPathOf(addressing, target.knob)}; }
+
+	const auto trackPath = addressing.trackPath(target.track);
+	auto canonical = QStringList{};
+	const auto tree = knobTree(target.track);
+	const auto* node = walkKnobs(tree, *target.knobSegments, addressing, trackPath, param, canonical);
+	if (!node->knob) { raiseParam(param, "This path is a group, not a knob.", {{"reason", "wrong_object"}}); }
+	return {node->knob, Addressing::knobPath(trackPath, canonical)};
 }
 
 QString transportState(const Song* song)
@@ -1997,41 +2040,547 @@ QJsonObject setParam(const QJsonObject& raw, const Context& context)
 {
 	const auto params = Params(raw, {"knob", "value"});
 	const auto addressing = Addressing{context.gen};
-	const auto target = Resolver(context.gen, addressing).resolve("knob", params.string("knob"));
+	const auto [knob, path] = resolveKnob(addressing, Resolver{context.gen, addressing}, "knob", params.string("knob"));
 	const auto value = params.value("value");
-
-	if (target.clip || (!target.knob && target.knobSegments.value_or(std::vector<Segment>{}).empty()))
-	{
-		raiseParam("knob", "Param 'knob' must address a knob.", {{"reason", "wrong_object"}});
-	}
-
-	// Find the knob and its path
-	const auto trackPath = addressing.trackPath(target.track);
-	const auto tree = knobTree(target.track);
-	AutomatableModel* knob = nullptr;
-	auto path = QString{};
-	if (target.knob)
-	{
-		auto all = std::vector<std::pair<const KnobNode*, QStringList>>{};
-		tree.collectKnobs(all, {});
-		for (const auto& [node, segments] : all)
-		{
-			if (node->knob == target.knob) { path = Addressing::knobPath(trackPath, segments); }
-		}
-		knob = target.knob;
-	}
-	else
-	{
-		auto canonical = QStringList{};
-		const auto* node = walkKnobs(tree, *target.knobSegments, addressing, trackPath, "knob", canonical);
-		if (!node->knob) { raiseParam("knob", "This path is a group, not a knob.", {{"reason", "wrong_object"}}); }
-		knob = node->knob;
-		path = Addressing::knobPath(trackPath, canonical);
-	}
 
 	// setValue takes one checkpoint, and none if the value does not change
 	knob->setValue(knobValue(knob, value));
 	return knobEntry(addressing, knob, path);
+}
+
+// ---------------------------------------------------------------------------
+// Automation
+// ---------------------------------------------------------------------------
+
+// Only automation clips on Song Editor and Pattern Editor tracks resolve. The
+// global automation of the song (the tempo, the master volume) can come later,
+// with the path root global_automation/clips/<n>.
+
+AutomationClip* automationClip(const Resolver& resolver, const QString& param, const QString& address)
+{
+	auto* clip = resolver.clip(param, address);
+	auto* automation = dynamic_cast<AutomationClip*>(clip);
+	if (!automation)
+	{
+		raiseParam(param, "This clip is not an automation clip.",
+			{{"reason", "wrong_clip_kind"}, {"kind", clipKind(clip)}});
+	}
+	return automation;
+}
+
+const std::array<std::pair<AutomationClip::ProgressionType, const char*>, 3>& progressionNames()
+{
+	static const auto names = std::array<std::pair<AutomationClip::ProgressionType, const char*>, 3>{{
+		{AutomationClip::ProgressionType::Discrete, "discrete"},
+		{AutomationClip::ProgressionType::Linear, "linear"},
+		{AutomationClip::ProgressionType::CubicHermite, "cubic"},
+	}};
+	return names;
+}
+
+QString progressionName(AutomationClip::ProgressionType type)
+{
+	for (const auto& [value, name] : progressionNames())
+	{
+		if (value == type) { return name; }
+	}
+	return "discrete";
+}
+
+//! The progression type with a name, or an error that lists the valid names
+AutomationClip::ProgressionType progressionFromName(const QString& param, const QString& name)
+{
+	auto valid = QJsonArray{};
+	for (const auto& [value, option] : progressionNames())
+	{
+		if (name == option) { return value; }
+		valid.append(option);
+	}
+	raiseParam(param, QString("There is no progression named '%1'.").arg(name),
+		{{"reason", "unknown_option"}, {"valid", valid}});
+}
+
+//! A clip reference with the start and the length of the clip
+QJsonObject clipRefWithSpan(const Addressing& addressing, const Clip* clip)
+{
+	auto ref = addressing.ref(clip);
+	ref["start"] = static_cast<int>(clip->startPosition().getTicks());
+	ref["length"] = static_cast<int>(clip->length().getTicks());
+	return ref;
+}
+
+//! The knobs that an automation clip controls. A knob that no shown track holds
+//! (for example the tempo) has no handle and no path.
+QJsonArray automationTargets(const Addressing& addressing, const AutomationClip* clip)
+{
+	auto list = QJsonArray{};
+	for (const auto& object : clip->objects())
+	{
+		if (!object) { continue; }
+		const auto path = knobPathOf(addressing, object);
+		auto entry = QJsonObject{{"name", object->fullDisplayName()}};
+		entry["handle"] = path.isEmpty() ? QJsonValue{} : QJsonValue{addressing.handle("knob", object)};
+		entry["path"] = path.isEmpty() ? QJsonValue{} : QJsonValue{path};
+		list.append(entry);
+	}
+	return list;
+}
+
+//! The value range of an automation clip, in the units of its first knob.
+//! A clip with no knob is from 0 to 1.
+QJsonObject automationRange(const AutomationClip* clip)
+{
+	return {{"min", cleanFloat(clip->getMin())}, {"max", cleanFloat(clip->getMax())}};
+}
+
+//! Gives the progression, the knobs and the points of an automation clip. The
+//! values are in the units of the first knob. The tangents are in stored units
+//! per tick: for a knob with a logarithmic scale, the clip stores a linear value.
+QJsonObject getAutomation(const QJsonObject& raw, const Context& context)
+{
+	const auto params = Params(raw, {"clip"});
+	const auto addressing = Addressing{context.gen};
+	const auto* clip = automationClip(Resolver(context.gen, addressing), "clip", params.string("clip"));
+	const auto* knob = clip->firstObject();
+
+	auto points = QJsonArray{};
+	const auto& map = clip->getTimeMap();
+	for (auto it = map.begin(); it != map.end(); ++it)
+	{
+		points.append(QJsonObject{
+			{"start", it.key()},
+			{"value", cleanFloat(knob->scaledValue(it->getInValue()))},
+			{"out_value", cleanFloat(knob->scaledValue(it->getOutValue()))},
+			{"in_tan", cleanFloat(it->getInTangent())},
+			{"out_tan", cleanFloat(it->getOutTangent())},
+			{"locked_tan", it->lockedTangents()},
+		});
+	}
+
+	auto result = automationRange(clip);
+	result["clip"] = clipRefWithSpan(addressing, clip);
+	result["progression"] = progressionName(clip->progressionType());
+	result["tension"] = cleanFloat(clip->getTension());
+	result["targets"] = automationTargets(addressing, clip);
+	result["points"] = points;
+	return result;
+}
+
+//! Adds an automation track to the Song Editor. Cannot be undone, the same as in the GUI.
+QJsonObject addAutomationTrack(const QJsonObject& raw, const Context& context)
+{
+	const auto params = Params(raw, {"name"});
+	const auto name = params.has("name") ? std::optional<QString>{params.string("name")} : std::nullopt;
+	if (name && name->trimmed().isEmpty())
+	{
+		raiseParam("name", "The name must contain a character that is not a space.", {{"reason", "bad_value"}});
+	}
+
+	auto* track = Track::create(Track::Type::Automation, Engine::getSong());
+	if (name) { track->setName(*name); }
+	Engine::getSong()->setModified();
+	return trackEntry(Addressing{context.gen}, track, trackIndex(track));
+}
+
+//! Adds an automation clip to an automation track in the Song Editor
+QJsonObject addAutomationClip(const QJsonObject& raw, const Context& context)
+{
+	const auto params = Params(raw, {"track", "start", "length"});
+	const auto addressing = Addressing{context.gen};
+	auto* track = Resolver(context.gen, addressing).track("track", params.string("track"));
+	if (track->type() != Track::Type::Automation)
+	{
+		raiseParam("track", "This track is not an automation track.",
+			{{"reason", "wrong_track_type"}, {"type", trackType(track)}});
+	}
+	if (isPatternRow(track))
+	{
+		fixedClip("track", "A Pattern Editor row has one clip for each pattern. Use add_pattern_track.");
+	}
+	const auto start = params.integer("start", 0);
+	const auto hasLength = params.has("length");
+	const auto length = hasLength ? params.integer("length", 1) : 0;
+
+	// One undo step on the track, as the GUI does before it adds a clip.
+	// With no length, the clip resizes with its points.
+	track->addJournalCheckPoint();
+	auto* clip = track->createClip(TimePos{start});
+	if (hasLength)
+	{
+		clip->setAutoResize(false);
+		clip->changeLength(TimePos{length});
+	}
+	Engine::getSong()->setModified();
+	return clipEntry(addressing, clip, clipIndex(clip));
+}
+
+//! One point of a set_automation request, checked. The values are stored values.
+struct PointInput
+{
+	int start = 0;
+	float inValue = 0;
+	float outValue = 0;
+	bool hasTangents = false;
+	float inTangent = 0;
+	float outTangent = 0;
+};
+
+[[noreturn]] void badPoint(const QString& param, int index, const QString& message, const QString& reason = "bad_point",
+	QJsonObject data = {})
+{
+	data["reason"] = reason;
+	data["index"] = index;
+	raiseParam(param, QString("%1[%2]: %3").arg(param).arg(index).arg(message), data);
+}
+
+std::vector<PointInput> readPoints(const QJsonArray& list, const QString& param, const AutomatableModel* knob,
+	bool cubic)
+{
+	const auto min = knob->minValue<float>();
+	const auto max = knob->maxValue<float>();
+	// A value in the units of the knob, as the clip stores it
+	const auto value = [&](const QJsonObject& point, const QString& field, int index) {
+		const auto json = point.value(field);
+		if (!json.isDouble()) { badPoint(param, index, QString("'%1' must be a number.").arg(field)); }
+		const auto number = json.toDouble();
+		if (number < min || number > max)
+		{
+			badPoint(param, index, QString("'%1' must be from %2 to %3.").arg(field).arg(min).arg(max), "out_of_range",
+				{{"min", cleanFloat(min)}, {"max", cleanFloat(max)}});
+		}
+		return knob->inverseScaledValue(static_cast<float>(number));
+	};
+	const auto tangent = [&](const QJsonObject& point, const QString& field, int index) {
+		const auto json = point.value(field);
+		if (!json.isDouble() || !std::isfinite(json.toDouble()))
+		{
+			badPoint(param, index, QString("'%1' must be a number.").arg(field));
+		}
+		return static_cast<float>(json.toDouble());
+	};
+
+	auto out = std::vector<PointInput>{};
+	for (auto i = 0; i < list.size(); ++i)
+	{
+		if (!list[i].isObject()) { badPoint(param, i, "A point must be an object."); }
+		const auto point = list[i].toObject();
+		for (auto it = point.begin(); it != point.end(); ++it)
+		{
+			if (!QStringList{"start", "value", "out_value", "in_tan", "out_tan"}.contains(it.key()))
+			{
+				badPoint(param, i, QString("Unknown field '%1'.").arg(it.key()));
+			}
+		}
+		auto input = PointInput{};
+		if (!Params::toWhole(point.value("start"), input.start) || input.start < 0)
+		{
+			badPoint(param, i, "'start' must be a whole number of at least 0.");
+		}
+		input.inValue = value(point, "value", i);
+		input.outValue = point.contains("out_value") ? value(point, "out_value", i) : input.inValue;
+		input.hasTangents = point.contains("in_tan") || point.contains("out_tan");
+		if (input.hasTangents)
+		{
+			if (!point.contains("in_tan") || !point.contains("out_tan"))
+			{
+				badPoint(param, i, "Give both 'in_tan' and 'out_tan', or neither.");
+			}
+			if (!cubic) { badPoint(param, i, "Tangents need the progression 'cubic'."); }
+			input.inTangent = tangent(point, "in_tan", i);
+			input.outTangent = tangent(point, "out_tan", i);
+		}
+		out.push_back(input);
+	}
+	return out;
+}
+
+//! Changes the points, the progression and the tension of an automation clip,
+//! with the same rules as set_notes. One undo step, and none if nothing changes.
+QJsonObject setAutomation(const QJsonObject& raw, const Context& context)
+{
+	const auto params = Params(raw, {"clip", "replace", "add", "remove", "progression", "tension"});
+	const auto addressing = Addressing{context.gen};
+	auto* clip = automationClip(Resolver(context.gen, addressing), "clip", params.string("clip"));
+
+	const auto replace = params.has("replace");
+	if (replace && (params.has("add") || params.has("remove")))
+	{
+		raiseParam("replace", "Give either 'replace', or 'add' and 'remove', not both.",
+			{{"reason", "conflicting_params"}});
+	}
+
+	// Check everything first: an error changes nothing
+	const auto progression = params.has("progression")
+		? progressionFromName("progression", params.string("progression"))
+		: clip->progressionType();
+	auto tension = clip->getTension();
+	if (params.has("tension"))
+	{
+		const auto value = params.value("tension");
+		if (!value.isDouble())
+		{
+			raiseParam("tension", "Param 'tension' must be a number.", {{"reason", "bad_value"}});
+		}
+		if (value.toDouble() < 0 || value.toDouble() > 1)
+		{
+			raiseParam("tension", "The tension must be from 0 to 1.",
+				{{"reason", "out_of_range"}, {"min", 0}, {"max", 1}});
+		}
+		tension = static_cast<float>(value.toDouble());
+	}
+
+	const auto addParam = replace ? QString("replace") : QString("add");
+	const auto adds = readPoints(params.has(addParam) ? params.array(addParam) : QJsonArray{}, addParam,
+		clip->firstObject(), progression == AutomationClip::ProgressionType::CubicHermite);
+
+	const auto& map = clip->getTimeMap();
+	auto removeTicks = QSet<int>{};
+	if (params.has("remove"))
+	{
+		const auto list = params.array("remove");
+		for (auto i = 0; i < list.size(); ++i)
+		{
+			auto tick = 0;
+			if (!Params::toWhole(list[i], tick) || tick < 0)
+			{
+				badPoint("remove", i, "A remove entry must be the start of a point, a whole number of at least 0.");
+			}
+			if (!map.contains(tick))
+			{
+				badPoint("remove", i, QString("No point has start %1.").arg(tick), "point_not_found",
+					{{"start", tick}});
+			}
+			removeTicks.insert(tick);
+		}
+	}
+
+	auto taken = QSet<int>{};
+	if (!replace)
+	{
+		for (auto it = map.begin(); it != map.end(); ++it)
+		{
+			if (!removeTicks.contains(it.key())) { taken.insert(it.key()); }
+		}
+	}
+	for (auto i = std::size_t{0}; i < adds.size(); ++i)
+	{
+		const auto start = adds[i].start;
+		if (taken.contains(start))
+		{
+			badPoint(addParam, static_cast<int>(i), QString("Another point has start %1.").arg(start),
+				"duplicate_point", {{"start", start}});
+		}
+		taken.insert(start);
+	}
+
+	// Edit: one checkpoint on the clip, and none if there is nothing to do
+	auto removed = 0;
+	const auto changesProgression = progression != clip->progressionType();
+	const auto changesTension = tension != clip->getTension();
+	if (replace || !adds.empty() || !removeTicks.isEmpty() || changesProgression || changesTension)
+	{
+		clip->addJournalCheckPoint();
+		{
+			// The audio thread reads the points. Each AutomationClip method locks
+			// the clip on its own, so hold the audio engine for the whole edit.
+			const auto guard = Engine::audioEngine()->requestChangesGuard();
+			if (replace)
+			{
+				removed = static_cast<int>(map.size());
+				clip->clear();
+			}
+			for (const auto tick : removeTicks)
+			{
+				clip->removeNode(TimePos{tick});
+				++removed;
+			}
+			// Do not quantize: the position is exact
+			for (const auto& add : adds) { clip->putValues(TimePos{add.start}, add.inValue, add.outValue, false); }
+			// Set the tangents after all points are in, because a new point
+			// generates the tangents of its neighbors that are not locked
+			for (const auto& add : adds)
+			{
+				if (!add.hasTangents) { continue; }
+				auto& node = clip->getTimeMap()[add.start];
+				node.setInTangent(add.inTangent);
+				node.setOutTangent(add.outTangent);
+				node.setLockedTangents(true);
+			}
+			if (changesProgression) { clip->setProgressionType(progression); }
+			if (changesTension) { clip->setTension(QString::number(tension)); }
+		}
+		emit clip->dataChanged();
+		Engine::getSong()->setModified();
+	}
+
+	return {{"clip", clipRefWithSpan(addressing, clip)}, {"added", static_cast<int>(adds.size())},
+		{"removed", removed}, {"point_count", static_cast<int>(clip->getTimeMap().size())},
+		{"progression", progressionName(clip->progressionType())}, {"tension", cleanFloat(clip->getTension())}};
+}
+
+//! True if an automation clip can control both knobs with the same points
+bool sameRange(const AutomatableModel* a, const AutomatableModel* b)
+{
+	return a->minValue<float>() == b->minValue<float>() && a->maxValue<float>() == b->maxValue<float>()
+		&& a->isScaleLogarithmic() == b->isScaleLogarithmic();
+}
+
+//! Moves the points of a clip from one value range to another, as the GUI does
+//! when the last knob of a clip is unlinked. Values out of the old range are
+//! first clamped. Unlike the GUI, this keeps the out values (the jumps).
+void rescalePoints(AutomationClip* clip, float oldMin, float oldMax, float newMin, float newMax)
+{
+	if ((oldMin == newMin && oldMax == newMax) || oldMax <= oldMin) { return; }
+	const auto factor = (newMax - newMin) / (oldMax - oldMin);
+	const auto scale = [&](float value) { return (std::clamp(value, oldMin, oldMax) - oldMin) * factor + newMin; };
+	for (auto& node : clip->getTimeMap())
+	{
+		const auto in = scale(node.getInValue());
+		const auto out = scale(node.getOutValue());
+		node.setInTangent(node.getInTangent() * factor);
+		node.setOutTangent(node.getOutTangent() * factor);
+		// Each of these also makes the tangents again, if they are not locked
+		node.setInValue(in);
+		node.setOutValue(out);
+	}
+}
+
+//! Links knobs to an automation clip and unlinks them. Removes happen before
+//! adds, and an error changes nothing. No undo step: the GUI takes none, and the
+//! clip state that undo restores does not relink knobs.
+//! The same as in the GUI: a link to a clip with no points adds a point at 0
+//! with the value of the knob, and an unlink of the last knob moves the points
+//! into the range 0 to 1.
+QJsonObject setAutomationTargets(const QJsonObject& raw, const Context& context)
+{
+	const auto params = Params(raw, {"clip", "add", "remove"});
+	const auto addressing = Addressing{context.gen};
+	const auto resolver = Resolver{context.gen, addressing};
+	auto* clip = automationClip(resolver, "clip", params.string("clip"));
+	if (raw.size() == 1)
+	{
+		raise(ControlError::InvalidParams, "Give at least one of 'add' and 'remove'.", {{"reason", "no_params"}});
+	}
+
+	// Each entry of a list is a knob address. An error gives the index of the entry.
+	const auto resolveKnobList = [&](const QString& param) {
+		auto out = std::vector<AutomatableModel*>{};
+		const auto list = params.has(param) ? params.array(param) : QJsonArray{};
+		for (auto i = 0; i < list.size(); ++i)
+		{
+			if (!list[i].isString())
+			{
+				raiseParam(param, QString("%1[%2]: an entry must be a knob handle or path.").arg(param).arg(i),
+					{{"reason", "bad_value"}, {"index", i}});
+			}
+			try
+			{
+				out.push_back(resolveKnob(addressing, resolver, param, list[i].toString()).knob);
+			}
+			catch (ControlException& e)
+			{
+				e.error.data["index"] = i;
+				throw;
+			}
+		}
+		return out;
+	};
+	const auto removes = resolveKnobList("remove");
+	const auto adds = resolveKnobList("add");
+
+	auto linked = std::vector<AutomatableModel*>{};
+	for (const auto& object : clip->objects())
+	{
+		if (object) { linked.push_back(object); }
+	}
+	const auto contains = [](const std::vector<AutomatableModel*>& list, const AutomatableModel* knob) {
+		return std::find(list.begin(), list.end(), knob) != list.end();
+	};
+
+	auto unlinks = std::vector<AutomatableModel*>{};
+	for (auto i = std::size_t{0}; i < removes.size(); ++i)
+	{
+		if (!contains(linked, removes[i]))
+		{
+			raiseParam("remove", QString("remove[%1]: this knob is not linked to the clip.").arg(i),
+				{{"reason", "target_not_found"}, {"index", static_cast<int>(i)}});
+		}
+		if (!contains(unlinks, removes[i])) { unlinks.push_back(removes[i]); }
+	}
+	auto remaining = std::vector<AutomatableModel*>{};
+	for (auto* knob : linked)
+	{
+		if (!contains(unlinks, knob)) { remaining.push_back(knob); }
+	}
+
+	auto links = std::vector<AutomatableModel*>{};
+	for (auto i = std::size_t{0}; i < adds.size(); ++i)
+	{
+		auto* knob = adds[i];
+		if (contains(unlinks, knob))
+		{
+			raiseParam("add", QString("add[%1]: this knob is also in 'remove'.").arg(i),
+				{{"reason", "conflicting_params"}, {"index", static_cast<int>(i)}});
+		}
+		// A knob that is already linked is no change
+		if (contains(remaining, knob) || contains(links, knob)) { continue; }
+		const auto* reference = !remaining.empty() ? remaining.front() : (!links.empty() ? links.front() : nullptr);
+		if (reference && !sameRange(reference, knob))
+		{
+			raiseParam("add", QString("add[%1]: the range of this knob (%2 to %3) is not the range of the clip "
+				"(%4 to %5), or its scale is different.").arg(i).arg(knob->minValue<float>())
+				.arg(knob->maxValue<float>()).arg(reference->minValue<float>()).arg(reference->maxValue<float>()),
+				{{"reason", "range_mismatch"}, {"index", static_cast<int>(i)},
+				 {"min", cleanFloat(reference->minValue<float>())}, {"max", cleanFloat(reference->maxValue<float>())}});
+		}
+		links.push_back(knob);
+	}
+
+	// A clip with no knob left takes the range of its new first knob. Its points must fit.
+	if (remaining.empty() && !links.empty())
+	{
+		const auto* first = links.front();
+		const auto min = first->minValue<float>();
+		const auto max = first->maxValue<float>();
+		const auto& map = clip->getTimeMap();
+		for (auto it = map.begin(); it != map.end(); ++it)
+		{
+			const auto in = it->getInValue();
+			const auto out = it->getOutValue();
+			if (in < min || in > max || out < min || out > max)
+			{
+				raiseParam("add", QString("The point at %1 is not in the range of the knob (%2 to %3).")
+					.arg(it.key()).arg(min).arg(max),
+					{{"reason", "points_out_of_range"}, {"start", it.key()},
+					 {"min", cleanFloat(min)}, {"max", cleanFloat(max)}});
+			}
+		}
+	}
+
+	if (!unlinks.empty() || !links.empty())
+	{
+		{
+			// The audio thread reads the knobs of the clip with no lock
+			const auto guard = Engine::audioEngine()->requestChangesGuard();
+			const auto oldMin = clip->getMin();
+			const auto oldMax = clip->getMax();
+			for (auto* knob : unlinks) { clip->removeObject(knob); }
+			if (remaining.empty() && links.empty())
+			{
+				rescalePoints(clip, oldMin, oldMax, clip->getMin(), clip->getMax());
+			}
+			for (auto* knob : links) { clip->addObject(knob); }
+		}
+		emit clip->dataChanged();
+		Engine::getSong()->setModified();
+	}
+
+	auto result = automationRange(clip);
+	result["clip"] = clipRefWithSpan(addressing, clip);
+	result["targets"] = automationTargets(addressing, clip);
+	result["linked"] = static_cast<int>(links.size());
+	result["unlinked"] = static_cast<int>(unlinks.size());
+	return result;
 }
 
 QJsonObject setTempo(const QJsonObject& raw, const Context&)
@@ -2543,6 +3092,11 @@ const std::map<QString, Method>& methodTable()
 		{"remove_clip", removeClip},
 		{"set_notes", setNotes},
 		{"set_param", setParam},
+		{"add_automation_track", addAutomationTrack},
+		{"add_automation_clip", addAutomationClip},
+		{"get_automation", getAutomation},
+		{"set_automation", setAutomation},
+		{"set_automation_targets", setAutomationTargets},
 		{"set_tempo", setTempo},
 		{"transport", transport},
 		{"set_loop", setLoop},
