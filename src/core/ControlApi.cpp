@@ -65,6 +65,7 @@
 #include "MidiClip.h"
 #include "MidiPort.h"
 #include "Mixer.h"
+#include "MixerChannelLcdModel.h"
 #include "Note.h"
 #include "panning.h"
 #include "PathUtil.h"
@@ -613,6 +614,13 @@ KnobNode knobTree(const Owner& owner)
 	else
 	{
 		if (owner.track) { addKnobNodes(owner.track, root); }
+		// The LMMS names of channel knobs ("Channel 2>Volume") become wrong after a rename or a move
+		if (auto* channel = owner.channel)
+		{
+			addKnobNode(root, "Volume", &channel->m_volumeModel);
+			addKnobNode(root, "Mute", &channel->m_muteModel);
+			addKnobNode(root, "Solo", &channel->m_soloModel);
+		}
 		if (auto* chain = effectChain(owner)) { addKnobNode(root, "Effects enabled", chain->enabledModel()); }
 	}
 
@@ -655,6 +663,22 @@ Owner ownerOfEffect(Effect* effect)
 	return {};
 }
 
+//! The send whose amount is a knob, or nullptr. A send amount has no parent.
+MixerRoute* sendOf(const AutomatableModel* knob)
+{
+	for (auto* route : Engine::mixer()->m_mixerRoutes)
+	{
+		if (route->amount() == knob) { return route; }
+	}
+	return nullptr;
+}
+
+//! The name of a send in list_params
+QString sendName(const MixerRoute* route)
+{
+	return "Send to " + route->receiver()->m_name;
+}
+
 //! The shown object that holds a knob. Empty for other knobs, for example a clip
 //! knob or the tempo.
 Owner ownerOf(AutomatableModel* knob)
@@ -667,6 +691,14 @@ Owner ownerOf(AutomatableModel* knob)
 		if (auto* instrument = dynamic_cast<Instrument*>(o)) { return shown(instrument->instrumentTrack()); }
 		if (auto* effect = qobject_cast<Effect*>(o)) { return ownerOfEffect(effect); }
 	}
+	for (auto* channel : mixerChannels())
+	{
+		if (knob == &channel->m_volumeModel || knob == &channel->m_muteModel || knob == &channel->m_soloModel)
+		{
+			return Owner{nullptr, channel};
+		}
+	}
+	if (auto* route = sendOf(knob)) { return Owner{nullptr, route->sender()}; }
 	// The switch of an effect chain has no parent
 	for (const auto& owner : chainOwners())
 	{
@@ -709,11 +741,24 @@ public:
 	//! The master is always mixer/0, also if its name is unique
 	QString channelPath(const MixerChannel* channel) const
 	{
+		return "mixer/" + channelSegment(channel);
+	}
+
+	//! The last segment of the path of a channel: its name if the name is
+	//! unique, else its number. The master is always 0.
+	static QString channelSegment(const MixerChannel* channel)
+	{
 		const auto channels = mixerChannels();
 		const auto same = std::count_if(channels.begin(), channels.end(),
 			[&](const MixerChannel* c) { return c->m_name == channel->m_name; });
-		if (same == 1 && channel->index() != 0) { return "mixer/" + quote(channel->m_name); }
-		return QString("mixer/%1").arg(channel->index());
+		if (same == 1 && channel->index() != 0) { return quote(channel->m_name); }
+		return QString::number(channel->index());
+	}
+
+	//! A send is its amount knob. The last segment selects the receiving channel.
+	QString sendPath(const MixerRoute* route) const
+	{
+		return channelPath(route->sender()) + "/sends/" + channelSegment(route->receiver());
 	}
 
 	//! The path of a track, a mixer channel or an effect
@@ -830,6 +875,17 @@ public:
 				{{"reason", "wrong_object"}});
 		}
 		return target.owner;
+	}
+
+	MixerChannel* channel(const QString& param, const QString& address) const
+	{
+		const auto target = resolve(param, address);
+		if (!target.isOwner() || !target.owner.channel || target.owner.effect)
+		{
+			raiseParam(param, QString("Param '%1' must address a mixer channel.").arg(param),
+				{{"reason", "wrong_object"}});
+		}
+		return target.owner.channel;
 	}
 
 	//! A track or a mixer channel that has an effect chain
@@ -1040,6 +1096,19 @@ private:
 				pathNotFound(param, segments[3].text, names);
 			}
 			target.clip = clips[index];
+			return target;
+		}
+		if (owner.channel && isSection(next, "sends"))
+		{
+			const auto& segment = object(next + 1);
+			if (segments.size() != next + 2) { badAddress(param, path); }
+			auto candidates = std::vector<Candidate>{};
+			for (auto* route : owner.channel->m_sends)
+			{
+				candidates.push_back({route->receiver()->index(), route->receiver()->m_name,
+					m_addressing.handle("knob", route->amount())});
+			}
+			target.knob = owner.channel->m_sends[select(param, segment, "send", candidates)]->amount();
 			return target;
 		}
 		if (isSection(next, "effects"))
@@ -1253,6 +1322,7 @@ std::optional<KnobRef> findKnob(const Addressing& addressing, AutomatableModel* 
 {
 	const auto owner = ownerOf(knob);
 	if (!owner) { return std::nullopt; }
+	if (auto* route = sendOf(knob)) { return KnobRef{knob, sendName(route), addressing.sendPath(route)}; }
 	// The nodes in knobs point into tree. Keep tree until the loop ends.
 	const auto tree = knobTree(owner);
 	auto knobs = std::vector<std::pair<const KnobNode*, QStringList>>{};
@@ -1335,6 +1405,11 @@ struct Context
 	QString gen;
 	//! Removes the views of a track before it is deleted. Can be empty.
 	std::function<void(Track*)> trackViewRemover;
+	//! Empty without a GUI
+	ControlApi::MixerViewHooks mixerHooks;
+
+	//! True if the mixer window connects the solo knobs to Mixer::toggledSolo()
+	bool soloIsConnected() const { return static_cast<bool>(mixerHooks.refresh); }
 };
 
 //! The instrument plugins that the control socket offers. Plugins with
@@ -1647,6 +1722,13 @@ QJsonObject listParams(const QJsonObject& raw, const Context& context)
 					{"name", child->name},
 					{"count", child->knobCount() - (child->knob ? 1 : 0)},
 				});
+			}
+		}
+		if (target.owner.channel && !target.owner.effect)
+		{
+			for (auto* route : target.owner.channel->m_sends)
+			{
+				knobs.append(knobEntry(addressing, {route->amount(), sendName(route), addressing.sendPath(route)}));
 			}
 		}
 		return {{"target", addressing.ref(target.owner)}, {"knobs", knobs}, {"groups", groups}};
@@ -2381,12 +2463,79 @@ float knobValue(AutomatableModel* knob, const QJsonValue& value)
 	return static_cast<float>(number);
 }
 
+//! The mute and the solo of each mixer channel
+std::vector<std::pair<bool, bool>> muteAndSolo()
+{
+	auto out = std::vector<std::pair<bool, bool>>{};
+	for (auto* channel : mixerChannels()) { out.emplace_back(channel->m_muteModel.value(), channel->m_soloModel.value()); }
+	return out;
+}
+
+//! Sets the solo of a mixer channel as one undo step. Only the mixer window
+//! connects the solo knob to Mixer::toggledSolo(), which sets the mutes of the
+//! other channels. Without the window, call it here, but only one time: a second
+//! call turns the solo off. The mutes add no undo steps.
+QJsonObject setSolo(const KnobRef& ref, MixerChannel* soloChannel, float value, const Context& context)
+{
+	const auto addressing = Addressing{context.gen};
+	const auto before = muteAndSolo();
+	if (value != ref.knob->value<float>())
+	{
+		ref.knob->addJournalCheckPoint();
+		const auto paused = pauseJournalling();
+		ref.knob->setValue(value);
+		if (!context.soloIsConnected()) { Engine::mixer()->toggledSolo(); }
+		Engine::getSong()->setModified();
+	}
+
+	auto changed = QJsonArray{};
+	const auto after = muteAndSolo();
+	const auto channels = mixerChannels();
+	for (auto i = std::size_t{0}; i < channels.size(); ++i)
+	{
+		if (channels[i] == soloChannel || before[i] == after[i]) { continue; }
+		auto entry = addressing.ref(Owner{nullptr, channels[i]});
+		entry["muted"] = after[i].first;
+		entry["solo"] = after[i].second;
+		changed.append(entry);
+	}
+	auto result = knobEntry(addressing, ref);
+	result["changed_channels"] = changed;
+	return result;
+}
+
+//! Calls Mixer::toggledSolo() after an undo or a redo that changed a solo, if
+//! the mixer window does not
+void updateSoloAfterUndo(const std::vector<std::pair<bool, bool>>& before, const Context& context)
+{
+	if (context.soloIsConnected()) { return; }
+	const auto after = muteAndSolo();
+	for (auto i = std::size_t{0}; i < before.size() && i < after.size(); ++i)
+	{
+		if (before[i].second != after[i].second)
+		{
+			const auto paused = pauseJournalling();
+			Engine::mixer()->toggledSolo();
+			return;
+		}
+	}
+}
+
 QJsonObject setParam(const QJsonObject& raw, const Context& context)
 {
 	const auto params = Params(raw, {"knob", "value"});
 	const auto addressing = Addressing{context.gen};
-	const auto ref = resolveKnob(addressing, Resolver{context.gen, addressing}, "knob", params.string("knob"));
-	const auto value = knobValue(ref.knob, params.value("value"));
+	const auto resolver = Resolver{context.gen, addressing};
+	const auto ref = resolveKnob(addressing, resolver, "knob", params.string("knob"));
+	// The "Mixer channel" knob of a track also takes the path or the handle of a channel
+	const auto input = params.value("value");
+	const auto value = dynamic_cast<MixerChannelLcdModel*>(ref.knob) && input.isString()
+		? static_cast<float>(resolver.channel("value", input.toString())->index())
+		: knobValue(ref.knob, input);
+	for (auto* channel : mixerChannels())
+	{
+		if (ref.knob == &channel->m_soloModel) { return setSolo(ref, channel, value, context); }
+	}
 
 	// setValue takes one checkpoint, and none if the value does not change
 	const auto old = ref.knob->value<float>();
@@ -2708,6 +2857,378 @@ QJsonObject moveEffect(const QJsonObject& raw, const Context& context)
 		Engine::getSong()->setModified();
 	}
 	return effectEntry(addressing, owner);
+}
+
+// ---------------------------------------------------------------------------
+// Mixer
+// ---------------------------------------------------------------------------
+
+//! The "Mixer channel" knob of a track, or nullptr for a track with no such knob
+IntModel* mixerChannelKnob(Track* track)
+{
+	if (auto* it = dynamic_cast<InstrumentTrack*>(track)) { return it->mixerChannelModel(); }
+	if (auto* st = dynamic_cast<SampleTrack*>(track)) { return st->mixerChannelModel(); }
+	return nullptr;
+}
+
+//! The shown tracks that send their sound to a mixer channel
+std::vector<Track*> tracksOnChannel(int index)
+{
+	auto out = std::vector<Track*>{};
+	for (const auto& tracks : {songTracks(), patternRows()})
+	{
+		for (auto* track : tracks)
+		{
+			if (auto* knob = mixerChannelKnob(track); knob && knob->value() == index) { out.push_back(track); }
+		}
+	}
+	return out;
+}
+
+QJsonObject sendEntry(const Addressing& addressing, MixerRoute* route)
+{
+	return {
+		{"handle", addressing.handle("knob", route->amount())},
+		{"path", addressing.sendPath(route)},
+		{"to", addressing.channelPath(route->receiver())},
+		{"to_index", route->receiver()->index()},
+		{"amount", cleanFloat(route->amount()->value())},
+	};
+}
+
+//! One entry of list_mixer_channels
+QJsonObject channelEntry(const Addressing& addressing, MixerChannel* channel)
+{
+	auto entry = addressing.ref(Owner{nullptr, channel});
+	entry["index"] = channel->index();
+	entry["name"] = channel->m_name;
+	entry["volume"] = cleanFloat(channel->m_volumeModel.value());
+	entry["muted"] = channel->m_muteModel.value();
+	entry["solo"] = channel->m_soloModel.value();
+	entry["effects_enabled"] = channel->m_fxChain.enabledModel()->value();
+	entry["effect_count"] = static_cast<int>(channel->m_fxChain.effects().size());
+	auto sends = QJsonArray{};
+	for (auto* route : channel->m_sends) { sends.append(sendEntry(addressing, route)); }
+	entry["sends"] = sends;
+	auto tracks = QJsonArray{};
+	for (auto* track : tracksOnChannel(channel->index())) { tracks.append(addressing.ref(track)); }
+	entry["tracks"] = tracks;
+	return entry;
+}
+
+//! Lists the mixer channels in mixer order, or one channel
+QJsonObject listMixerChannels(const QJsonObject& raw, const Context& context)
+{
+	const auto params = Params(raw, {"channel"});
+	const auto addressing = Addressing{context.gen};
+	MixerChannel* only = nullptr;
+	if (params.has("channel")) { only = Resolver(context.gen, addressing).channel("channel", params.string("channel")); }
+
+	auto list = QJsonArray{};
+	for (auto* channel : mixerChannels())
+	{
+		if (!only || channel == only) { list.append(channelEntry(addressing, channel)); }
+	}
+	return {{"channels", list}};
+}
+
+//! Holds the audio guard and turns journalling off until it goes out of scope.
+//! Channel and send edits cannot be undone, so they add no undo steps. The
+//! tracks of a removed or moved channel change their "Mixer channel" knob.
+class ChannelEdit
+{
+public:
+	ChannelEdit()
+		: m_guard{Engine::audioEngine()->requestChangesGuard()}
+		, m_paused{pauseJournalling()}
+	{
+	}
+
+	~ChannelEdit() { Engine::getSong()->setModified(); }
+
+	ChannelEdit(const ChannelEdit&) = delete;
+	ChannelEdit& operator=(const ChannelEdit&) = delete;
+
+private:
+	AudioEngine::RequestChangesGuard m_guard;
+	decltype(pauseJournalling()) m_paused;
+};
+
+//! Shows the names and the sends of all channels again in the mixer window
+void refreshMixerView(const Context& context)
+{
+	if (context.mixerHooks.refresh) { context.mixerHooks.refresh(); }
+}
+
+//! The name param of a channel. It must contain a character that is not a space.
+QString channelName(const Params& params)
+{
+	const auto name = params.string("name");
+	if (name.trimmed().isEmpty())
+	{
+		raiseParam("name", "The name must contain a character that is not a space.", {{"reason", "bad_value"}});
+	}
+	return name;
+}
+
+//! Adds a channel at the end of the mixer, with a send to the master. Cannot be undone.
+QJsonObject addMixerChannel(const QJsonObject& raw, const Context& context)
+{
+	const auto params = Params(raw, {"name"});
+	const auto name = params.has("name") ? std::optional<QString>{channelName(params)} : std::nullopt;
+
+	auto index = 0;
+	{
+		const auto edit = ChannelEdit{};
+		index = context.mixerHooks.addChannel ? context.mixerHooks.addChannel() : Engine::mixer()->createChannel();
+		if (name) { Engine::mixer()->mixerChannel(index)->m_name = *name; }
+	}
+	refreshMixerView(context);
+	return channelEntry(Addressing{context.gen}, Engine::mixer()->mixerChannel(index));
+}
+
+//! Renames a channel. Cannot be undone, so the result gives the old name.
+QJsonObject renameMixerChannel(const QJsonObject& raw, const Context& context)
+{
+	const auto params = Params(raw, {"channel", "name"});
+	const auto addressing = Addressing{context.gen};
+	auto* channel = Resolver(context.gen, addressing).channel("channel", params.string("channel"));
+	const auto name = channelName(params);
+
+	const auto oldName = channel->m_name;
+	if (name != oldName)
+	{
+		{
+			const auto edit = ChannelEdit{};
+			channel->m_name = name;
+		}
+		refreshMixerView(context);
+	}
+	auto entry = channelEntry(addressing, channel);
+	entry["old_name"] = oldName;
+	return entry;
+}
+
+[[noreturn]] void masterChannel(const QString& param, const QString& message)
+{
+	raiseParam(param, message, {{"reason", "master_channel"}});
+}
+
+//! The automation clips on shown tracks that control a "Mixer channel" knob. A
+//! clip keeps its numbers, so after a move or a removal it can select another channel.
+QJsonArray automationToCheck(const Addressing& addressing)
+{
+	auto list = QJsonArray{};
+	for (const auto& tracks : {songTracks(), patternRows()})
+	{
+		for (const auto* track : tracks)
+		{
+			for (auto* clip : timelineClips(track))
+			{
+				auto* automation = dynamic_cast<AutomationClip*>(clip);
+				if (!automation) { continue; }
+				const auto& objects = automation->objects();
+				if (std::any_of(objects.begin(), objects.end(),
+					[](const auto& knob) { return dynamic_cast<MixerChannelLcdModel*>(knob.data()) != nullptr; }))
+				{
+					list.append(addressing.ref(clip));
+				}
+			}
+		}
+	}
+	return list;
+}
+
+//! Moves a channel to a new number. The tracks follow their channel. Cannot be undone.
+QJsonObject moveMixerChannel(const QJsonObject& raw, const Context& context)
+{
+	const auto params = Params(raw, {"channel", "position"});
+	const auto addressing = Addressing{context.gen};
+	auto* channel = Resolver(context.gen, addressing).channel("channel", params.string("channel"));
+	if (channel->index() == 0) { masterChannel("channel", "The master channel cannot be moved."); }
+	const auto position = params.integerInRange("position", 1, static_cast<int>(Engine::mixer()->numChannels()) - 1);
+
+	if (position != channel->index())
+	{
+		{
+			const auto edit = ChannelEdit{};
+			const auto moveLeft = [&context](int index) {
+				if (context.mixerHooks.moveChannelLeft) { context.mixerHooks.moveChannelLeft(index); }
+				else { Engine::mixer()->moveChannelLeft(index); }
+			};
+			while (channel->index() > position) { moveLeft(channel->index()); }
+			while (channel->index() < position) { moveLeft(channel->index() + 1); }
+		}
+		refreshMixerView(context);
+	}
+	auto entry = channelEntry(addressing, channel);
+	entry["automation_to_check"] = automationToCheck(addressing);
+	return entry;
+}
+
+//! Removes a channel. Its tracks go to the master, as in LMMS. A channel whose
+//! only send went to the removed channel gets a send to the master with the
+//! same amount: LMMS leaves it silent. Cannot be undone.
+QJsonObject removeMixerChannel(const QJsonObject& raw, const Context& context)
+{
+	const auto params = Params(raw, {"channel"});
+	const auto addressing = Addressing{context.gen};
+	auto* channel = Resolver(context.gen, addressing).channel("channel", params.string("channel"));
+	const auto index = channel->index();
+	if (index == 0) { masterChannel("channel", "The master channel cannot be removed."); }
+
+	// Read everything before the removal
+	auto removed = addressing.ref(Owner{nullptr, channel});
+	removed["name"] = channel->m_name;
+	removed["index"] = index;
+	const auto tracks = tracksOnChannel(index);
+	auto silent = std::vector<std::pair<MixerChannel*, float>>{};
+	for (auto* route : channel->m_receives)
+	{
+		if (route->sender()->m_sends.size() == 1) { silent.emplace_back(route->sender(), route->amount()->value()); }
+	}
+
+	{
+		const auto edit = ChannelEdit{};
+		// Turn the solo off first, or the other channels stay muted
+		if (channel->m_soloModel.value())
+		{
+			channel->m_soloModel.setValue(false);
+			if (!context.soloIsConnected()) { Engine::mixer()->toggledSolo(); }
+		}
+		if (context.mixerHooks.removeChannel) { context.mixerHooks.removeChannel(index); }
+		else { Engine::mixer()->deleteChannel(index); }
+		for (const auto& [sender, amount] : silent) { Engine::mixer()->createChannelSend(sender->index(), 0, amount); }
+	}
+	refreshMixerView(context);
+
+	auto tracksToMaster = QJsonArray{};
+	for (const auto* track : tracks) { tracksToMaster.append(addressing.ref(track)); }
+	auto channelsToMaster = QJsonArray{};
+	for (const auto& [sender, amount] : silent) { channelsToMaster.append(addressing.ref(Owner{nullptr, sender})); }
+	return {
+		{"removed", removed},
+		{"tracks_to_master", tracksToMaster},
+		{"channels_to_master", channelsToMaster},
+		{"automation_to_check", automationToCheck(addressing)},
+	};
+}
+
+//! The from and to params of add_send and remove_send. A send from the master is an error.
+std::pair<MixerChannel*, MixerChannel*> sendChannels(const Params& params, const Context& context)
+{
+	const auto addressing = Addressing{context.gen};
+	const auto resolver = Resolver{context.gen, addressing};
+	auto* from = resolver.channel("from", params.string("from"));
+	auto* to = resolver.channel("to", params.string("to"));
+	if (from->index() == 0) { masterChannel("from", "The master channel has no sends."); }
+	return {from, to};
+}
+
+//! The send of a channel to another channel, or nullptr
+MixerRoute* findSend(const MixerChannel* from, const MixerChannel* to)
+{
+	for (auto* route : from->m_sends)
+	{
+		if (route->receiver() == to) { return route; }
+	}
+	return nullptr;
+}
+
+//! Removes sends and gives a removed_sends entry for each
+QJsonArray deleteSends(const Addressing& addressing, const std::vector<MixerRoute*>& routes)
+{
+	auto list = QJsonArray{};
+	for (auto* route : routes)
+	{
+		list.append(QJsonObject{
+			{"to", addressing.channelPath(route->receiver())},
+			{"to_index", route->receiver()->index()},
+			{"amount", cleanFloat(route->amount()->value())},
+		});
+		Engine::mixer()->deleteChannelSend(route);
+	}
+	return list;
+}
+
+//! Adds a send from one channel to another. With replace, the new send is the
+//! only output of the channel, in one edit. Cannot be undone.
+QJsonObject addSend(const QJsonObject& raw, const Context& context)
+{
+	const auto params = Params(raw, {"from", "to", "amount", "replace"});
+	const auto [from, to] = sendChannels(params, context);
+	auto amount = 1.0;
+	if (params.has("amount"))
+	{
+		const auto value = params.value("amount");
+		if (!value.isDouble()) { raiseParam("amount", "Param 'amount' must be a number.", {{"reason", "bad_value"}}); }
+		amount = value.toDouble();
+		if (amount < 0 || amount > 1)
+		{
+			raiseParam("amount", "Param 'amount' must be from 0 to 1.", {{"reason", "out_of_range"}, {"min", 0}, {"max", 1}});
+		}
+	}
+	auto replace = false;
+	if (params.has("replace"))
+	{
+		if (!params.value("replace").isBool())
+		{
+			raiseParam("replace", "Param 'replace' must be true or false.", {{"reason", "bad_value"}});
+		}
+		replace = params.value("replace").toBool();
+	}
+
+	auto* existing = findSend(from, to);
+	if (existing && !replace)
+	{
+		raiseParam("to", "The send exists. Use set_param on its amount, or set 'replace' to true.",
+			{{"reason", "send_exists"}, {"send", Addressing{context.gen}.sendPath(existing)}});
+	}
+	// Mixer::createChannelSend does not check for loops
+	if (!existing && Engine::mixer()->isInfiniteLoop(from->index(), to->index()))
+	{
+		raiseParam("to", "This send makes a loop, or goes to its own channel.", {{"reason", "send_loop"}});
+	}
+
+	const auto addressing = Addressing{context.gen};
+	auto removed = QJsonArray{};
+	{
+		const auto edit = ChannelEdit{};
+		if (replace)
+		{
+			auto others = std::vector<MixerRoute*>{};
+			for (auto* route : from->m_sends)
+			{
+				if (route != existing) { others.push_back(route); }
+			}
+			removed = deleteSends(addressing, others);
+		}
+		Engine::mixer()->createChannelSend(from->index(), to->index(), static_cast<float>(amount));
+	}
+	refreshMixerView(context);
+	auto entry = channelEntry(addressing, from);
+	entry["removed_sends"] = removed;
+	return entry;
+}
+
+//! Removes a send. The last send of a channel can go too. Cannot be undone.
+QJsonObject removeSend(const QJsonObject& raw, const Context& context)
+{
+	const auto params = Params(raw, {"from", "to"});
+	const auto [from, to] = sendChannels(params, context);
+	auto* route = findSend(from, to);
+	if (!route) { raiseParam("to", "There is no send from this channel to that channel.", {{"reason", "send_not_found"}}); }
+
+	const auto addressing = Addressing{context.gen};
+	auto removed = QJsonArray{};
+	{
+		const auto edit = ChannelEdit{};
+		removed = deleteSends(addressing, {route});
+	}
+	refreshMixerView(context);
+	auto entry = channelEntry(addressing, from);
+	entry["removed_sends"] = removed;
+	return entry;
 }
 
 // ---------------------------------------------------------------------------
@@ -3343,7 +3864,7 @@ void relinkAutomation()
 }
 
 //! Undoes the most recent change in LMMS, which can be the user's own edit
-QJsonObject undo(const QJsonObject& raw, const Context&)
+QJsonObject undo(const QJsonObject& raw, const Context& context)
 {
 	Params{raw, {}};
 	auto* journal = Engine::projectJournal();
@@ -3353,12 +3874,14 @@ QJsonObject undo(const QJsonObject& raw, const Context&)
 	}
 	// EffectChain::loadSettings changes the list of effects with no guard
 	const auto guard = Engine::audioEngine()->requestChangesGuard();
+	const auto solo = muteAndSolo();
 	journal->undo();
 	relinkAutomation();
+	updateSoloAfterUndo(solo, context);
 	return {};
 }
 
-QJsonObject redo(const QJsonObject& raw, const Context&)
+QJsonObject redo(const QJsonObject& raw, const Context& context)
 {
 	Params{raw, {}};
 	auto* journal = Engine::projectJournal();
@@ -3367,8 +3890,10 @@ QJsonObject redo(const QJsonObject& raw, const Context&)
 		raise(ControlError::NotAllowed, "There is nothing to redo.", {{"reason", "nothing_to_redo"}});
 	}
 	const auto guard = Engine::audioEngine()->requestChangesGuard();
+	const auto solo = muteAndSolo();
 	journal->redo();
 	relinkAutomation();
+	updateSoloAfterUndo(solo, context);
 	return {};
 }
 
@@ -3748,6 +4273,13 @@ const std::map<QString, Method>& methodTable()
 		{"add_effect", addEffect},
 		{"remove_effect", removeEffect},
 		{"move_effect", moveEffect},
+		{"list_mixer_channels", listMixerChannels},
+		{"add_mixer_channel", addMixerChannel},
+		{"rename_mixer_channel", renameMixerChannel},
+		{"move_mixer_channel", moveMixerChannel},
+		{"remove_mixer_channel", removeMixerChannel},
+		{"add_send", addSend},
+		{"remove_send", removeSend},
 		{"add_automation_track", addAutomationTrack},
 		{"add_automation_clip", addAutomationClip},
 		{"get_automation", getAutomation},
@@ -3792,7 +4324,7 @@ ControlApi::Reply ControlApi::call(const QString& method, const QJsonObject& par
 
 	try
 	{
-		reply.result = it->second(params, Context{m_gen, m_trackViewRemover});
+		reply.result = it->second(params, Context{m_gen, m_trackViewRemover, m_mixerViewHooks});
 		reply.ok = true;
 	}
 	catch (const ControlException& e)

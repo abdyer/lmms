@@ -1294,6 +1294,19 @@ void MainWindow::startControlServer(const QString& name)
 		}
 	});
 
+	// The mixer window does not follow the mixer, so the channel methods change
+	// the mixer through the window. The window also connects the solo knobs to
+	// Mixer::toggledSolo(). MixerView::deleteChannel deletes the channel itself.
+	server->api().setMixerViewHooks({
+		[] { return getGUI()->mixerView()->addNewChannel(); },
+		[](int index) { getGUI()->mixerView()->deleteChannel(index); },
+		[](int index) { getGUI()->mixerView()->moveChannelLeft(index); },
+		[] {
+			auto* view = getGUI()->mixerView();
+			view->setCurrentMixerChannel(view->currentMixerChannel());
+		},
+	});
+
 	if (!server->listen())
 	{
 		const QString reason = server->errorString();

@@ -261,12 +261,17 @@ Mixer::~Mixer()
 
 int Mixer::createChannel()
 {
+	// The audio thread reads the channel list, and push_back can move it
+	Engine::audioEngine()->requestChangeInModel();
+
 	const int index = m_mixerChannels.size();
 	// create new channel
 	m_mixerChannels.push_back( new MixerChannel( index, this ) );
 
 	// reset channel state
 	clearChannel( index );
+
+	Engine::audioEngine()->doneChangeInModel();
 
 	// if there is a soloed channel, mute the new track
 	if (m_lastSoloed != -1 && m_mixerChannels[m_lastSoloed]->m_soloModel.value())
@@ -386,6 +391,9 @@ void Mixer::moveChannelLeft( int index )
 {
 	// can't move master or first channel
 	if (index <= 1 || static_cast<std::size_t>(index) >= m_mixerChannels.size()) { return; }
+
+	// The audio thread reads the channel list
+	const auto guard = Engine::audioEngine()->requestChangesGuard();
 
 	// channels to swap
 	int a = index - 1, b = index;
