@@ -181,10 +181,7 @@ private:
 private slots:
 	void initTestCase()
 	{
-		// With MIDI auto-assign on a raw MIDI client (the dummy client here), saving
-		// an instrument track turns its MIDI input off and on again. Each change
-		// takes its own checkpoint, so one track checkpoint gives three undo steps.
-		// Turn auto-assign off, so that the tests count only the checkpoints of the API.
+		// Turn MIDI auto-assign off, so that the settings of the user do not change the tests
 		ConfigManager::inst()->setValue("midi", "midiautoassign", "none");
 		// The note handles must exist before a live MIDI note arrives, as in main.cpp
 		NotePlayHandleManager::init();

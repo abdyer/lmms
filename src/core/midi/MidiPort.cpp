@@ -41,6 +41,32 @@ namespace lmms
 static MidiDummy s_dummyClient;
 
 
+namespace
+{
+
+//! Prevents undo steps for a model during its lifetime
+class JournallingBlocker
+{
+public:
+	explicit JournallingBlocker(JournallingObject& object) :
+		m_object(object),
+		m_wasJournalling(object.testAndSetJournalling(false))
+	{
+	}
+
+	~JournallingBlocker() { m_object.setJournalling(m_wasJournalling); }
+
+	JournallingBlocker(const JournallingBlocker&) = delete;
+	JournallingBlocker& operator=(const JournallingBlocker&) = delete;
+
+private:
+	JournallingObject& m_object;
+	const bool m_wasJournalling;
+};
+
+} // namespace
+
+
 
 MidiPort::MidiPort( const QString& name,
 					MidiClient* client,
@@ -197,22 +223,24 @@ void MidiPort::saveSettings( QDomDocument& doc, QDomElement& thisElement )
 	m_readableModel.saveSettings( doc, thisElement, "readable" );
 	m_writableModel.saveSettings( doc, thisElement, "writable" );
 
-	if( isInputEnabled() )
+	// With a raw driver, automatic assignment only turns on the switch. Do not save that.
+	const bool switchIsAutomatic = m_isAutomaticallyAssigned && m_automaticPort.isEmpty() && !m_automaticIsChosen;
+	if( switchIsAutomatic )
 	{
-		QString rp;
-		for( Map::ConstIterator it = m_readablePorts.begin(); it != m_readablePorts.end(); ++it )
+		// The model writes an element if it is automated, and an attribute if not
+		if( thisElement.hasAttribute( "readable" ) )
 		{
-			if( it.value() )
-			{
-				rp += it.key() + ",";
-			}
+			thisElement.setAttribute( "readable", 0 );
 		}
-		// cut off comma
-		if( rp.length() > 0 )
+		else
 		{
-			rp.truncate( rp.length() - 1 );
+			thisElement.firstChildElement( "readable" ).setAttribute( "value", 0 );
 		}
-		thisElement.setAttribute( "inports", rp );
+	}
+
+	if( isInputEnabled() && !switchIsAutomatic )
+	{
+		thisElement.setAttribute( "inports", chosenReadablePorts().join( ',' ) );
 	}
 
 	if( isOutputEnabled() )
@@ -251,6 +279,13 @@ void MidiPort::loadSettings( const QDomElement& thisElement )
 	m_readableModel.loadSettings( thisElement, "readable" );
 	m_writableModel.loadSettings( thisElement, "writable" );
 
+	// With a raw driver the switch can be on automatically. If it is also on in the
+	// settings, it is a choice. (If it is off there, the assignment is gone now.)
+	if( m_isAutomaticallyAssigned && m_automaticPort.isEmpty() )
+	{
+		m_automaticIsChosen = true;
+	}
+
 	// restore connections
 
 	if( isInputEnabled() )
@@ -258,7 +293,7 @@ void MidiPort::loadSettings( const QDomElement& thisElement )
 		QStringList rp = thisElement.attribute( "inports" ).split( ',' );
 		for( Map::ConstIterator it = m_readablePorts.begin(); it != m_readablePorts.end(); ++it )
 		{
-			if( it.value() != ( rp.indexOf( it.key() ) != -1 ) )
+			if( isReadablePortChosen( it.key() ) != ( rp.indexOf( it.key() ) != -1 ) )
 			{
 				subscribeReadablePort( it.key() );
 			}
@@ -294,15 +329,133 @@ void MidiPort::loadSettings( const QDomElement& thisElement )
 
 void MidiPort::subscribeReadablePort( const QString& port, bool subscribe )
 {
-	m_readablePorts[port] = subscribe;
+	if( !subscribe && m_isAutomaticallyAssigned && port == m_automaticPort )
+	{
+		clearAutomaticAssignment();
+	}
+	chooseReadablePort( port, subscribe );
+}
+
+
+
+
+void MidiPort::chooseReadablePort( const QString& port, bool choose )
+{
+	if( m_isAutomaticallyAssigned && port == m_automaticPort )
+	{
+		// the device is connected already, and stays connected
+		m_automaticIsChosen = choose;
+		return;
+	}
+	connectReadablePort( port, choose );
+}
+
+
+
+
+QStringList MidiPort::chosenReadablePorts() const
+{
+	auto ports = m_readablePorts.keys( true );
+	if( !m_automaticIsChosen )
+	{
+		ports.removeAll( m_automaticPort );
+	}
+	return ports;
+}
+
+
+
+
+bool MidiPort::isReadablePortChosen( const QString& port ) const
+{
+	return chosenReadablePorts().contains( port );
+}
+
+
+
+
+void MidiPort::assignAutomatically( const QString& port )
+{
+	const bool isRaw = m_midiClient->isRaw();
+	const auto device = isRaw ? QString{} : port;
+	if( m_isAutomaticallyAssigned && m_automaticPort == device )
+	{
+		return;
+	}
+	removeAutomaticAssignment();
+
+	// The user did not ask for this connection, so it must not be an undo step
+	const auto blocker = JournallingBlocker( m_readableModel );
+	const bool wasChosen = isRaw ? isReadable() : m_readablePorts.value( device );
+	if( isRaw )
+	{
+		m_readableModel.setValue( true );
+	}
+	else
+	{
+		connectReadablePort( device, true );
+	}
+	m_isAutomaticallyAssigned = true;
+	m_automaticPort = device;
+	m_automaticIsChosen = wasChosen;
+}
+
+
+
+
+void MidiPort::removeAutomaticAssignment()
+{
+	if( !m_isAutomaticallyAssigned )
+	{
+		return;
+	}
+	const auto device = m_automaticPort;
+	const bool isChosen = m_automaticIsChosen;
+	clearAutomaticAssignment();
+	if( isChosen )
+	{
+		return;
+	}
+
+	const auto blocker = JournallingBlocker( m_readableModel );
+	if( device.isEmpty() )
+	{
+		m_readableModel.setValue( false );
+	}
+	else
+	{
+		connectReadablePort( device, false );
+	}
+}
+
+
+
+
+void MidiPort::clearAutomaticAssignment()
+{
+	m_isAutomaticallyAssigned = false;
+	m_automaticPort.clear();
+	m_automaticIsChosen = false;
+}
+
+
+
+
+void MidiPort::connectReadablePort( const QString& port, bool connect )
+{
+	if( m_readablePorts.value( port ) == connect )
+	{
+		return;
+	}
+	m_readablePorts[port] = connect;
 
 	// make sure, MIDI-port is configured for input
-	if( subscribe == true && !isInputEnabled() )
+	if( connect && !isInputEnabled() )
 	{
 		m_readableModel.setValue( true );
 	}
 
-	m_midiClient->subscribeReadablePort( this, port, subscribe );
+	m_midiClient->subscribeReadablePort( this, port, connect );
 }
 
 
@@ -336,13 +489,10 @@ void MidiPort::updateMidiPortMode()
 	// check whether we have to dis-check items in connection-menu
 	if( !isInputEnabled() )
 	{
-		for( Map::ConstIterator it = m_readablePorts.begin(); it != m_readablePorts.end(); ++it )
+		clearAutomaticAssignment();
+		for( const auto& port : m_readablePorts.keys( true ) )
 		{
-			// subscribed?
-			if( it.value() )
-			{
-				subscribeReadablePort( it.key(), false );
-			}
+			connectReadablePort( port, false );
 		}
 	}
 
@@ -389,6 +539,10 @@ void MidiPort::updateReadablePorts()
 	for (const auto& port : wp)
 	{
 		m_readablePorts[port] = (selectedPorts.indexOf(port) != -1);
+	}
+	if( !m_automaticPort.isEmpty() && !m_readablePorts.contains( m_automaticPort ) )
+	{
+		clearAutomaticAssignment();
 	}
 
 	emit readablePortsChanged();

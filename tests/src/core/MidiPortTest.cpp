@@ -71,6 +71,18 @@ private:
 		ConfigManager::inst()->setValue("midi", "midiautoassign", device);
 	}
 
+	//! Gives the MIDI port settings that a save of the track writes
+	static QDomElement savedPort(InstrumentTrack* track)
+	{
+		static QDomDocument doc;
+		doc = QDomDocument{};
+		auto root = doc.createElement("root");
+		doc.appendChild(root);
+		return track->saveState(doc, root).elementsByTagName("midiport").at(0).toElement();
+	}
+
+	static QString savedInputs(InstrumentTrack* track) { return savedPort(track).attribute("inports"); }
+
 	static MidiEvent noteOn(int key, int channel = 0) { return MidiEvent(MidiNoteOn, channel, key, 100); }
 	static MidiEvent noteOff(int key, int channel = 0) { return MidiEvent(MidiNoteOff, channel, key, 0); }
 
@@ -142,6 +154,186 @@ private slots:
 		track->midiPort()->subscribeReadablePort(InA, false);
 		delete track;
 		QVERIFY(addTrack("Raw")->midiPort()->readablePorts().isEmpty());
+	}
+
+	void saveKeepsChoiceOfAutomaticDevice()
+	{
+		setAutomaticDevice(InA);
+		auto* pad = addTrack("Pad");
+		auto* acid = addTrack("Acid"); // takes the automatic device
+		pad->midiPort()->subscribeReadablePort(InA, true);
+
+		// A save, an autosave and an undo checkpoint all write the state of the track
+		QCOMPARE(savedInputs(pad), InA);
+		QCOMPARE(savedInputs(acid), QString());
+		QCOMPARE(m_midi->inputsOf(pad->midiPort()), QStringList{InA});
+		QCOMPARE(m_midi->inputsOf(acid->midiPort()), QStringList{InA});
+		pad->addJournalCheckPoint();
+		QCOMPARE(m_midi->inputsOf(pad->midiPort()), QStringList{InA});
+
+		// The track with the focus writes its choice, also when the same device is the automatic one
+		pad->autoAssignMidiDevice(true);
+		QCOMPARE(savedInputs(pad), InA);
+		QCOMPARE(m_midi->inputsOf(pad->midiPort()), QStringList{InA});
+	}
+
+	void automaticAssignmentFollowsTheFocus()
+	{
+		setAutomaticDevice(InA);
+		auto* first = addTrack("First");
+		QCOMPARE(m_midi->inputsOf(first->midiPort()), QStringList{InA});
+		QVERIFY(first->midiPort()->isAutomaticallyAssigned());
+		QCOMPARE(first->midiPort()->automaticReadablePort(), InA);
+		QVERIFY(first->midiPort()->chosenReadablePorts().isEmpty());
+
+		auto* second = addTrack("Second");
+		QVERIFY(m_midi->inputsOf(first->midiPort()).isEmpty());
+		QVERIFY(!first->midiPort()->isAutomaticallyAssigned());
+		QCOMPARE(m_midi->inputsOf(second->midiPort()), QStringList{InA});
+		delete second;
+		first->autoAssignMidiDevice(true);
+		QCOMPARE(m_midi->inputsOf(first->midiPort()), QStringList{InA});
+	}
+
+	void choiceStaysWhenTheFocusMoves()
+	{
+		setAutomaticDevice(InA);
+		auto* pad = addTrack("Pad");
+		auto* acid = addTrack("Acid");
+		pad->midiPort()->subscribeReadablePort(InA, true);
+		pad->autoAssignMidiDevice(true);
+		QVERIFY(m_midi->inputsOf(acid->midiPort()).isEmpty());
+		acid->autoAssignMidiDevice(true);
+		QCOMPARE(m_midi->inputsOf(pad->midiPort()), QStringList{InA});
+		QCOMPARE(m_midi->inputsOf(acid->midiPort()), QStringList{InA});
+	}
+
+	void automaticDeviceCanBecomeAChoice()
+	{
+		setAutomaticDevice(InA);
+		auto* pad = addTrack("Pad"); // has the device automatically
+		pad->midiPort()->subscribeReadablePort(InA, true);
+		QCOMPARE(pad->midiPort()->chosenReadablePorts(), QStringList{InA});
+		QVERIFY(pad->midiPort()->isAutomaticallyAssigned());
+		addTrack("Acid");
+		QCOMPARE(m_midi->inputsOf(pad->midiPort()), QStringList{InA});
+	}
+
+	void removalOfAChoiceKeepsTheAutomaticConnection()
+	{
+		setAutomaticDevice(InA);
+		auto* pad = addTrack("Pad");
+		pad->midiPort()->chooseReadablePort(InA, true);
+		pad->midiPort()->chooseReadablePort(InA, false);
+		QVERIFY(pad->midiPort()->chosenReadablePorts().isEmpty());
+		QVERIFY(pad->midiPort()->isAutomaticallyAssigned());
+		QCOMPARE(m_midi->inputsOf(pad->midiPort()), QStringList{InA});
+		addTrack("Acid");
+		QVERIFY(m_midi->inputsOf(pad->midiPort()).isEmpty());
+	}
+
+	void menuCanDisconnectTheAutomaticDevice()
+	{
+		setAutomaticDevice(InA);
+		auto* pad = addTrack("Pad");
+		// The GUI menu uses this call
+		pad->midiPort()->subscribeReadablePort(InA, false);
+		QVERIFY(m_midi->inputsOf(pad->midiPort()).isEmpty());
+		QVERIFY(!pad->midiPort()->isAutomaticallyAssigned());
+		pad->midiPort()->subscribeReadablePort(InA, true);
+		addTrack("Acid");
+		QCOMPARE(m_midi->inputsOf(pad->midiPort()), QStringList{InA});
+	}
+
+	void loadMarksTheSavedDeviceAsAChoice()
+	{
+		setAutomaticDevice(InA);
+		QTemporaryDir dir;
+		const auto file = dir.filePath("p.mmp");
+		addTrack("Pad")->midiPort()->subscribeReadablePort(InA, true);
+		QVERIFY(Engine::getSong()->saveProjectFile(file));
+		Engine::getSong()->loadProject(file);
+		auto* pad = findTrack("Pad"); // has the device automatically before its settings load
+		QVERIFY(pad);
+		QCOMPARE(pad->midiPort()->chosenReadablePorts(), QStringList{InA});
+		addTrack("Acid");
+		QCOMPARE(m_midi->inputsOf(pad->midiPort()), QStringList{InA});
+	}
+
+	void cloneKeepsTheChoice()
+	{
+		setAutomaticDevice(InA);
+		auto* pad = addTrack("Pad");
+		pad->midiPort()->subscribeReadablePort(InA, true);
+		auto* clone = dynamic_cast<InstrumentTrack*>(pad->clone());
+		addTrack("Acid");
+		QCOMPARE(m_midi->inputsOf(pad->midiPort()), QStringList{InA});
+		QCOMPARE(m_midi->inputsOf(clone->midiPort()), QStringList{InA});
+	}
+
+	void automaticDeviceCanChangeInTheSettings()
+	{
+		setAutomaticDevice(InA);
+		auto* pad = addTrack("Pad");
+		setAutomaticDevice(InB);
+		pad->autoAssignMidiDevice(true);
+		QCOMPARE(m_midi->inputsOf(pad->midiPort()), QStringList{InB});
+		setAutomaticDevice("none");
+		addTrack("Acid");
+		QVERIFY(m_midi->inputsOf(pad->midiPort()).isEmpty());
+	}
+
+	void rawDriverTurnsOffOnlyWhatItTurnedOn()
+	{
+		useRawDriver();
+		setAutomaticDevice(InA); // with a raw driver, each value but "none" is the same
+		auto* chosen = addTrack("Chosen");
+		addTrack("Other");
+		QVERIFY(!chosen->midiPort()->isReadable());
+		chosen->midiPort()->setReadable(true);
+		auto* focused = addTrack("Focused");
+		QVERIFY(focused->midiPort()->isReadable());
+
+		// A save does not change the switch, and writes it only if the user turned it on
+		QCOMPARE(savedPort(chosen).attribute("readable").toInt(), 1);
+		QCOMPARE(savedPort(focused).attribute("readable").toInt(), 0);
+		QVERIFY(chosen->midiPort()->isReadable());
+		QVERIFY(focused->midiPort()->isReadable());
+
+		chosen->autoAssignMidiDevice(true);
+		QVERIFY(!focused->midiPort()->isReadable());
+		QCOMPARE(savedPort(chosen).attribute("readable").toInt(), 1);
+		focused->autoAssignMidiDevice(true);
+		QVERIFY(chosen->midiPort()->isReadable());
+	}
+
+	void automaticAssignmentTakesNoUndoStep()
+	{
+		for (const bool raw : {false, true})
+		{
+			if (raw) { useRawDriver(); }
+			setAutomaticDevice("none");
+			auto* track = addTrack("T");
+			auto* other = addTrack("U");
+			setAutomaticDevice(InA);
+			track->autoAssignMidiDevice(true);
+			other->autoAssignMidiDevice(true);
+			QVERIFY(other->midiPort()->isReadable());
+			QVERIFY(!Engine::projectJournal()->canUndo());
+		}
+	}
+
+	void rawDriverLoadsTheSwitchAsAChoice()
+	{
+		useRawDriver();
+		setAutomaticDevice(InA);
+		auto* pad = addTrack("Pad");
+		addTrack("Acid");
+		pad->midiPort()->setReadable(true);
+		auto* clone = dynamic_cast<InstrumentTrack*>(pad->clone());
+		QVERIFY(clone->midiPort()->isAutomaticallyAssigned());
+		addTrack("Other");
+		QVERIFY(clone->midiPort()->isReadable());
 	}
 };
 

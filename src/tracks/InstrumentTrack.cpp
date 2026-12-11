@@ -57,7 +57,6 @@ InstrumentTrack::InstrumentTrack(TrackContainer* tc) :
 	m_baseNoteModel(0, 0, NumKeys - 1, this, tr("Base note")),
 	m_firstKeyModel(0, 0, NumKeys - 1, this, tr("First note")),
 	m_lastKeyModel(0, 0, NumKeys - 1, this, tr("Last note")),
-	m_hasAutoMidiDev(false),
 	m_volumeModel(DefaultVolume, MinVolume, MaxVolume, 0.1f, this, tr("Volume")),
 	m_panningModel(DefaultPanning, PanningLeft, PanningRight, 0.1f, this, tr("Panning")),
 	m_audioBusHandle(tr("unnamed_track"), true, &m_volumeModel, &m_panningModel, &m_mutedModel),
@@ -191,10 +190,7 @@ InstrumentTrack::~InstrumentTrack()
 	// De-assign midi device
 	if (s_autoAssignedTrack == this)
 	{
-		if (m_hasAutoMidiDev)
-		{
-			autoAssignMidiDevice(false);
-		}
+		autoAssignMidiDevice(false);
 		s_autoAssignedTrack = nullptr;
 	}
 
@@ -853,17 +849,12 @@ void InstrumentTrack::saveTrackSpecificSettings(QDomDocument& doc, QDomElement& 
 	if (!Engine::getSong()->isSavingProject() ||
 	    !Engine::getSong()->getSaveOptions().discardMIDIConnections.value())
 	{
-		// Don't save auto assigned midi device connection
-		bool hasAuto = m_hasAutoMidiDev;
-		autoAssignMidiDevice(false);
-
 		// Only save the MIDI port information if we are not saving a preset.
+		// The port does not save the connection that automatic assignment made.
 		if (!presetMode)
 		{
 			m_midiPort.saveState(doc, thisElement);
 		}
-
-		autoAssignMidiDevice(hasAuto);
 	}
 
 	m_audioBusHandle.effects()->saveState(doc, thisElement);
@@ -1058,28 +1049,28 @@ InstrumentTrack *InstrumentTrack::s_autoAssignedTrack = nullptr;
 
 void InstrumentTrack::autoAssignMidiDevice(bool assign)
 {
-	if (assign)
+	if (!assign)
 	{
-		if (s_autoAssignedTrack)
-		{
-			s_autoAssignedTrack->autoAssignMidiDevice(false);
-		}
-		s_autoAssignedTrack = this;
-	}
-
-	const QString &device = ConfigManager::inst()->value("midi", "midiautoassign");
-	if ( Engine::audioEngine()->midiClient()->isRaw() && device != "none" )
-	{
-		m_midiPort.setReadable( assign );
-		m_hasAutoMidiDev = assign;
+		m_midiPort.removeAutomaticAssignment();
 		return;
 	}
 
-	// Check if the device exists
-	if ( Engine::audioEngine()->midiClient()->readablePorts().indexOf(device) >= 0 )
+	if (s_autoAssignedTrack && s_autoAssignedTrack != this)
 	{
-		m_midiPort.subscribeReadablePort(device, assign);
-		m_hasAutoMidiDev = assign;
+		s_autoAssignedTrack->autoAssignMidiDevice(false);
+	}
+	s_autoAssignedTrack = this;
+
+	const QString& device = ConfigManager::inst()->value("midi", "midiautoassign");
+	const auto* client = Engine::audioEngine()->midiClient();
+	// A raw client has no device list. For the others, check if the device exists.
+	if (client->isRaw() ? device != "none" : client->readablePorts().contains(device))
+	{
+		m_midiPort.assignAutomatically(device);
+	}
+	else
+	{
+		m_midiPort.removeAutomaticAssignment();
 	}
 }
 

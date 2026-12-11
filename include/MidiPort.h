@@ -123,7 +123,48 @@ public:
 		return "midiport";
 	}
 
+	/*! \name Device choices and automatic assignment
+	 *
+	 * A device choice is a device that the user turned on for this port. LMMS saves it.
+	 * Automatic assignment connects one more device while the track has the focus. LMMS
+	 * does not save this connection. The same device can be connected in both ways, and
+	 * the choice then stays when the automatic assignment ends.
+	 */
+	//! @{
+
+	//! Connects an input device as a choice, or disconnects it. A disconnect also ends an
+	//! automatic connection to this device. This is what a click in the menu does.
 	void subscribeReadablePort( const QString& port, bool subscribe = true );
+
+	//! Adds or removes the choice of an input device. If the device is also the automatic
+	//! one, the connection stays until the automatic assignment ends.
+	void chooseReadablePort( const QString& port, bool choose );
+
+	//! Gives the input devices that are choices. readablePorts() also has the automatic one.
+	QStringList chosenReadablePorts() const;
+
+	bool isReadablePortChosen( const QString& port ) const;
+
+	//! Connects @p port until removeAutomaticAssignment(). A raw driver has no devices:
+	//! there this turns on "Receive MIDI-events" and ignores @p port.
+	void assignAutomatically( const QString& port );
+
+	//! Removes only what assignAutomatically() added
+	void removeAutomaticAssignment();
+
+	bool isAutomaticallyAssigned() const
+	{
+		return m_isAutomaticallyAssigned;
+	}
+
+	//! Gives the automatic device. This is empty if there is none, or with a raw driver.
+	const QString& automaticReadablePort() const
+	{
+		return m_automaticPort;
+	}
+
+	//! @}
+
 	void subscribeWritablePort( const QString& port, bool subscribe = true );
 
 	const Map& readablePorts() const
@@ -153,6 +194,9 @@ private slots:
 
 
 private:
+	void connectReadablePort( const QString& port, bool connect );
+	void clearAutomaticAssignment();
+
 	MidiClient* m_midiClient;
 	MidiEventProcessor* m_midiEventProcessor;
 
@@ -172,6 +216,10 @@ private:
 
 	Map m_readablePorts;
 	Map m_writablePorts;
+
+	bool m_isAutomaticallyAssigned = false;
+	QString m_automaticPort; //!< Empty with a raw driver: then the switch is the connection
+	bool m_automaticIsChosen = false; //!< The user also chose what automatic assignment gives
 
 
 	friend class gui::ControllerConnectionDialog;
