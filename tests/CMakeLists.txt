@@ -51,6 +51,11 @@ if(LMMS_HAVE_CONTROL_SOCKET)
 	# The plugins find the LMMS symbols in the test executable.
 	get_property(PLUGINS_BUILT GLOBAL PROPERTY PLUGINS_BUILT)
 	add_dependencies(ControlApiTest ${PLUGINS_BUILT})
+	if(LMMS_HAVE_CMT)
+		# The LADSPA libraries are not in PLUGINS_BUILT. The effect tests load an effect from CMT.
+		add_dependencies(ControlApiTest cmt)
+		target_compile_definitions(ControlApiTest PRIVATE LMMS_TEST_CMT)
+	endif()
 	set_target_properties(ControlApiTest PROPERTIES ENABLE_EXPORTS ON)
 	set_tests_properties(ControlApiTest PROPERTIES
 		ENVIRONMENT "LMMS_PLUGIN_DIR=${CMAKE_BINARY_DIR}/plugins"

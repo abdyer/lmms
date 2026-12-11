@@ -27,7 +27,7 @@
 #define LMMS_EFFECT_CHAIN_H
 
 #include "Model.h"
-#include "SerializingObject.h"
+#include "JournallingObject.h"
 #include "AutomatableModel.h"
 
 namespace lmms
@@ -44,7 +44,7 @@ class EffectRackView;
 } // namespace gui
 
 
-class LMMS_EXPORT EffectChain : public Model, public SerializingObject
+class LMMS_EXPORT EffectChain : public Model, public JournallingObject
 {
 	Q_OBJECT
 public:
@@ -59,8 +59,18 @@ public:
 		return "fxchain";
 	}
 
+	//! The effects in the order in which they run
+	const std::vector<Effect*>& effects() const { return m_effects; }
+
+	//! The switch for the whole chain
+	BoolModel* enabledModel() { return &m_enabledModel; }
+
 	void appendEffect( Effect * _effect );
+	//! Adds an effect so that its index is position, and turns the chain on
+	void insertEffect(Effect* effect, int position);
 	void removeEffect( Effect * _effect );
+	//! Moves an effect of this chain so that its index is position
+	void moveEffect(Effect* effect, int position);
 	void moveDown( Effect * _effect );
 	void moveUp( Effect * _effect );
 	bool processAudioBuffer(AudioBuffer& buffer);

@@ -52,11 +52,19 @@
 #include "AutomationClip.h"
 #include "Clip.h"
 #include "ComboBoxModel.h"
+#include "DummyEffect.h"
+#include "Effect.h"
+#include "EffectChain.h"
+#include "EffectControls.h"
 #include "Engine.h"
 #include "Instrument.h"
 #include "InstrumentTrack.h"
+#include "Ladspa2LMMS.h"
+#include "LadspaBase.h"
+#include "LadspaControl.h"
 #include "MidiClip.h"
 #include "MidiPort.h"
+#include "Mixer.h"
 #include "Note.h"
 #include "panning.h"
 #include "PathUtil.h"
@@ -101,6 +109,16 @@ struct ControlException
 double cleanFloat(float value)
 {
 	return QString::number(value, 'g', 7).toDouble();
+}
+
+//! Turns journalling off until the result goes out of scope. A method uses it
+//! when a part of its edit would add undo steps of its own.
+[[nodiscard]] auto pauseJournalling()
+{
+	auto* journal = Engine::projectJournal();
+	const auto journalling = journal->isJournalling();
+	journal->setJournalling(false);
+	return qScopeGuard([journal, journalling] { journal->setJournalling(journalling); });
 }
 
 // ---------------------------------------------------------------------------
@@ -151,6 +169,27 @@ public:
 		return out;
 	}
 
+	//! A whole number from min to max. The error gives the range.
+	int integerInRange(const QString& name, int min, int max) const
+	{
+		const auto value = this->value(name);
+		if (!value.isDouble())
+		{
+			raiseParam(name, QString("Param '%1' must be a number.").arg(name), {{"reason", "bad_value"}});
+		}
+		const auto number = value.toDouble();
+		if (number != std::floor(number))
+		{
+			raiseParam(name, QString("Param '%1' must be a whole number.").arg(name), {{"reason", "not_whole"}});
+		}
+		if (number < min || number > max)
+		{
+			raiseParam(name, QString("Param '%1' must be from %2 to %3.").arg(name).arg(min).arg(max),
+				{{"reason", "out_of_range"}, {"min", min}, {"max", max}});
+		}
+		return static_cast<int>(number);
+	}
+
 	QJsonArray array(const QString& name) const
 	{
 		const auto value = this->value(name);
@@ -171,6 +210,18 @@ public:
 private:
 	QJsonObject m_params;
 };
+
+//! The limit param of find_files and find_effects
+int findLimit(const Params& params)
+{
+	return params.has("limit") ? params.integerInRange("limit", 1, 500) : 50;
+}
+
+//! The words of the query param of find_files and find_effects
+QStringList queryWords(const Params& params)
+{
+	return params.has("query") ? params.string("query").split(' ', Qt::SkipEmptyParts) : QStringList{};
+}
 
 // ---------------------------------------------------------------------------
 // Paths
@@ -347,6 +398,67 @@ std::vector<Clip*> timelineClips(const Track* track)
 	return clips;
 }
 
+//! Mixer channels in mixer order. Channel 0 is the master.
+std::vector<MixerChannel*> mixerChannels()
+{
+	auto out = std::vector<MixerChannel*>{};
+	auto* mixer = Engine::mixer();
+	for (auto i = 0; i < static_cast<int>(mixer->numChannels()); ++i) { out.push_back(mixer->mixerChannel(i)); }
+	return out;
+}
+
+//! An object that has knobs: a track, a mixer channel, or an effect in the
+//! chain of one of these. For an effect, track or channel is the owner of the chain.
+struct Owner
+{
+	Track* track = nullptr;
+	MixerChannel* channel = nullptr;
+	Effect* effect = nullptr;
+
+	explicit operator bool() const { return track || channel; }
+};
+
+//! The effect chain of a track or a mixer channel, or nullptr for a track with no effects
+EffectChain* effectChain(const Owner& owner)
+{
+	if (owner.channel) { return &owner.channel->m_fxChain; }
+	if (auto* track = dynamic_cast<InstrumentTrack*>(owner.track)) { return track->audioBusHandle()->effects(); }
+	if (auto* track = dynamic_cast<SampleTrack*>(owner.track)) { return track->audioBusHandle()->effects(); }
+	return nullptr;
+}
+
+//! Each shown track and each mixer channel that has an effect chain
+std::vector<Owner> chainOwners()
+{
+	auto out = std::vector<Owner>{};
+	for (const auto& tracks : {songTracks(), patternRows()})
+	{
+		for (auto* track : tracks)
+		{
+			if (effectChain(Owner{track})) { out.push_back(Owner{track}); }
+		}
+	}
+	for (auto* channel : mixerChannels()) { out.push_back(Owner{nullptr, channel}); }
+	return out;
+}
+
+//! The kind of an effect, or of the plugin that hosts it
+QString effectKind(const Plugin::Descriptor* descriptor)
+{
+	const auto name = QString(descriptor->name);
+	if (name == "ladspaeffect") { return "ladspa"; }
+	if (name == "lv2effect") { return "lv2"; }
+	if (name == "vsteffect") { return "vst"; }
+	return "built_in";
+}
+
+QString effectKind(const Effect* effect)
+{
+	// The project has this effect, but LMMS could not load its plugin
+	if (dynamic_cast<const DummyEffect*>(effect)) { return "missing"; }
+	return effectKind(effect->descriptor());
+}
+
 QString clipKind(const Clip* clip)
 {
 	if (dynamic_cast<const MidiClip*>(clip)) { return "midi"; }
@@ -356,7 +468,7 @@ QString clipKind(const Clip* clip)
 	return "other";
 }
 
-//! One level of the knob tree of a track. A node is a named model, a knob,
+//! One level of the knob tree of an owner. A node is a named model, a knob,
 //! or both. Objects with no display name add no level.
 struct KnobNode
 {
@@ -431,14 +543,82 @@ void finishKnobNodes(KnobNode& node)
 	}
 }
 
-KnobNode knobTree(Track* track)
+void addKnobNode(KnobNode& parent, const QString& name, AutomatableModel* knob)
+{
+	auto node = std::make_unique<KnobNode>();
+	node->name = name;
+	node->knob = knob;
+	parent.children.push_back(std::move(node));
+}
+
+//! Adds the knobs of a LADSPA effect. LMMS makes three knobs for each port, and
+//! only the one for the data type of the port works. A mono plugin runs two
+//! times: the knobs of the second copy go into the group "Right channel".
+void addLadspaKnobs(EffectControls* controls, KnobNode& parent)
+{
+	auto right = std::make_unique<KnobNode>();
+	right->name = "Right channel";
+	BoolModel* link = nullptr;
+	for (auto* child : controls->children())
+	{
+		// The switch that links all ports has no name
+		if (auto* boolean = qobject_cast<BoolModel*>(child)) { link = boolean; }
+		auto* control = qobject_cast<LadspaControl*>(child);
+		if (!control) { continue; }
+
+		const auto* port = control->port();
+		auto* knob = static_cast<AutomatableModel*>(control->knobModel());
+		if (port->data_type == BufferDataType::Toggled) { knob = control->toggledModel(); }
+		else if (port->data_type == BufferDataType::Time) { knob = control->tempoSyncKnobModel(); }
+		addKnobNode(port->proc == 0 ? parent : *right, knob->displayName(), knob);
+	}
+	if (right->children.empty()) { return; }
+	if (link) { addKnobNode(parent, "Link channels", link); }
+	parent.children.push_back(std::move(right));
+}
+
+void addEffectKnobs(Effect* effect, KnobNode& root)
+{
+	const auto kind = effectKind(effect);
+	// LMMS saves the original data of a missing effect, so a change of a knob is lost
+	if (kind == "missing") { return; }
+
+	// The first two knobs are "Effect enabled" and "Wet/Dry mix". Leave out "Decay":
+	// it is the time before the effect sleeps, and effects do not sleep by default.
+	const auto* decay = effect->autoQuitModel();
+	const auto* decayMeter = &decay->getCustomMeterModel();
+	for (auto* child : effect->children())
+	{
+		auto* knob = dynamic_cast<AutomatableModel*>(child);
+		if (knob && knob != decay) { addKnobNode(root, knob->displayName(), knob); }
+	}
+	if (kind == "ladspa")
+	{
+		if (auto* controls = effect->controls()) { addLadspaKnobs(controls, root); }
+	}
+	else if (kind == "built_in")
+	{
+		for (auto* child : effect->children())
+		{
+			if (child == decayMeter || dynamic_cast<AutomatableModel*>(child)) { continue; }
+			addKnobNodes(child, root);
+		}
+	}
+}
+
+KnobNode knobTree(const Owner& owner)
 {
 	auto root = KnobNode{};
-	addKnobNodes(track, root);
+	if (owner.effect) { addEffectKnobs(owner.effect, root); }
+	else
+	{
+		if (owner.track) { addKnobNodes(owner.track, root); }
+		if (auto* chain = effectChain(owner)) { addKnobNode(root, "Effects enabled", chain->enabledModel()); }
+	}
 
 	// The instrument is not a QObject child of its track, so add it as one level.
-	// Effect chains are not children either. Effects are not in Phase 1.
-	if (auto* instrumentTrack = dynamic_cast<InstrumentTrack*>(track))
+	// The effects are not in the tree of their track: each effect has its own.
+	if (auto* instrumentTrack = dynamic_cast<InstrumentTrack*>(owner.track); instrumentTrack && !owner.effect)
 	{
 		if (auto* instrument = instrumentTrack->instrument())
 		{
@@ -452,23 +632,47 @@ KnobNode knobTree(Track* track)
 	return root;
 }
 
-//! The track that holds a knob, or nullptr (for example for a clip knob or the tempo)
-Track* ownerTrack(QObject* object)
-{
-	for (auto* o = object->parent(); o; o = o->parent())
-	{
-		if (qobject_cast<Clip*>(o)) { return nullptr; }
-		if (auto* track = qobject_cast<Track*>(o)) { return track; }
-		if (auto* instrument = dynamic_cast<Instrument*>(o)) { return instrument->instrumentTrack(); }
-	}
-	return nullptr;
-}
-
 //! True for a track that the Song Editor or the Pattern Editor shows
 bool isShown(const Track* track)
 {
 	const auto tracks = siblingTracks(track);
 	return std::find(tracks.begin(), tracks.end(), track) != tracks.end();
+}
+
+//! The track or the mixer channel that has an effect in its chain, with the
+//! effect. Empty if no chain has it.
+Owner ownerOfEffect(Effect* effect)
+{
+	for (auto owner : chainOwners())
+	{
+		const auto& effects = effectChain(owner)->effects();
+		if (std::find(effects.begin(), effects.end(), effect) != effects.end())
+		{
+			owner.effect = effect;
+			return owner;
+		}
+	}
+	return {};
+}
+
+//! The shown object that holds a knob. Empty for other knobs, for example a clip
+//! knob or the tempo.
+Owner ownerOf(AutomatableModel* knob)
+{
+	const auto shown = [](Track* track) { return track && isShown(track) ? Owner{track} : Owner{}; };
+	for (auto* o = knob->parent(); o; o = o->parent())
+	{
+		if (qobject_cast<Clip*>(o)) { return {}; }
+		if (auto* track = qobject_cast<Track*>(o)) { return shown(track); }
+		if (auto* instrument = dynamic_cast<Instrument*>(o)) { return shown(instrument->instrumentTrack()); }
+		if (auto* effect = qobject_cast<Effect*>(o)) { return ownerOfEffect(effect); }
+	}
+	// The switch of an effect chain has no parent
+	for (const auto& owner : chainOwners())
+	{
+		if (effectChain(owner)->enabledModel() == knob) { return owner; }
+	}
+	return {};
 }
 
 // ---------------------------------------------------------------------------
@@ -502,12 +706,50 @@ public:
 		return QString("%1/clips/%2").arg(trackPath(clip->getTrack())).arg(index);
 	}
 
-	//! The segments are path segments, already quoted and with "#<n>" where needed
-	static QString knobPath(const QString& trackPath, const QStringList& segments)
+	//! The master is always mixer/0, also if its name is unique
+	QString channelPath(const MixerChannel* channel) const
 	{
-		auto path = trackPath + "/knobs";
+		const auto channels = mixerChannels();
+		const auto same = std::count_if(channels.begin(), channels.end(),
+			[&](const MixerChannel* c) { return c->m_name == channel->m_name; });
+		if (same == 1 && channel->index() != 0) { return "mixer/" + quote(channel->m_name); }
+		return QString("mixer/%1").arg(channel->index());
+	}
+
+	//! The path of a track, a mixer channel or an effect
+	QString path(const Owner& owner) const
+	{
+		const auto chainPath = owner.channel ? channelPath(owner.channel) : trackPath(owner.track);
+		if (!owner.effect) { return chainPath; }
+
+		const auto& effects = effectChain(owner)->effects();
+		const auto same = std::count_if(effects.begin(), effects.end(),
+			[&](const Effect* e) { return e->displayName() == owner.effect->displayName(); });
+		if (same == 1) { return chainPath + "/effects/" + quote(owner.effect->displayName()); }
+		const auto index = std::find(effects.begin(), effects.end(), owner.effect) - effects.begin();
+		return QString("%1/effects/%2").arg(chainPath).arg(index);
+	}
+
+	//! A mixer channel has no ID of its own. Its handle has the ID of its volume
+	//! knob, which stays the same after a rename and a move.
+	QString handle(const Owner& owner) const
+	{
+		if (owner.effect) { return handle("effect", owner.effect); }
+		if (owner.channel) { return handle("channel", &owner.channel->m_volumeModel); }
+		return handle("track", owner.track);
+	}
+
+	//! The segments are path segments, already quoted and with "#<n>" where needed
+	static QString knobPath(const QString& ownerPath, const QStringList& segments)
+	{
+		auto path = ownerPath + "/knobs";
 		for (const auto& segment : segments) { path += '/' + segment; }
 		return path;
+	}
+
+	QJsonObject ref(const Owner& owner) const
+	{
+		return {{"handle", handle(owner)}, {"path", path(owner)}};
 	}
 
 	QJsonObject ref(const Track* track) const
@@ -527,11 +769,15 @@ private:
 //! What an address param resolves to
 struct Target
 {
-	Track* track = nullptr;
+	//! The track, the mixer channel or the effect. For a clip or a knob, the object that holds it.
+	Owner owner;
 	Clip* clip = nullptr;
 	AutomatableModel* knob = nullptr;
 	//! For a knob path: the segments below "knobs" (empty for the whole tree)
 	std::optional<std::vector<Segment>> knobSegments;
+
+	//! True if the address is the owner itself, not a clip or a knob of it
+	bool isOwner() const { return !clip && !knob && !knobSegments; }
 };
 
 class Resolver
@@ -545,8 +791,7 @@ public:
 
 	Target resolve(const QString& param, const QString& address) const
 	{
-		if (address == "tracks" || address.startsWith("tracks/") || address == "pattern_editor"
-			|| address.startsWith("pattern_editor/"))
+		if (QStringList{"tracks", "pattern_editor", "mixer"}.contains(address.section('/', 0, 0)))
 		{
 			return resolvePath(param, address);
 		}
@@ -556,12 +801,12 @@ public:
 	Track* track(const QString& param, const QString& address) const
 	{
 		const auto target = resolve(param, address);
-		if (!target.track || target.clip || target.knobSegments)
+		if (!target.isOwner() || !target.owner.track || target.owner.effect)
 		{
 			raiseParam(param, QString("Param '%1' must address a track.").arg(param),
 				{{"reason", "wrong_object"}});
 		}
-		return target.track;
+		return target.owner.track;
 	}
 
 	Clip* clip(const QString& param, const QString& address) const
@@ -575,7 +820,39 @@ public:
 		return target.clip;
 	}
 
+	//! An effect, with the track or the mixer channel that has it in its chain
+	Owner effect(const QString& param, const QString& address) const
+	{
+		const auto target = resolve(param, address);
+		if (!target.isOwner() || !target.owner.effect)
+		{
+			raiseParam(param, QString("Param '%1' must address an effect.").arg(param),
+				{{"reason", "wrong_object"}});
+		}
+		return target.owner;
+	}
+
+	//! A track or a mixer channel that has an effect chain
+	Owner chainOwner(const QString& param, const QString& address) const
+	{
+		const auto target = resolve(param, address);
+		if (!target.isOwner() || target.owner.effect)
+		{
+			raiseParam(param, QString("Param '%1' must address a track or a mixer channel.").arg(param),
+				{{"reason", "wrong_object"}});
+		}
+		requireChain(param, target.owner);
+		return target.owner;
+	}
+
 private:
+	static void requireChain(const QString& param, const Owner& owner)
+	{
+		if (effectChain(owner)) { return; }
+		raiseParam(param, "This track has no effects. Instrument tracks, sample tracks and mixer channels have effects.",
+			{{"reason", "wrong_track_type"}, {"type", trackType(owner.track)}});
+	}
+
 	[[noreturn]] void stale(const QString& param, const QString& handle, const QString& reason,
 		const QString& message) const
 	{
@@ -600,7 +877,7 @@ private:
 		const auto parts = handle.split(':');
 		auto idOk = false;
 		const auto id = parts.size() == 3 ? parts[2].toUInt(&idOk) : 0u;
-		if (parts.size() != 3 || !idOk || !QStringList{"track", "clip", "knob"}.contains(parts[1]))
+		if (parts.size() != 3 || !idOk || !QStringList{"track", "clip", "knob", "effect", "channel"}.contains(parts[1]))
 		{
 			badAddress(param, handle);
 		}
@@ -616,88 +893,145 @@ private:
 		const auto& kind = parts[1];
 		if (kind == "track")
 		{
-			target.track = dynamic_cast<Track*>(object);
-			if (!target.track) { stale(param, handle, "wrong_kind", "This handle is not a track."); }
-			if (!isShown(target.track)) { stale(param, handle, "not_found", "This object no longer exists."); }
+			auto* track = dynamic_cast<Track*>(object);
+			if (!track) { stale(param, handle, "wrong_kind", "This handle is not a track."); }
+			if (isShown(track)) { target.owner.track = track; }
 		}
 		else if (kind == "clip")
 		{
 			target.clip = dynamic_cast<Clip*>(object);
 			if (!target.clip) { stale(param, handle, "wrong_kind", "This handle is not a clip."); }
-			target.track = target.clip->getTrack();
-			if (!target.track || !isShown(target.track))
+			auto* track = target.clip->getTrack();
+			if (track && isShown(track)) { target.owner.track = track; }
+		}
+		else if (kind == "effect")
+		{
+			auto* effect = dynamic_cast<Effect*>(object);
+			if (!effect) { stale(param, handle, "wrong_kind", "This handle is not an effect."); }
+			target.owner = ownerOfEffect(effect);
+		}
+		else if (kind == "channel")
+		{
+			for (auto* channel : mixerChannels())
 			{
-				stale(param, handle, "not_found", "This object no longer exists.");
+				if (&channel->m_volumeModel == object) { target.owner.channel = channel; }
 			}
+			if (!target.owner) { stale(param, handle, "wrong_kind", "This handle is not a mixer channel."); }
 		}
 		else
 		{
 			target.knob = dynamic_cast<AutomatableModel*>(object);
 			if (!target.knob) { stale(param, handle, "wrong_kind", "This handle is not a knob."); }
-			target.track = ownerTrack(target.knob);
-			if (!target.track || !isShown(target.track))
-			{
-				stale(param, handle, "not_found", "This object no longer exists.");
-			}
+			target.owner = ownerOf(target.knob);
 		}
+		if (!target.owner) { stale(param, handle, "not_found", "This object no longer exists."); }
 		return target;
 	}
 
-	Track* resolveTrackSegment(const QString& param, const std::vector<Track*>& tracks, const Segment& segment) const
+	//! An object that a segment can select
+	struct Candidate
 	{
-		if (isIndex(segment))
+		int index;
+		QString name;
+		QString handle;
+	};
+
+	//! Gives the place in candidates of the object that a segment selects by its
+	//! name or its index. The noun is for the error text.
+	std::size_t select(const QString& param, const Segment& segment, const QString& noun,
+		const std::vector<Candidate>& candidates) const
+	{
+		auto matches = std::vector<std::size_t>{};
+		auto isNumber = false;
+		const auto index = segment.text.toInt(&isNumber);
+		for (auto i = std::size_t{0}; i < candidates.size(); ++i)
 		{
-			const auto index = segment.index();
-			if (index >= 0 && index < static_cast<int>(tracks.size())) { return tracks[index]; }
+			const auto& candidate = candidates[i];
+			const auto match = segment.quoted ? candidate.name == segment.text : isNumber && candidate.index == index;
+			if (match) { matches.push_back(i); }
 		}
-		else if (segment.quoted)
+		if (matches.size() == 1) { return matches[0]; }
+		if (matches.size() > 1)
 		{
-			auto matches = std::vector<int>{};
-			for (auto i = std::size_t{0}; i < tracks.size(); ++i)
+			auto list = QJsonArray{};
+			for (const auto i : matches)
 			{
-				if (tracks[i]->name() == segment.text) { matches.push_back(static_cast<int>(i)); }
+				list.append(QJsonObject{{"index", candidates[i].index}, {"handle", candidates[i].handle}});
 			}
-			if (matches.size() == 1) { return tracks[matches[0]]; }
-			if (matches.size() > 1)
-			{
-				auto list = QJsonArray{};
-				for (const auto i : matches)
-				{
-					list.append(QJsonObject{{"index", i}, {"handle", m_addressing.handle("track", tracks[i])}});
-				}
-				raiseParam(param,
-					QString("More than one track is named %1. Use a handle or an index.").arg(segment.toString()),
-					{{"reason", "ambiguous_path"}, {"segment", segment.toString()}, {"matches", list}});
-			}
+			raiseParam(param,
+				QString("More than one %1 is named %2. Use a handle or an index.").arg(noun, segment.toString()),
+				{{"reason", "ambiguous_path"}, {"segment", segment.toString()}, {"matches", list}});
 		}
 		auto names = QStringList{};
-		for (const auto* track : tracks) { names << track->name(); }
+		for (const auto& candidate : candidates) { names << candidate.name; }
 		pathNotFound(param, segment.toString(), names);
+	}
+
+	Track* selectTrack(const QString& param, const std::vector<Track*>& tracks, const Segment& segment) const
+	{
+		auto candidates = std::vector<Candidate>{};
+		for (const auto* track : tracks)
+		{
+			candidates.push_back({static_cast<int>(candidates.size()), track->name(),
+				m_addressing.handle("track", track)});
+		}
+		return tracks[select(param, segment, "track", candidates)];
+	}
+
+	MixerChannel* selectChannel(const QString& param, const Segment& segment) const
+	{
+		const auto channels = mixerChannels();
+		auto candidates = std::vector<Candidate>{};
+		for (auto* channel : channels)
+		{
+			candidates.push_back({channel->index(), channel->m_name, m_addressing.handle(Owner{nullptr, channel})});
+		}
+		return channels[select(param, segment, "mixer channel", candidates)];
+	}
+
+	Effect* selectEffect(const QString& param, const EffectChain* chain, const Segment& segment) const
+	{
+		auto candidates = std::vector<Candidate>{};
+		for (const auto* effect : chain->effects())
+		{
+			candidates.push_back({static_cast<int>(candidates.size()), effect->displayName(),
+				m_addressing.handle("effect", effect)});
+		}
+		return chain->effects()[select(param, segment, "effect", candidates)];
 	}
 
 	Target resolvePath(const QString& param, const QString& path) const
 	{
 		auto segments = std::vector<Segment>{};
-		if (!splitPath(path, segments) || segments.size() < 2) { badAddress(param, path); }
+		if (!splitPath(path, segments)) { badAddress(param, path); }
 
-		if (!segments[1].quoted && !isIndex(segments[1])) { badAddress(param, path); }
-		// Only knob names take an occurrence suffix
-		for (auto i = std::size_t{0}; i < segments.size(); ++i)
-		{
-			const auto inKnobs = i >= 3 && !segments[2].quoted && segments[2].text == "knobs";
-			if (segments[i].occurrence && !inKnobs) { badAddress(param, path); }
-		}
+		// The segment of a track, a channel or an effect. Only knob names take an occurrence suffix.
+		const auto object = [&](std::size_t i) -> const Segment& {
+			if (i >= segments.size() || segments[i].occurrence || (!segments[i].quoted && !isIndex(segments[i])))
+			{
+				badAddress(param, path);
+			}
+			return segments[i];
+		};
+		const auto isSection = [&](std::size_t i, const QString& name) {
+			return !segments[i].quoted && segments[i].text == name;
+		};
 
 		auto target = Target{};
-		const auto tracks = segments[0].text == "pattern_editor" ? patternRows() : songTracks();
-		target.track = resolveTrackSegment(param, tracks, segments[1]);
-		if (segments.size() == 2) { return target; }
+		auto& owner = target.owner;
+		if (isSection(0, "mixer")) { owner.channel = selectChannel(param, object(1)); }
+		else
+		{
+			const auto tracks = isSection(0, "pattern_editor") ? patternRows() : songTracks();
+			owner.track = selectTrack(param, tracks, object(1));
+		}
+		auto next = std::size_t{2};
+		if (next == segments.size()) { return target; }
 
-		const auto& section = segments[2];
-		if (!section.quoted && section.text == "clips")
+		if (owner.track && isSection(next, "clips"))
 		{
 			if (segments.size() != 4 || !isIndex(segments[3])) { badAddress(param, path); }
-			const auto clips = timelineClips(target.track);
+			const auto clips = timelineClips(owner.track);
 			const auto index = segments[3].index();
 			if (index >= static_cast<int>(clips.size()))
 			{
@@ -708,10 +1042,17 @@ private:
 			target.clip = clips[index];
 			return target;
 		}
-		if (!section.quoted && section.text == "knobs")
+		if (isSection(next, "effects"))
+		{
+			requireChain(param, owner);
+			owner.effect = selectEffect(param, effectChain(owner), object(next + 1));
+			next += 2;
+			if (next == segments.size()) { return target; }
+		}
+		if (isSection(next, "knobs"))
 		{
 			auto knobSegments = std::vector<Segment>{};
-			for (auto i = std::size_t{3}; i < segments.size(); ++i)
+			for (auto i = next + 1; i < segments.size(); ++i)
 			{
 				if (!segments[i].quoted) { badAddress(param, path); }
 				knobSegments.push_back(segments[i]);
@@ -760,6 +1101,10 @@ QJsonObject trackEntry(const Addressing& addressing, Track* track, int index)
 		entry["pan"] = cleanFloat(st->panningModel()->value());
 		entry["mixer_channel"] = st->mixerChannelModel()->value();
 	}
+	if (const auto* chain = effectChain(Owner{track}))
+	{
+		entry["effect_count"] = static_cast<int>(chain->effects().size());
+	}
 	return entry;
 }
 
@@ -789,12 +1134,21 @@ QJsonObject clipEntry(const Addressing& addressing, Clip* clip, int index)
 	return entry;
 }
 
-QJsonObject knobEntry(const Addressing& addressing, AutomatableModel* knob, const QString& path)
+//! A knob, its name and its path, as list_params gives them
+struct KnobRef
 {
+	AutomatableModel* knob = nullptr;
+	QString name;
+	QString path;
+};
+
+QJsonObject knobEntry(const Addressing& addressing, const KnobRef& ref)
+{
+	auto* knob = ref.knob;
 	auto entry = QJsonObject{};
 	entry["handle"] = addressing.handle("knob", knob);
-	entry["path"] = path;
-	entry["name"] = knob->displayName();
+	entry["path"] = ref.path;
+	entry["name"] = ref.name;
 	if (auto* combo = dynamic_cast<ComboBoxModel*>(knob))
 	{
 		entry["type"] = "combo";
@@ -834,7 +1188,8 @@ QJsonObject knobEntry(const Addressing& addressing, AutomatableModel* knob, cons
 		entry["value"] = cleanFloat(knob->value<float>());
 		entry["default"] = cleanFloat(knob->initValue<float>());
 	}
-	entry["display"] = knob->displayValue(knob->value<float>());
+	// displayValue takes the linear value that automation clips store, not the value of the knob
+	entry["display"] = knob->displayValue(knob->inverseScaledValue(knob->value<float>()));
 	entry["log_scale"] = knob->isScaleLogarithmic();
 	entry["automated"] = knob->isAutomated();
 	entry["controlled"] = knob->controllerConnection() != nullptr;
@@ -845,7 +1200,7 @@ QJsonObject knobEntry(const Addressing& addressing, AutomatableModel* knob, cons
 //! A name that is repeated at its level needs the suffix "#<n>". Puts the
 //! segments of the path, as list_params gives them, in canonical.
 const KnobNode* walkKnobs(const KnobNode& tree, const std::vector<Segment>& segments, const Addressing& addressing,
-	const QString& trackPath, const QString& param, QStringList& canonical)
+	const QString& ownerPath, const QString& param, QStringList& canonical)
 {
 	const auto* node = &tree;
 	canonical.clear();
@@ -875,7 +1230,7 @@ const KnobNode* walkKnobs(const KnobNode& tree, const std::vector<Segment>& segm
 			{
 				auto entry = QJsonObject{
 					{"name", match->name},
-					{"path", Addressing::knobPath(trackPath, canonical + QStringList{match->segment()})},
+					{"path", Addressing::knobPath(ownerPath, canonical + QStringList{match->segment()})},
 					{"count", match->knobCount()},
 				};
 				if (match->knob) { entry["handle"] = addressing.handle("knob", match->knob); }
@@ -892,30 +1247,28 @@ const KnobNode* walkKnobs(const KnobNode& tree, const std::vector<Segment>& segm
 	return node;
 }
 
-//! The path of a knob, as list_params gives it. Empty if no shown track holds the knob.
-QString knobPathOf(const Addressing& addressing, AutomatableModel* knob)
+//! The name and the path of a knob, as list_params gives them. Empty if no
+//! shown object lists the knob.
+std::optional<KnobRef> findKnob(const Addressing& addressing, AutomatableModel* knob)
 {
-	auto* track = ownerTrack(knob);
-	if (!track || !isShown(track)) { return {}; }
+	const auto owner = ownerOf(knob);
+	if (!owner) { return std::nullopt; }
 	// The nodes in knobs point into tree. Keep tree until the loop ends.
-	const auto tree = knobTree(track);
+	const auto tree = knobTree(owner);
 	auto knobs = std::vector<std::pair<const KnobNode*, QStringList>>{};
 	tree.collectKnobs(knobs, {});
 	for (const auto& [node, segments] : knobs)
 	{
-		if (node->knob == knob) { return Addressing::knobPath(addressing.trackPath(track), segments); }
+		if (node->knob == knob)
+		{
+			return KnobRef{knob, node->name, Addressing::knobPath(addressing.path(owner), segments)};
+		}
 	}
-	return {};
+	return std::nullopt;
 }
 
-//! A knob and its path, as list_params gives it
-struct KnobRef
-{
-	AutomatableModel* knob = nullptr;
-	QString path;
-};
-
-//! Resolves a knob handle or a knob path. A track, a clip or a group of knobs is an error.
+//! Resolves a knob handle or a knob path. A track, a clip, an effect, a mixer
+//! channel or a group of knobs is an error.
 KnobRef resolveKnob(const Addressing& addressing, const Resolver& resolver, const QString& param,
 	const QString& address)
 {
@@ -924,14 +1277,17 @@ KnobRef resolveKnob(const Addressing& addressing, const Resolver& resolver, cons
 	{
 		raiseParam(param, QString("Param '%1' must address a knob.").arg(param), {{"reason", "wrong_object"}});
 	}
-	if (target.knob) { return {target.knob, knobPathOf(addressing, target.knob)}; }
+	if (target.knob)
+	{
+		return findKnob(addressing, target.knob).value_or(KnobRef{target.knob, target.knob->displayName(), {}});
+	}
 
-	const auto trackPath = addressing.trackPath(target.track);
+	const auto ownerPath = addressing.path(target.owner);
 	auto canonical = QStringList{};
-	const auto tree = knobTree(target.track);
-	const auto* node = walkKnobs(tree, *target.knobSegments, addressing, trackPath, param, canonical);
+	const auto tree = knobTree(target.owner);
+	const auto* node = walkKnobs(tree, *target.knobSegments, addressing, ownerPath, param, canonical);
 	if (!node->knob) { raiseParam(param, "This path is a group, not a knob.", {{"reason", "wrong_object"}}); }
-	return {node->knob, Addressing::knobPath(trackPath, canonical)};
+	return {node->knob, node->name, Addressing::knobPath(ownerPath, canonical)};
 }
 
 QString transportState(const Song* song)
@@ -1256,66 +1612,58 @@ QJsonObject listParams(const QJsonObject& raw, const Context& context)
 
 	if (target.clip)
 	{
-		raiseParam("target", "Param 'target' must address a track or knobs, not a clip.",
+		raiseParam("target", "Param 'target' must address a track, a mixer channel, an effect or knobs, not a clip.",
 			{{"reason", "wrong_object"}});
 	}
 
-	const auto trackPath = addressing.trackPath(target.track);
-	const auto tree = knobTree(target.track);
-	auto all = std::vector<std::pair<const KnobNode*, QStringList>>{};
-	tree.collectKnobs(all, {});
-
 	auto knobs = QJsonArray{};
-	auto targetRef = QJsonObject{};
-
 	if (target.knob)
 	{
 		// A knob handle lists that one knob
-		for (const auto& [node, segments] : all)
-		{
-			if (node->knob == target.knob)
-			{
-				knobs.append(knobEntry(addressing, node->knob, Addressing::knobPath(trackPath, segments)));
-			}
-		}
-		targetRef = {{"handle", address}, {"path", knobs.isEmpty() ? QString{} : knobs[0].toObject()["path"].toString()}};
+		const auto ref = findKnob(addressing, target.knob);
+		if (ref) { knobs.append(knobEntry(addressing, *ref)); }
+		const auto targetRef = QJsonObject{{"handle", address}, {"path", ref ? ref->path : QString{}}};
 		return {{"target", targetRef}, {"knobs", knobs}};
 	}
 
+	const auto ownerPath = addressing.path(target.owner);
+	const auto tree = knobTree(target.owner);
 	const auto segments = target.knobSegments.value_or(std::vector<Segment>{});
 	if (segments.empty())
 	{
-		// Summary mode: the knobs directly under the track, and the groups below it
+		// Summary mode: the knobs directly under the owner, and the groups below it
 		auto groups = QJsonArray{};
 		for (const auto& child : tree.children)
 		{
 			if (child->knob)
 			{
-				knobs.append(knobEntry(addressing, child->knob, Addressing::knobPath(trackPath, {child->segment()})));
+				knobs.append(knobEntry(addressing,
+					{child->knob, child->name, Addressing::knobPath(ownerPath, {child->segment()})}));
 			}
 			if (!child->children.empty())
 			{
 				groups.append(QJsonObject{
-					{"path", Addressing::knobPath(trackPath, {child->segment()})},
+					{"path", Addressing::knobPath(ownerPath, {child->segment()})},
 					{"name", child->name},
 					{"count", child->knobCount() - (child->knob ? 1 : 0)},
 				});
 			}
 		}
-		return {{"target", addressing.ref(target.track)}, {"knobs", knobs}, {"groups", groups}};
+		return {{"target", addressing.ref(target.owner)}, {"knobs", knobs}, {"groups", groups}};
 	}
 
 	// Sub-path: walk down one level for each segment
 	auto canonical = QStringList{};
-	const auto* node = walkKnobs(tree, segments, addressing, trackPath, "target", canonical);
+	const auto* node = walkKnobs(tree, segments, addressing, ownerPath, "target", canonical);
 
 	auto below = std::vector<std::pair<const KnobNode*, QStringList>>{};
 	node->collectKnobs(below, canonical);
 	for (const auto& [knobNode, knobSegments] : below)
 	{
-		knobs.append(knobEntry(addressing, knobNode->knob, Addressing::knobPath(trackPath, knobSegments)));
+		knobs.append(knobEntry(addressing,
+			{knobNode->knob, knobNode->name, Addressing::knobPath(ownerPath, knobSegments)}));
 	}
-	return {{"target", QJsonObject{{"path", Addressing::knobPath(trackPath, canonical)}}}, {"knobs", knobs}};
+	return {{"target", QJsonObject{{"path", Addressing::knobPath(ownerPath, canonical)}}}, {"knobs", knobs}};
 }
 
 // ---------------------------------------------------------------------------
@@ -1485,10 +1833,7 @@ QJsonObject editClip(const QJsonObject& raw, const Context& context)
 		if (mutes)
 		{
 			// The mute model takes its own checkpoint, which would be a second undo step
-			auto* journal = Engine::projectJournal();
-			const auto journalling = journal->isJournalling();
-			journal->setJournalling(false);
-			const auto restore = qScopeGuard([journal, journalling] { journal->setJournalling(journalling); });
+			const auto paused = pauseJournalling();
 			clip->setMuted(muted);
 			emit clip->dataChanged();
 		}
@@ -2040,12 +2385,329 @@ QJsonObject setParam(const QJsonObject& raw, const Context& context)
 {
 	const auto params = Params(raw, {"knob", "value"});
 	const auto addressing = Addressing{context.gen};
-	const auto [knob, path] = resolveKnob(addressing, Resolver{context.gen, addressing}, "knob", params.string("knob"));
-	const auto value = params.value("value");
+	const auto ref = resolveKnob(addressing, Resolver{context.gen, addressing}, "knob", params.string("knob"));
+	const auto value = knobValue(ref.knob, params.value("value"));
 
 	// setValue takes one checkpoint, and none if the value does not change
-	knob->setValue(knobValue(knob, value));
-	return knobEntry(addressing, knob, path);
+	const auto old = ref.knob->value<float>();
+	ref.knob->setValue(value);
+	if (ref.knob->value<float>() != old) { Engine::getSong()->setModified(); }
+	return knobEntry(addressing, ref);
+}
+
+// ---------------------------------------------------------------------------
+// Effects
+// ---------------------------------------------------------------------------
+
+//! An effect plugin that add_effect can load
+struct EffectPlugin
+{
+	//! The string that add_effect takes: the plugin name, or ladspa:<file>/<label>
+	QString name;
+	QString displayName;
+	//! Null for LADSPA. LMMS has one general text for all LADSPA effects.
+	QString description;
+	const Plugin::Descriptor* descriptor = nullptr;
+	//! Only for LADSPA: one LMMS plugin hosts all LADSPA effects
+	std::optional<EffectKey> key;
+};
+
+QString ladspaName(const EffectKey& key)
+{
+	// An old project can have the file name with its extension
+	auto file = key.attributes["file"];
+	for (const auto* extension : {".so", ".dll"})
+	{
+		if (file.endsWith(extension)) { file.chop(static_cast<int>(qstrlen(extension))); }
+	}
+	return QString("ladspa:%1/%2").arg(file, key.attributes["plugin"]);
+}
+
+//! The built-in effects and then the LADSPA effects, each sorted by display name.
+//! LV2 and VST effects are not in the list.
+std::vector<EffectPlugin> effectPlugins()
+{
+	auto builtIn = std::vector<EffectPlugin>{};
+	auto ladspa = std::vector<EffectPlugin>{};
+	for (const auto* d : getPluginFactory()->descriptors(Plugin::Type::Effect))
+	{
+		const auto kind = effectKind(d);
+		if (kind == "built_in" && !d->subPluginFeatures)
+		{
+			builtIn.push_back({d->name, d->displayName, d->description, d, std::nullopt});
+		}
+		else if (kind == "ladspa")
+		{
+			auto keys = EffectKeyList{};
+			d->subPluginFeatures->listSubPluginKeys(d, keys);
+			for (const auto& key : keys) { ladspa.push_back({ladspaName(key), key.displayName(), {}, d, key}); }
+		}
+	}
+	const auto byDisplayName = [](const EffectPlugin& a, const EffectPlugin& b) {
+		const auto order = a.displayName.compare(b.displayName, Qt::CaseInsensitive);
+		return order != 0 ? order < 0 : a.name < b.name;
+	};
+	std::sort(builtIn.begin(), builtIn.end(), byDisplayName);
+	std::sort(ladspa.begin(), ladspa.end(), byDisplayName);
+	builtIn.insert(builtIn.end(), ladspa.begin(), ladspa.end());
+	return builtIn;
+}
+
+//! Searches the effect plugins that add_effect can load. With no query, it
+//! gives the built-in effects only.
+QJsonObject findEffects(const QJsonObject& raw, const Context&)
+{
+	const auto params = Params(raw, {"query", "limit"});
+	const auto words = queryWords(params);
+	const auto limit = findLimit(params);
+
+	auto list = QJsonArray{};
+	auto total = 0;
+	auto ladspaCount = 0;
+	for (const auto& plugin : effectPlugins())
+	{
+		if (plugin.key) { ++ladspaCount; }
+		const auto matches = words.isEmpty() ? !plugin.key
+			: std::all_of(words.begin(), words.end(), [&plugin](const QString& word) {
+				return plugin.name.contains(word, Qt::CaseInsensitive)
+					|| plugin.displayName.contains(word, Qt::CaseInsensitive)
+					|| plugin.description.contains(word, Qt::CaseInsensitive);
+			});
+		if (!matches || ++total > limit) { continue; }
+		list.append(QJsonObject{
+			{"name", plugin.name},
+			{"display_name", plugin.displayName},
+			{"kind", plugin.key ? "ladspa" : "built_in"},
+			{"description", plugin.key ? QJsonValue{} : QJsonValue{plugin.description}},
+		});
+	}
+	return {{"effects", list}, {"total", total}, {"truncated", total > limit}, {"ladspa_count", ladspaCount}};
+}
+
+//! The pairs of adjacent letters and digits in a text, in lower case
+QSet<QString> letterPairs(const QString& text)
+{
+	auto letters = QString{};
+	for (const auto c : text.toLower())
+	{
+		if (c.isLetterOrNumber()) { letters += c; }
+	}
+	auto out = QSet<QString>{};
+	for (auto i = 0; i + 1 < letters.size(); ++i) { out.insert(letters.mid(i, 2)); }
+	return out;
+}
+
+//! The names of the effects that are most like a text, the best first
+QJsonArray closeEffects(const std::vector<EffectPlugin>& plugins, const QString& text)
+{
+	const auto withoutPrefix = [](const QString& name) { return name.startsWith("ladspa:") ? name.mid(7) : name; };
+	const auto wanted = letterPairs(withoutPrefix(text));
+	// How many of the letter pairs of the text are in the name, from 0 to 1
+	const auto score = [&](const QString& name) {
+		auto common = letterPairs(withoutPrefix(name));
+		common.intersect(wanted);
+		return static_cast<double>(common.size()) / wanted.size();
+	};
+
+	auto found = std::vector<std::pair<double, QString>>{};
+	for (const auto& plugin : plugins)
+	{
+		if (wanted.isEmpty()) { break; }
+		const auto best = std::max(score(plugin.name), score(plugin.displayName));
+		if (best >= 0.5) { found.emplace_back(best, plugin.name); }
+	}
+	std::stable_sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+
+	auto out = QJsonArray{};
+	for (auto i = std::size_t{0}; i < found.size() && i < 10; ++i) { out.append(found[i].second); }
+	return out;
+}
+
+//! True if a name is an LV2 or VST effect, or one of the plugins that host them
+bool isUnsupportedEffect(const QString& name)
+{
+	const auto same = [&name](const QString& other) { return name.compare(other, Qt::CaseInsensitive) == 0; };
+	for (const auto* d : getPluginFactory()->descriptors(Plugin::Type::Effect))
+	{
+		if (!d->subPluginFeatures || effectKind(d) == "ladspa") { continue; }
+		if (same(d->name) || same(d->displayName)) { return true; }
+		auto keys = EffectKeyList{};
+		d->subPluginFeatures->listSubPluginKeys(d, keys);
+		for (const auto& key : keys)
+		{
+			if (same(key.displayName())) { return true; }
+			for (const auto& attribute : key.attributes)
+			{
+				if (same(attribute)) { return true; }
+			}
+		}
+	}
+	return name.startsWith("lv2:", Qt::CaseInsensitive) || name.startsWith("vst:", Qt::CaseInsensitive);
+}
+
+//! Finds the plugin param of add_effect, or raises an error. A built-in effect
+//! takes its name or its display name, a LADSPA effect only its name.
+EffectPlugin effectPlugin(const QString& param, const QString& name)
+{
+	const auto plugins = effectPlugins();
+	for (const auto& plugin : plugins)
+	{
+		const auto found = plugin.key ? plugin.name == name
+			: plugin.name.compare(name, Qt::CaseInsensitive) == 0
+				|| plugin.displayName.compare(name, Qt::CaseInsensitive) == 0;
+		if (found) { return plugin; }
+	}
+	if (isUnsupportedEffect(name))
+	{
+		raiseParam(param, "The control socket cannot add LV2 and VST effects.", {{"reason", "unsupported_effect"}});
+	}
+	raiseParam(param, QString("There is no effect plugin named '%1'. Use find_effects.").arg(name),
+		{{"reason", "unknown_effect"}, {"matches", closeEffects(plugins, name)}});
+}
+
+//! Makes one instance of a LADSPA plugin and deletes it. LadspaEffect opens a
+//! message box for a plugin that fails one of these checks, also with no GUI.
+bool ladspaWorks(const EffectPlugin& plugin)
+{
+	auto* manager = Engine::getLADSPAManager();
+	for (const auto& effect : manager->getValidEffects())
+	{
+		if (ladspaName(ladspaKeyToSubPluginKey(plugin.descriptor, effect.first, effect.second)) != plugin.name)
+		{
+			continue;
+		}
+		const auto& key = effect.second;
+		const auto* descriptor = manager->getDescriptor(key);
+		if (!descriptor || !descriptor->instantiate || !descriptor->run || !descriptor->connect_port) { return false; }
+		auto* instance = manager->instantiate(key, Engine::audioEngine()->outputSampleRate());
+		if (!instance) { return false; }
+		manager->cleanup(key, instance);
+		return true;
+	}
+	return false;
+}
+
+//! One entry of list_effects
+QJsonObject effectEntry(const Addressing& addressing, const Owner& owner)
+{
+	const auto* effect = owner.effect;
+	const auto kind = effectKind(effect);
+	auto plugin = QJsonValue{};
+	if (kind == "built_in") { plugin = QString(effect->descriptor()->name); }
+	else if (kind == "ladspa") { plugin = ladspaName(effect->key()); }
+
+	auto entry = addressing.ref(owner);
+	entry["index"] = indexOf<Effect>(effectChain(owner)->effects(), effect);
+	entry["name"] = effect->displayName();
+	entry["plugin"] = plugin;
+	entry["kind"] = kind;
+	if (kind != "missing")
+	{
+		entry["enabled"] = effect->isEnabled();
+		entry["wet_dry"] = cleanFloat(effect->wetLevel());
+	}
+	return entry;
+}
+
+//! Lists the effects of one track or mixer channel, in the order in which they run
+QJsonObject listEffects(const QJsonObject& raw, const Context& context)
+{
+	const auto params = Params(raw, {"target"});
+	const auto addressing = Addressing{context.gen};
+	auto owner = Resolver(context.gen, addressing).chainOwner("target", params.string("target"));
+	const auto target = addressing.ref(owner);
+	auto* chain = effectChain(owner);
+
+	auto list = QJsonArray{};
+	for (auto* effect : chain->effects())
+	{
+		owner.effect = effect;
+		list.append(effectEntry(addressing, owner));
+	}
+	return {{"target", target}, {"enabled", chain->enabledModel()->value()}, {"effects", list}};
+}
+
+//! Adds an effect to a track or a mixer channel and turns the chain on, as the
+//! GUI does. One undo step on the chain.
+QJsonObject addEffect(const QJsonObject& raw, const Context& context)
+{
+	const auto params = Params(raw, {"target", "plugin", "position"});
+	const auto addressing = Addressing{context.gen};
+	auto owner = Resolver(context.gen, addressing).chainOwner("target", params.string("target"));
+	auto* chain = effectChain(owner);
+	const auto count = static_cast<int>(chain->effects().size());
+	const auto position = params.has("position") ? params.integerInRange("position", 0, count) : count;
+	const auto plugin = effectPlugin("plugin", params.string("plugin"));
+
+	// Load the plugin before the checkpoint, so that a failure leaves no undo step.
+	// The knobs of some effects take checkpoints during the load.
+	auto effect = std::unique_ptr<Effect>{};
+	if (!plugin.key || ladspaWorks(plugin))
+	{
+		const auto paused = pauseJournalling();
+		auto key = plugin.key;
+		Engine::getSong()->clearErrors();
+		effect.reset(Effect::instantiate(plugin.descriptor->name, chain, key ? &*key : nullptr));
+		if (effect && (!effect->isOkay() || effect->dontRun())) { effect.reset(); }
+	}
+	if (!effect)
+	{
+		Engine::getSong()->clearErrors();
+		raise(ControlError::NotAllowed, QString("The effect '%1' did not load.").arg(plugin.name),
+			{{"reason", "effect_load_failed"}, {"param", "plugin"}});
+	}
+
+	chain->addJournalCheckPoint();
+	{
+		const auto paused = pauseJournalling();
+		owner.effect = effect.release();
+		chain->insertEffect(owner.effect, position);
+	}
+	Engine::getSong()->setModified();
+	return effectEntry(addressing, owner);
+}
+
+//! Removes an effect. One undo step on the chain brings it back with its settings.
+QJsonObject removeEffect(const QJsonObject& raw, const Context& context)
+{
+	const auto params = Params(raw, {"effect"});
+	const auto addressing = Addressing{context.gen};
+	const auto owner = Resolver(context.gen, addressing).effect("effect", params.string("effect"));
+	auto* chain = effectChain(owner);
+
+	auto removed = addressing.ref(owner);
+	removed["name"] = owner.effect->displayName();
+
+	chain->addJournalCheckPoint();
+	{
+		const auto paused = pauseJournalling();
+		// The rack deletes the view of the effect in removeEffect. The audio thread
+		// reads the knobs of automation clips, so hold the guard for the deletion.
+		const auto guard = Engine::audioEngine()->requestChangesGuard();
+		chain->removeEffect(owner.effect);
+		delete owner.effect;
+	}
+	Engine::getSong()->setModified();
+	return {{"removed", removed}};
+}
+
+//! Moves an effect in its chain. One undo step, and none if the position is the same.
+QJsonObject moveEffect(const QJsonObject& raw, const Context& context)
+{
+	const auto params = Params(raw, {"effect", "position"});
+	const auto addressing = Addressing{context.gen};
+	const auto owner = Resolver(context.gen, addressing).effect("effect", params.string("effect"));
+	auto* chain = effectChain(owner);
+	const auto count = static_cast<int>(chain->effects().size());
+	const auto position = params.integerInRange("position", 0, count - 1);
+
+	if (position != indexOf<Effect>(chain->effects(), owner.effect))
+	{
+		chain->addJournalCheckPoint();
+		chain->moveEffect(owner.effect, position);
+		Engine::getSong()->setModified();
+	}
+	return effectEntry(addressing, owner);
 }
 
 // ---------------------------------------------------------------------------
@@ -2109,18 +2771,18 @@ QJsonObject clipRefWithSpan(const Addressing& addressing, const Clip* clip)
 	return ref;
 }
 
-//! The knobs that an automation clip controls. A knob that no shown track holds
-//! (for example the tempo) has no handle and no path.
+//! The knobs that an automation clip controls. A knob that list_params does not
+//! show (for example the tempo) has no handle and no path.
 QJsonArray automationTargets(const Addressing& addressing, const AutomationClip* clip)
 {
 	auto list = QJsonArray{};
 	for (const auto& object : clip->objects())
 	{
 		if (!object) { continue; }
-		const auto path = knobPathOf(addressing, object);
+		const auto ref = findKnob(addressing, object);
 		auto entry = QJsonObject{{"name", object->fullDisplayName()}};
-		entry["handle"] = path.isEmpty() ? QJsonValue{} : QJsonValue{addressing.handle("knob", object)};
-		entry["path"] = path.isEmpty() ? QJsonValue{} : QJsonValue{path};
+		entry["handle"] = ref ? QJsonValue{addressing.handle("knob", object)} : QJsonValue{};
+		entry["path"] = ref ? QJsonValue{ref->path} : QJsonValue{};
 		list.append(entry);
 	}
 	return list;
@@ -2689,6 +3351,8 @@ QJsonObject undo(const QJsonObject& raw, const Context&)
 	{
 		raise(ControlError::NotAllowed, "There is nothing to undo.", {{"reason", "nothing_to_undo"}});
 	}
+	// EffectChain::loadSettings changes the list of effects with no guard
+	const auto guard = Engine::audioEngine()->requestChangesGuard();
 	journal->undo();
 	relinkAutomation();
 	return {};
@@ -2702,6 +3366,7 @@ QJsonObject redo(const QJsonObject& raw, const Context&)
 	{
 		raise(ControlError::NotAllowed, "There is nothing to redo.", {{"reason", "nothing_to_redo"}});
 	}
+	const auto guard = Engine::audioEngine()->requestChangesGuard();
 	journal->redo();
 	relinkAutomation();
 	return {};
@@ -2819,10 +3484,7 @@ QJsonObject loadFile(const QJsonObject& raw, const Context& context)
 	song->clearErrors();
 	track->addJournalCheckPoint();
 	{
-		auto* journal = Engine::projectJournal();
-		const auto journalling = journal->isJournalling();
-		journal->setJournalling(false);
-		const auto restore = qScopeGuard([journal, journalling] { journal->setJournalling(journalling); });
+		const auto paused = pauseJournalling();
 
 		// Sf2 Player and GIG Player stop the audio with their own synth mutex during
 		// the load. ZynAddSubFX waits for its remote process, which can take long.
@@ -2855,27 +3517,6 @@ QJsonObject loadFile(const QJsonObject& raw, const Context& context)
 	auto result = trackEntry(addressing, track, trackIndex(track));
 	result["file"] = storesPath ? QJsonValue{stored} : QJsonValue{};
 	return result;
-}
-
-//! The limit param of find_files
-int findLimit(const Params& params)
-{
-	constexpr auto Default = 50;
-	constexpr auto Max = 500;
-	if (!params.has("limit")) { return Default; }
-	const auto value = params.value("limit");
-	if (!value.isDouble()) { raiseParam("limit", "Param 'limit' must be a number.", {{"reason", "bad_value"}}); }
-	const auto number = value.toDouble();
-	if (number != std::floor(number))
-	{
-		raiseParam("limit", "Param 'limit' must be a whole number.", {{"reason", "not_whole"}});
-	}
-	if (number < 1 || number > Max)
-	{
-		raiseParam("limit", QString("Param 'limit' must be from 1 to %1.").arg(Max),
-			{{"reason", "out_of_range"}, {"min", 1}, {"max", Max}});
-	}
-	return static_cast<int>(number);
 }
 
 //! The file extensions that find_files keeps, lower case and without dots
@@ -2932,9 +3573,7 @@ QSet<QString> findExtensions(const Params& params)
 QJsonObject findFiles(const QJsonObject& raw, const Context&)
 {
 	const auto params = Params(raw, {"query", "plugin", "extensions", "limit"});
-	const auto words = params.has("query")
-		? params.string("query").split(' ', Qt::SkipEmptyParts)
-		: QStringList{};
+	const auto words = queryWords(params);
 	const auto extensions = findExtensions(params);
 	const auto limit = findLimit(params);
 
@@ -3104,6 +3743,11 @@ const std::map<QString, Method>& methodTable()
 		{"remove_clip", removeClip},
 		{"set_notes", setNotes},
 		{"set_param", setParam},
+		{"find_effects", findEffects},
+		{"list_effects", listEffects},
+		{"add_effect", addEffect},
+		{"remove_effect", removeEffect},
+		{"move_effect", moveEffect},
 		{"add_automation_track", addAutomationTrack},
 		{"add_automation_clip", addAutomationClip},
 		{"get_automation", getAutomation},

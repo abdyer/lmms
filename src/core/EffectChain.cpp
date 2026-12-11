@@ -40,7 +40,7 @@ namespace lmms
 
 EffectChain::EffectChain( Model * _parent ) :
 	Model( _parent ),
-	SerializingObject(),
+	JournallingObject(),
 	m_enabledModel( false, nullptr, tr( "Effects enabled" ) )
 {
 }
@@ -63,7 +63,11 @@ void EffectChain::saveSettings( QDomDocument & _doc, QDomElement & _this )
 
 	for( Effect* effect : m_effects)
 	{
-		if (auto dummy = dynamic_cast<DummyEffect*>(effect)) { _this.appendChild(dummy->originalPluginData()); }
+		if (auto dummy = dynamic_cast<DummyEffect*>(effect))
+		{
+			// Append a copy: appendChild moves a node out of the document that has it
+			_this.appendChild(_doc.importNode(dummy->originalPluginData(), true));
+		}
 		else
 		{
 			QDomElement ef = effect->saveState( _doc, _this );
@@ -123,8 +127,17 @@ void EffectChain::loadSettings( const QDomElement & _this )
 
 void EffectChain::appendEffect( Effect * _effect )
 {
+	insertEffect(_effect, static_cast<int>(m_effects.size()));
+}
+
+
+
+
+void EffectChain::insertEffect(Effect* effect, int position)
+{
+	assert(position >= 0 && position <= static_cast<int>(m_effects.size()));
 	Engine::audioEngine()->requestChangeInModel();
-	m_effects.push_back(_effect);
+	m_effects.insert(m_effects.begin() + position, effect);
 	Engine::audioEngine()->doneChangeInModel();
 
 	m_enabledModel.setValue( true );
@@ -160,13 +173,32 @@ void EffectChain::removeEffect( Effect * _effect )
 
 
 
+void EffectChain::moveEffect(Effect* effect, int position)
+{
+	assert(position >= 0 && position < static_cast<int>(m_effects.size()));
+	const auto from = std::ranges::find(m_effects, effect);
+	const auto to = m_effects.begin() + position;
+	assert(from != m_effects.end());
+	if (from == to) { return; }
+
+	// The audio thread reads the list
+	Engine::audioEngine()->requestChangeInModel();
+	if (from < to) { std::rotate(from, from + 1, to + 1); }
+	else { std::rotate(to, from, from + 1); }
+	Engine::audioEngine()->doneChangeInModel();
+
+	emit dataChanged();
+}
+
+
+
+
 void EffectChain::moveDown( Effect * _effect )
 {
 	if (_effect != m_effects.back())
 	{
-		auto it = std::ranges::find(m_effects, _effect);
-		assert(it != m_effects.end());
-		std::swap(*std::next(it), *it);
+		const auto it = std::ranges::find(m_effects, _effect);
+		moveEffect(_effect, static_cast<int>(it - m_effects.begin()) + 1);
 	}
 }
 
@@ -177,9 +209,8 @@ void EffectChain::moveUp( Effect * _effect )
 {
 	if (_effect != m_effects.front())
 	{
-		auto it = std::ranges::find(m_effects, _effect);
-		assert(it != m_effects.end());
-		std::swap(*std::prev(it), *it);
+		const auto it = std::ranges::find(m_effects, _effect);
+		moveEffect(_effect, static_cast<int>(it - m_effects.begin()) - 1);
 	}
 }
 

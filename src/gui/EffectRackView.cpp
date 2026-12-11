@@ -105,26 +105,8 @@ void EffectRackView::clearViews()
 
 void EffectRackView::moveUp( EffectView* view )
 {
+	// The chain sends dataChanged, and update() then puts the views in the new order
 	fxChain()->moveUp( view->effect() );
-	if( view != m_effectViews.first() )
-	{
-		int i = 0;
-		for( QVector<EffectView *>::Iterator it = m_effectViews.begin(); 
-					it != m_effectViews.end(); it++, i++ )
-		{
-			if( *it == view )
-			{
-				break;
-			}
-		}
-
-		EffectView * temp = m_effectViews[ i - 1 ];
-
-		m_effectViews[i - 1] = view;
-		m_effectViews[i] = temp;
-
-		update();
-	}
 }
 
 
@@ -132,11 +114,7 @@ void EffectRackView::moveUp( EffectView* view )
 
 void EffectRackView::moveDown( EffectView* view )
 {
-	if( view != m_effectViews.last() )
-	{
-		// moving next effect up is the same
-		moveUp(*std::next(std::ranges::find(m_effectViews, view)));
-	}
+	fxChain()->moveDown(view->effect());
 }
 
 
@@ -221,11 +199,20 @@ void EffectRackView::update()
 		}
 		else
 		{
-			( *it )->move( EffectViewMargin, m_lastY );
-			m_lastY += ( *it )->height();
 			++nView;
 			++it;
 		}
+	}
+
+	// Put the views in the order of the chain
+	const auto& effects = fxChain()->m_effects;
+	std::ranges::sort(m_effectViews, {}, [&effects](EffectView* view) {
+		return std::ranges::find(effects, view->effect()) - effects.begin();
+	});
+	for (auto* view : m_effectViews)
+	{
+		view->move(EffectViewMargin, m_lastY);
+		m_lastY += view->height();
 	}
 
 	w->setFixedSize(EffectView::DEFAULT_WIDTH + 2 * EffectViewMargin, m_lastY);

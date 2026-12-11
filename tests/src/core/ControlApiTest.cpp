@@ -36,11 +36,16 @@
 #include "AutomationClip.h"
 #include "ConfigManager.h"
 #include "ControlApi.h"
+#include "DataFile.h"
+#include "DummyEffect.h"
+#include "Effect.h"
+#include "EffectChain.h"
 #include "Engine.h"
 #include "Instrument.h"
 #include "InstrumentTrack.h"
 #include "lmmsconfig.h"
 #include "MidiClip.h"
+#include "Mixer.h"
 #include "Note.h"
 #include "NotePlayHandle.h"
 #include "PathUtil.h"
@@ -176,6 +181,121 @@ private:
 		const auto reply = m_api->call("add_instrument_track", {{"plugin", plugin}});
 		if (!reply.ok) { return nullptr; }
 		return dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks().back());
+	}
+
+	//! A mono LADSPA effect of CMT with a delay time and a dry/wet knob
+	static QString echoName() { return "ladspa:cmt/delay_1s"; }
+
+	//! True if the built-in effects can load (see hasTripleOscillator)
+	bool hasEffects()
+	{
+		const auto reply = m_api->call("add_effect", {{"target", "mixer/0"}, {"plugin", "amplifier"}});
+		if (reply.ok) { ok("remove_effect", {{"effect", reply.result["handle"]}}); }
+		Engine::projectJournal()->clearJournal();
+#ifndef LMMS_BUILD_WIN32
+		[&] { QVERIFY2(reply.ok, "Amplifier did not load. Is LMMS_PLUGIN_DIR set?"); }();
+#endif
+		return reply.ok;
+	}
+
+	//! True if the LADSPA effect of CMT can load
+	bool hasEcho()
+	{
+#ifdef LMMS_TEST_CMT
+		if (!hasEffects()) { return false; }
+		const auto found = ok("find_effects", {{"query", echoName()}})["total"].toInt() == 1;
+		[&] { QVERIFY2(found, "CMT is built, but its effects are not in the list"); }();
+		return found;
+#else
+		return false;
+#endif
+	}
+
+	//! Adds an effect through the API and gives its entry
+	QJsonObject addEffect(const QString& target, const QString& plugin)
+	{
+		return ok("add_effect", {{"target", target}, {"plugin", plugin}});
+	}
+
+	//! The names of the effects of a chain, in chain order
+	QStringList effectNames(const QString& target)
+	{
+		auto names = QStringList{};
+		for (const auto& effect : ok("list_effects", {{"target", target}})["effects"].toArray())
+		{
+			names << effect.toObject()["name"].toString();
+		}
+		return names;
+	}
+
+	//! The knobs of a target and of its groups
+	QJsonArray allKnobs(const QString& target)
+	{
+		const auto summary = ok("list_params", {{"target", target}});
+		auto knobs = summary["knobs"].toArray();
+		for (const auto& group : summary["groups"].toArray())
+		{
+			const auto below = ok("list_params", {{"target", group.toObject()["path"]}})["knobs"].toArray();
+			for (const auto& knob : below) { knobs.append(knob); }
+		}
+		return knobs;
+	}
+
+	//! Makes a track "Bass" and a mixer channel "Drums". Gives their paths.
+	QStringList chainTargets()
+	{
+		addInstrumentTrack("Bass");
+		const auto index = Engine::mixer()->createChannel();
+		Engine::mixer()->mixerChannel(index)->m_name = "Drums";
+		Engine::projectJournal()->clearJournal();
+		return {"tracks/\"Bass\"", "mixer/\"Drums\""};
+	}
+
+	static EffectChain* chainOf(const QString& target)
+	{
+		if (target.startsWith("mixer")) { return &Engine::mixer()->mixerChannel(1)->m_fxChain; }
+		return dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks().front())->audioBusHandle()->effects();
+	}
+
+	//! Undoes every step and gives the number of steps
+	int undoAll()
+	{
+		auto steps = 0;
+		while (Engine::projectJournal()->canUndo()) { ok("undo"); ++steps; }
+		return steps;
+	}
+
+	//! Puts an effect whose plugin does not exist into a chain, as a project load does
+	static void addMissingEffect(EffectChain* chain)
+	{
+		auto doc = DataFile{DataFile::Type::JournalData};
+		chain->saveState(doc, doc.content());
+		auto state = doc.content().firstChildElement();
+		state.setAttribute("numofeffects", state.attribute("numofeffects").toInt() + 1);
+		auto effect = doc.createElement("effect");
+		effect.setAttribute("name", "no_such_plugin");
+		effect.setAttribute("secret", "keep me");
+		auto key = doc.createElement("key");
+		auto attribute = doc.createElement("attribute");
+		attribute.setAttribute("name", "plugin");
+		attribute.setAttribute("value", "gone");
+		key.appendChild(attribute);
+		effect.appendChild(key);
+		state.appendChild(effect);
+		const auto enabled = chain->enabledModel()->value();
+		chain->restoreState(state);
+		chain->enabledModel()->setValue(enabled);
+		Engine::projectJournal()->clearJournal();
+	}
+
+	//! The saved XML of an object
+	static QString savedXml(SerializingObject* object)
+	{
+		auto doc = QDomDocument{};
+		auto root = doc.createElement("root");
+		doc.appendChild(root);
+		object->saveState(doc, root);
+		return doc.toString();
 	}
 
 private slots:
@@ -3116,14 +3236,286 @@ private slots:
 		QCOMPARE(clip->objects().size(), std::size_t{1});
 	}
 
-	void methodsListAllThirtyOneMethods()
+	void findEffects()
+	{
+		if (!hasEffects()) { QSKIP("The effects cannot load in this test executable"); }
+		const auto builtIn = ok("find_effects");
+		for (const auto& entry : builtIn["effects"].toArray()) { QCOMPARE(entry.toObject()["kind"].toString(), QString("built_in")); }
+		QCOMPARE(ok("find_effects", {{"query", "AMPLIF"}})["effects"].toArray()[0].toObject()["name"].toString(),
+			QString("amplifier"));
+		const auto one = ok("find_effects", {{"limit", 1}});
+		QCOMPARE(one["effects"].toArray().size(), 1);
+		QVERIFY(one["truncated"].toBool());
+		QCOMPARE(one["total"], builtIn["total"]);
+		QCOMPARE(fail("find_effects", {{"limit", 0}}).data["reason"].toString(), QString("out_of_range"));
+	}
+
+	void effectEditsAreOneUndoStepEach()
+	{
+		if (!hasEffects()) { QSKIP("The effects cannot load in this test executable"); }
+		for (const auto& target : chainTargets())
+		{
+			auto* instrument = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks().front())->instrument();
+			const auto amp = addEffect(target, "Amplifier");
+			QCOMPARE(amp["path"].toString(), target + "/effects/\"Amplifier\"");
+			QCOMPARE(amp["index"].toInt(), 0);
+			ok("add_effect", {{"target", target}, {"plugin", "delay"}, {"position", 0}});
+			QCOMPARE(effectNames(target), (QStringList{"Delay", "Amplifier"}));
+			const auto moved = ok("move_effect", {{"effect", amp["handle"]}, {"position", 0}});
+			QCOMPARE(moved["handle"], amp["handle"]);
+			ok("move_effect", {{"effect", amp["handle"]}, {"position", 0}});
+			ok("remove_effect", {{"effect", amp["handle"]}});
+			QCOMPARE(fail("remove_effect", {{"effect", amp["handle"]}}).data["reason"].toString(), QString("not_found"));
+			ok("undo");
+			QCOMPARE(effectNames(target), (QStringList{"Amplifier", "Delay"}));
+			ok("redo");
+			QCOMPARE(effectNames(target), QStringList{"Delay"});
+			QCOMPARE(undoAll(), 4);
+			QVERIFY(effectNames(target).isEmpty());
+			QVERIFY(!chainOf(target)->enabledModel()->value());
+			QVERIFY(dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks().front())->instrument() == instrument);
+			Engine::projectJournal()->clearJournal();
+		}
+	}
+
+	void effectErrorsTakeNoCheckpoint()
+	{
+		if (!hasEffects()) { QSKIP("The effects cannot load in this test executable"); }
+		chainTargets();
+		Track::create(Track::Type::Automation, Engine::getSong())->setName("Auto");
+		const auto reason = [&](const QString& target, const QString& plugin, const QJsonValue& position) {
+			return fail("add_effect", {{"target", target}, {"plugin", plugin}, {"position", position}}).data["reason"].toString();
+		};
+		QCOMPARE(reason("mixer/1", "amplifier", 1), QString("out_of_range"));
+		QCOMPARE(reason("mixer/1", "amplifier", 0.5), QString("not_whole"));
+		QCOMPARE(reason("mixer/1", "amplifier", "0"), QString("bad_value"));
+		QCOMPARE(reason("mixer/1", "lv2effect", 0), QString("unsupported_effect"));
+		QCOMPARE(reason("tracks/\"Auto\"", "amplifier", 0), QString("wrong_track_type"));
+		QCOMPARE(reason("tracks/\"Bass\"/knobs/\"Volume\"", "amplifier", 0), QString("wrong_object"));
+		const auto unknown = fail("add_effect", {{"target", "mixer/1"}, {"plugin", "Amplifer"}});
+		QCOMPARE(unknown.data["reason"].toString(), QString("unknown_effect"));
+		QVERIFY(unknown.data["matches"].toArray().contains("amplifier"));
+		QCOMPARE(fail("remove_effect", {{"effect", "mixer/1/effects/0"}}).data["reason"].toString(), QString("path_not_found"));
+		QVERIFY(!Engine::projectJournal()->canUndo());
+	}
+
+	void effectKnobPathsResolve()
+	{
+		if (!hasEffects()) { QSKIP("The effects cannot load in this test executable"); }
+		for (const auto& target : chainTargets())
+		{
+			auto plugins = QStringList{"delay"};
+			if (hasEcho()) { plugins << echoName(); }
+			for (const auto& plugin : plugins)
+			{
+				const auto effect = addEffect(target, plugin);
+				const auto knobs = allKnobs(effect["path"].toString());
+				QCOMPARE(knobs[0].toObject()["name"].toString(), QString("Effect enabled"));
+				QCOMPARE(knobs[1].toObject()["name"].toString(), QString("Wet/Dry mix"));
+				QVERIFY(findByName(knobs, "Decay").isEmpty());
+				auto paths = QSet<QString>{};
+				for (const auto& item : knobs)
+				{
+					const auto knob = item.toObject();
+					paths.insert(knob["path"].toString());
+					for (const auto* key : {"path", "handle"})
+					{
+						const auto found = ok("list_params", {{"target", knob[key]}})["knobs"].toArray()[0].toObject();
+						QCOMPARE(found["handle"], knob["handle"]);
+						QCOMPARE(found["path"], knob["path"]);
+					}
+				}
+				QCOMPARE(static_cast<int>(paths.size()), static_cast<int>(knobs.size()));
+				const auto mono = plugin != "delay";
+				QCOMPARE(!findByName(knobs, "Link channels").isEmpty(), mono);
+				if (mono)
+				{
+					ok("set_param", {{"knob", findByName(knobs, "Link channels")["handle"]}, {"value", false}});
+					const auto unlinked = allKnobs(effect["path"].toString());
+					QCOMPARE(unlinked.size(), knobs.size());
+					for (auto i = 0; i < knobs.size(); ++i) { QCOMPARE(unlinked[i].toObject()["path"], knobs[i].toObject()["path"]); }
+				}
+			}
+			ok("set_param", {{"knob", target + "/knobs/\"Effects enabled\""}, {"value", false}});
+			QVERIFY(!ok("list_effects", {{"target", target}})["enabled"].toBool());
+		}
+	}
+
+	void automationOfEffectKnobSurvivesUndoAndRedo()
+	{
+		if (!hasEffects()) { QSKIP("The effects cannot load in this test executable"); }
+		chainTargets();
+		addEffect("mixer/1", "amplifier");
+		auto* clip = addAutomationClip(addAutomationTrack("Auto"), 0);
+		ok("set_automation_targets", {{"clip", "tracks/\"Auto\"/clips/0"},
+			{"add", QJsonArray{"mixer/1/effects/0/knobs/\"Wet/Dry mix\""}}});
+		for (const auto count : {0, 1, 0, 1})
+		{
+			ok(count ? "redo" : "undo");
+			QCOMPARE(static_cast<int>(clip->objects().size()), count);
+		}
+		// An undo of another edit must not drop the link
+		Engine::projectJournal()->clearJournal();
+		ok("remove_effect", {{"effect", "mixer/1/effects/0"}});
+		ok("set_tempo", {{"bpm", 77}});
+		ok("undo");
+		ok("undo");
+		QCOMPARE(clip->objects().size(), std::size_t{1});
+	}
+
+	void missingEffectKeepsItsData()
+	{
+		if (!hasEffects()) { QSKIP("The effects cannot load in this test executable"); }
+		for (const auto& target : chainTargets())
+		{
+			auto* chain = chainOf(target);
+			addMissingEffect(chain);
+			const auto entry = ok("list_effects", {{"target", target}})["effects"].toArray()[0].toObject();
+			QCOMPARE(entry["kind"].toString(), QString("missing"));
+			QVERIFY(entry["plugin"].isNull() && !entry.contains("enabled"));
+			QVERIFY(allKnobs(entry["path"].toString()).isEmpty());
+			ok("add_effect", {{"target", target}, {"plugin", "amplifier"}, {"position", 0}});
+			// A save after the checkpoint must not take the data out of the undo step
+			QVERIFY(savedXml(chain).contains("keep me"));
+			ok("undo");
+			QVERIFY(savedXml(chain).contains("keep me"));
+			ok("remove_effect", {{"effect", target + "/effects/0"}});
+			ok("undo");
+			QVERIFY(savedXml(chain).contains("keep me"));
+			Engine::projectJournal()->clearJournal();
+		}
+	}
+
+	void displayOfLogKnobIsItsValue()
+	{
+		if (!hasEffects()) { QSKIP("The effects cannot load in this test executable"); }
+		addEffect("mixer/0", "compressor");
+		for (const auto& item : allKnobs("mixer/0/effects/0"))
+		{
+			const auto knob = item.toObject();
+			if (knob["type"] != "float" || knob["name"] != "Threshold") { continue; }
+			const auto set = ok("set_param", {{"knob", knob["handle"]}, {"value", -8}});
+			QVERIFY(std::abs(set["display"].toString().toDouble() + 8) < 0.01);
+			return;
+		}
+		QFAIL("Compressor has no Threshold knob");
+	}
+
+	void effectAndChannelAddresses()
+	{
+		if (!hasEffects()) { QSKIP("The effects cannot load in this test executable"); }
+		chainTargets();
+		auto* mixer = Engine::mixer();
+		const auto other = mixer->createChannel();
+		mixer->mixerChannel(other)->m_name = "Other";
+		mixer->mixerChannel(0)->m_name = "Master";
+
+		// The master is always mixer/0. A unique name also resolves.
+		const auto master = ok("list_effects", {{"target", "mixer/\"Master\""}})["target"].toObject();
+		QCOMPARE(master["path"].toString(), QString("mixer/0"));
+		QVERIFY(master["handle"].toString().startsWith(m_api->gen() + ":channel:"));
+
+		// A channel handle stays correct after a rename, a move and a removal of another channel
+		const auto drums = ok("list_effects", {{"target", "mixer/1"}})["target"].toObject();
+		QCOMPARE(drums["path"].toString(), QString("mixer/\"Drums\""));
+		mixer->mixerChannel(1)->m_name = "Beats";
+		QCOMPARE(ok("list_effects", {{"target", drums["handle"]}})["target"].toObject()["path"].toString(),
+			QString("mixer/\"Beats\""));
+		mixer->moveChannelLeft(2);
+		QCOMPARE(ok("list_effects", {{"target", drums["handle"]}})["target"].toObject()["path"].toString(),
+			QString("mixer/\"Beats\""));
+		QCOMPARE(mixer->mixerChannel(2)->m_name, QString("Beats"));
+		mixer->deleteChannel(1);
+		QCOMPARE(mixer->mixerChannel(1)->m_name, QString("Beats"));
+		ok("list_effects", {{"target", drums["handle"]}});
+		const auto gone = QString("%1:channel:%2").arg(m_api->gen()).arg(Engine::mixer()->mixerChannel(0)->m_muteModel.id());
+		QCOMPARE(fail("list_effects", {{"target", gone}}).data["reason"].toString(), QString("wrong_kind"));
+
+		// Two effects with the same name use index paths, and the name is ambiguous
+		const auto first = addEffect("mixer/1", "amplifier");
+		const auto second = addEffect("mixer/1", "amplifier");
+		QCOMPARE(first["path"].toString(), QString("mixer/\"Beats\"/effects/\"Amplifier\""));
+		QCOMPARE(ok("list_effects", {{"target", "mixer/1"}})["effects"].toArray()[0].toObject()["path"].toString(),
+			QString("mixer/\"Beats\"/effects/0"));
+		QCOMPARE(second["path"].toString(), QString("mixer/\"Beats\"/effects/1"));
+		const auto error = fail("list_params", {{"target", "mixer/1/effects/\"Amplifier\""}});
+		QCOMPARE(error.data["reason"].toString(), QString("ambiguous_path"));
+		QCOMPARE(error.data["matches"].toArray()[1].toObject()["handle"], second["handle"]);
+
+		// An effect handle stays correct after a move, and is not a track
+		ok("move_effect", {{"effect", second["handle"]}, {"position", 0}});
+		QCOMPARE(ok("list_params", {{"target", second["handle"]}})["target"].toObject()["path"].toString(),
+			QString("mixer/\"Beats\"/effects/0"));
+		QCOMPARE(fail("list_tracks", {{"track", second["handle"]}}).data["reason"].toString(), QString("wrong_object"));
+		QCOMPARE(fail("move_effect", {{"effect", "mixer/1"}, {"position", 0}}).data["reason"].toString(),
+			QString("wrong_object"));
+		const auto wrongKind = QString("%1:effect:%2").arg(m_api->gen()).arg(Engine::getSong()->tracks().front()->id());
+		QCOMPARE(fail("remove_effect", {{"effect", wrongKind}}).data["reason"].toString(), QString("wrong_kind"));
+		for (const auto position : {-1, 2})
+		{
+			QCOMPARE(fail("move_effect", {{"effect", second["handle"]}, {"position", position}}).data["reason"]
+				.toString(), QString("out_of_range"));
+		}
+		ok("move_effect", {{"effect", second["handle"]}, {"position", 1}});
+
+		// An undo of a chain step makes the effects again, so their handles are stale
+		ok("undo");
+		QCOMPARE(fail("list_params", {{"target", second["handle"]}}).data["reason"].toString(), QString("not_found"));
+	}
+
+	void effectsOnSampleTracksAndPatternRows()
+	{
+		if (!hasEffects()) { QSKIP("The effects cannot load in this test executable"); }
+		Track::create(Track::Type::Sample, Engine::getSong())->setName("Loop");
+		addEffect("tracks/\"Loop\"", "amplifier");
+		QCOMPARE(ok("list_tracks")["tracks"].toArray()[0].toObject()["effect_count"].toInt(), 1);
+
+		ok("add_instrument_track", {{"plugin", "tripleoscillator"}, {"name", "Kick"}, {"container", "pattern_editor"}});
+		const auto effect = addEffect("pattern_editor/\"Kick\"", "delay");
+		QCOMPARE(effect["path"].toString(), QString("pattern_editor/\"Kick\"/effects/\"Delay\""));
+		const auto knobs = allKnobs(effect["path"].toString());
+		// Delay has three tempo-sync knobs. The pair of "Decay" is left out.
+		auto paths = QStringList{};
+		for (const auto& knob : knobs) { paths << knob.toObject()["path"].toString(); }
+		QVERIFY(paths.contains(effect["path"].toString() + "/knobs/\"Numerator\"#2"));
+		QVERIFY(!paths.contains(effect["path"].toString() + "/knobs/\"Numerator\"#3"));
+
+		// A pattern track has no effects
+		Track::create(Track::Type::Pattern, Engine::getSong())->setName("Beat");
+		const auto error = fail("list_effects", {{"target", "tracks/\"Beat\""}});
+		QCOMPARE(error.data["reason"].toString(), QString("wrong_track_type"));
+		QCOMPARE(error.data["type"].toString(), QString("pattern"));
+	}
+
+	void savedProjectHasNoJournalDataOfTheChain()
+	{
+		if (!hasEffects()) { QSKIP("The effects cannot load in this test executable"); }
+		chainTargets();
+		addEffect("tracks/\"Bass\"", "amplifier");
+		addEffect("mixer/1", "amplifier");
+		auto dir = QTemporaryDir{};
+		const auto file = dir.filePath("song.mmp");
+		ok("save_project", {{"path", file}});
+		auto project = QFile{file};
+		QVERIFY(project.open(QIODevice::ReadOnly));
+		auto doc = QDomDocument{};
+		QVERIFY(doc.setContent(&project));
+		const auto chains = doc.elementsByTagName("fxchain");
+		QCOMPARE(chains.size(), 3);
+		for (auto i = 0; i < chains.size(); ++i)
+		{
+			QVERIFY(chains.item(i).toElement().firstChildElement("journallingObject").isNull());
+		}
+	}
+
+	void methodsListAllThirtySixMethods()
 	{
 		const auto methods = ControlApi::methods();
-		QCOMPARE(methods.size(), 31);
+		QCOMPARE(methods.size(), 36);
 		for (const auto* name : {"set_tempo", "transport", "set_loop", "undo", "redo", "save_project", "load_file",
 			"find_files", "add_pattern_track", "add_pattern_clip", "list_patterns", "set_steps",
 			"add_automation_track", "add_automation_clip", "get_automation", "set_automation",
-			"set_automation_targets"})
+			"set_automation_targets", "find_effects", "list_effects", "add_effect", "remove_effect", "move_effect"})
 		{
 			QVERIFY2(methods.contains(name), name);
 		}

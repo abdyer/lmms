@@ -1017,6 +1017,8 @@ void AutomationClip::resolveAllIDs()
 				if( a )
 				{
 					// A clip that undo restored keeps its links, so addObject must look for duplicates
+					// Keep the IDs that have no object: a later undo can make the object again
+					auto unresolved = decltype(a->m_idsToResolve){};
 					for (const auto& id : a->m_idsToResolve)
 					{
 						JournallingObject* o = Engine::projectJournal()->journallingObject(id);
@@ -1042,10 +1044,11 @@ void AutomationClip::resolveAllIDs()
 								{
 									a->addObject( dynamic_cast<AutomatableModel *>( o ) );
 								}
+								else { unresolved.push_back(id); }
 							}
 						}
 					}
-					a->m_idsToResolve.clear();
+					a->m_idsToResolve = unresolved;
 					a->dataChanged();
 				}
 			}
