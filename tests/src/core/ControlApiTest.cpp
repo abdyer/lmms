@@ -67,6 +67,8 @@ class ControlApiTest : public QObject
 	Q_OBJECT
 private:
 	ControlApi* m_api = nullptr;
+	//! The home folder of the test. See initTestCase().
+	QTemporaryDir m_home;
 
 	//! Calls a method that must succeed and gives its result
 	QJsonObject ok(const QString& method, const QJsonObject& params = {})
@@ -382,8 +384,20 @@ private:
 private slots:
 	void initTestCase()
 	{
+		// Give LMMS a home folder of its own, before the first use of ConfigManager.
+		// The working folder of the user can be in ~/Documents, where macOS stops a
+		// new binary with a privacy prompt in the plugin search. LMMS uses
+		// "~/lmms/" as the working folder if "~/lmms/projects/" exists. Also,
+		// ConfigManager writes "~/.lmmsrc.xml" when Engine::destroy() deletes it.
+		QVERIFY(m_home.isValid());
+		QVERIFY(QDir(m_home.path()).mkpath("lmms/projects"));
+		qputenv("HOME", m_home.path().toLocal8Bit());
+
 		// Turn MIDI auto-assign off, so that the settings of the user do not change the tests
 		ConfigManager::inst()->setValue("midi", "midiautoassign", "none");
+		QVERIFY2(ConfigManager::inst()->workingDir().startsWith(QDir(m_home.path()).canonicalPath())
+			|| ConfigManager::inst()->workingDir().startsWith(m_home.path()),
+			qPrintable("The working folder is not in the test home: " + ConfigManager::inst()->workingDir()));
 		// The note handles must exist before a live MIDI note arrives, as in main.cpp
 		NotePlayHandleManager::init();
 		Engine::init(true);
