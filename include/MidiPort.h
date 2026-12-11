@@ -199,6 +199,7 @@ private:
 	void connectReadablePort( const QString& port, bool connect );
 	void clearAutomaticAssignment();
 	void endHeldNotes();
+	void setSongModified();
 
 	MidiClient* m_midiClient;
 	MidiEventProcessor* m_midiEventProcessor;
@@ -224,6 +225,7 @@ private:
 	bool m_isAutomaticallyAssigned = false;
 	QString m_automaticPort; //!< Empty with a raw driver: then the switch is the connection
 	bool m_automaticIsChosen = false; //!< The user also chose what automatic assignment gives
+	bool m_isChangingAutomatically = false; //!< Such a change does not modify the song
 
 
 	friend class gui::ControllerConnectionDialog;

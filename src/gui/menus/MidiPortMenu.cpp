@@ -82,13 +82,24 @@ void MidiPortMenu::updateMenu()
 	auto mp = castModel<MidiPort>();
 	const MidiPort::Map & map = ( m_mode == MidiPort::Mode::Input ) ?
 				mp->readablePorts() : mp->writablePorts();
-	clear();
-	for( MidiPort::Map::ConstIterator it = map.begin();
-							it != map.end(); ++it )
+	QStringList names;
+	for( const QAction * a : actions() )
 	{
-		QAction * a = addAction( it.key() );
-		a->setCheckable( true );
-		a->setChecked( it.value() );
+		names << a->text();
+	}
+	// A click in the menu comes here too, and other receivers of triggered() then
+	// still use the item. So keep the items if the devices are the same.
+	if( names != map.keys() )
+	{
+		clear();
+		for( const auto& name : map.keys() )
+		{
+			addAction( name )->setCheckable( true );
+		}
+	}
+	for( QAction * a : actions() )
+	{
+		a->setChecked( map.value( a->text() ) );
 	}
 }
 

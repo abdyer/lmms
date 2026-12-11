@@ -577,6 +577,108 @@ private slots:
 		m_midi->receive(InA, noteOn(60));
 		delete chosen;
 	}
+
+	void eachConnectionChangeUpdatesTheMenus()
+	{
+		auto* track = addTrack("T");
+		auto* port = track->midiPort();
+		port->setReadable(true);
+		port->setWritable(true);
+		auto inputs = QSignalSpy(port, &MidiPort::readablePortsChanged);
+		auto outputs = QSignalSpy(port, &MidiPort::writablePortsChanged);
+		port->subscribeReadablePort(InA, true);
+		QCOMPARE(inputs.count(), 1);
+		port->subscribeReadablePort(InA, true); // no change
+		QCOMPARE(inputs.count(), 1);
+		port->subscribeReadablePort(InA, false);
+		QCOMPARE(inputs.count(), 2);
+		QCOMPARE(outputs.count(), 0);
+		port->subscribeWritablePort(OutA, true);
+		port->subscribeWritablePort(OutA, true); // no change
+		QCOMPARE(outputs.count(), 1);
+		port->subscribeWritablePort(OutA, false);
+		QCOMPARE(outputs.count(), 2);
+		QCOMPARE(inputs.count(), 2);
+
+		// A focus change
+		setAutomaticDevice(InA);
+		auto* other = addTrack("U");
+		inputs.clear();
+		track->autoAssignMidiDevice(true);
+		QCOMPARE(inputs.count(), 1);
+		other->autoAssignMidiDevice(true);
+		QCOMPARE(inputs.count(), 2);
+	}
+
+	void signalComesAfterTheChange()
+	{
+		auto* port = addTrack("T")->midiPort();
+		auto seen = QStringList{};
+		auto context = QObject{}; // ends the connection, also after a failed check
+		connect(port, &MidiPort::readablePortsChanged, &context, [&] { seen = port->readablePorts().keys(true); });
+		port->subscribeReadablePort(InA, true);
+		QCOMPARE(seen, QStringList{InA});
+		port->subscribeReadablePort(InA, false);
+		QVERIFY(seen.isEmpty());
+	}
+
+	void changeOfAChoiceMarksTheSongAsModified()
+	{
+		QTemporaryDir dir;
+		const auto save = [&] {
+			[&] { QVERIFY(Engine::getSong()->guiSaveProjectAs(dir.filePath("p.mmp"))); }();
+			[&] { QVERIFY(!Engine::getSong()->isModified()); }();
+		};
+		auto* port = addTrack("T")->midiPort();
+		port->setReadable(true);
+		port->setWritable(true);
+
+		save();
+		port->subscribeReadablePort(InA, false); // no change
+		port->subscribeWritablePort(OutA, false);
+		QVERIFY(!Engine::getSong()->isModified());
+		for (const bool subscribe : {true, false})
+		{
+			port->subscribeReadablePort(InA, subscribe);
+			QVERIFY(Engine::getSong()->isModified());
+			save();
+			port->subscribeWritablePort(OutA, subscribe);
+			QVERIFY(Engine::getSong()->isModified());
+			save();
+		}
+	}
+
+	void automaticAssignmentDoesNotMarkTheSongAsModified_data()
+	{
+		QTest::addColumn<bool>("raw");
+		QTest::newRow("device list") << false;
+		QTest::newRow("raw driver") << true;
+	}
+
+	void automaticAssignmentDoesNotMarkTheSongAsModified()
+	{
+		QFETCH(bool, raw);
+		if (raw) { useRawDriver(); }
+		QTemporaryDir dir;
+		auto* track = addTrack("T");
+		auto* other = addTrack("U");
+		setAutomaticDevice(InA);
+		QVERIFY(Engine::getSong()->guiSaveProjectAs(dir.filePath("p.mmp")));
+		QVERIFY(!Engine::getSong()->isModified());
+
+		track->autoAssignMidiDevice(true); // also turns on "Receive MIDI-events"
+		QVERIFY(track->midiPort()->isReadable());
+		other->autoAssignMidiDevice(true);
+		QVERIFY(!Engine::getSong()->isModified());
+		if (raw) { return; }
+
+		// The saved state stays the same also when the menu removes the automatic device
+		other->midiPort()->subscribeReadablePort(InA, false);
+		QVERIFY(!Engine::getSong()->isModified());
+		track->autoAssignMidiDevice(true);
+		track->midiPort()->chooseReadablePort(InA, true);
+		QVERIFY(Engine::getSong()->isModified());
+	}
 };
 
 QTEST_GUILESS_MAIN(MidiPortTest)
