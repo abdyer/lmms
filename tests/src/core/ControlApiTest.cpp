@@ -901,6 +901,7 @@ private slots:
 		Track::create(Track::Type::Automation, Engine::getSong());
 
 		auto total = 0;
+		auto switches = QStringList{};
 		for (const auto& entry : ok("list_tracks")["tracks"].toArray())
 		{
 			const auto trackPath = entry.toObject()["path"].toString();
@@ -933,10 +934,19 @@ private slots:
 				const auto resolved = reply.result["knobs"][0].toObject();
 				QVERIFY2(resolved["handle"] == knob["handle"], qPrintable("Path resolves to another knob: " + path));
 				QCOMPARE(resolved["path"].toString(), path);
+				const auto name = knob["name"].toString();
+				if (name.contains("wavetable enabled") || name == "Arpeggio enabled") { switches << name; }
 			}
 			total += seen.size();
 		}
 		qInfo() << "Checked" << total << "knob paths";
+		// The switches that had no parent before. Each instrument track has an
+		// arpeggio switch.
+		QVERIFY(switches.contains("Arpeggio enabled"));
+		for (const auto* name : {"Osc 1 wavetable enabled", "Osc 2 wavetable enabled", "Osc 3 wavetable enabled"})
+		{
+			if (!skipped.contains("tripleoscillator")) { QCOMPARE(switches.count(name), 1); }
+		}
 	}
 
 	void listParamsOfClip()
@@ -3825,6 +3835,106 @@ private slots:
 		QVERIFY(!findByName(knobs, "Ratio").contains("unit"));
 		QVERIFY(findByName(knobs, "Ratio")["description"].toString().contains(":1"));
 		QCOMPARE(findByName(knobs, "Stereo Link")["options"].toArray().size(), 5);
+	}
+
+	void setParamTurnsTheArpeggioOn()
+	{
+		auto* track = addInstrumentTrack("Bass");
+		Engine::projectJournal()->clearJournal();
+		const auto path = QString("tracks/\"Bass\"/knobs/\"Arpeggio\"/\"Arpeggio enabled\"");
+		const auto knob = ok("set_param", {{"knob", path}, {"value", true}});
+		QCOMPARE(knob["name"].toString(), QString("Arpeggio enabled"));
+		QCOMPARE(knob["path"].toString(), path);
+		QVERIFY(track->isArpeggioEnabled());
+
+		ok("undo");
+		QVERIFY(!track->isArpeggioEnabled());
+		ok("redo");
+		QVERIFY(track->isArpeggioEnabled());
+
+		const auto groups = ok("list_params", {{"target", "tracks/\"Bass\""}})["groups"].toArray();
+		const auto description = findByName(groups, "Arpeggio")["description"].toString();
+		QVERIFY(description.contains("\"Arpeggio enabled\""));
+		QVERIFY(!description.contains("GUI"));
+	}
+
+	void automationTakesTheArpeggioSwitch()
+	{
+		addInstrumentTrack("Bass");
+		addAutomationClip(addAutomationTrack("Auto"), 0);
+		const auto path = QString("tracks/\"Bass\"/knobs/\"Arpeggio\"/\"Arpeggio enabled\"");
+		const auto result = ok("set_automation_targets", {{"clip", "tracks/1/clips/0"}, {"add", QJsonArray{path}}});
+		const auto target = result["targets"][0].toObject();
+		QVERIFY(target["handle"].isString());
+		QCOMPARE(target["path"].toString(), path);
+		const auto targets = ok("get_automation", {{"clip", "tracks/1/clips/0"}})["targets"].toArray();
+		QCOMPARE(targets[0]["path"].toString(), path);
+	}
+
+	void eachWavetableSwitchChangesItsOwnOscillator()
+	{
+		auto* track = addInstrumentTrack("Bass");
+		if (!hasTripleOscillator(track)) { QSKIP("TripleOscillator cannot load in this test executable"); }
+
+		// The wavetable switch of each oscillator, found by the volume knob next to it
+		auto switches = std::map<int, BoolModel*>{};
+		for (auto* model : track->instrument()->findChildren<BoolModel*>())
+		{
+			if (!model->displayName().isEmpty()) { continue; }
+			for (auto* sibling : model->parent()->findChildren<AutomatableModel*>(Qt::FindDirectChildrenOnly))
+			{
+				const auto match = QRegularExpression("^Osc (\\d) volume$").match(sibling->displayName());
+				if (match.hasMatch()) { switches[match.captured(1).toInt()] = model; }
+			}
+		}
+		QCOMPARE(switches.size(), std::size_t{3});
+
+		const auto knobs = allKnobs("tracks/\"Bass\"");
+		for (auto n = 1; n <= 3; ++n)
+		{
+			const auto path = QString("tracks/\"Bass\"/knobs/\"TripleOscillator\"/\"Osc %1 wavetable enabled\"").arg(n);
+			const auto listed = ok("list_params", {{"target", path}})["knobs"][0].toObject();
+			QCOMPARE(listed["path"].toString(), path);
+			QVERIFY(listed["description"].toString().contains("aliasing"));
+
+			const auto knob = ok("set_param", {{"knob", path}, {"value", false}});
+			QCOMPARE(knob["value"].toBool(), false);
+			for (const auto& [m, model] : switches)
+			{
+				QVERIFY2(model->value() == (m != n), qPrintable(QString("Osc %1 after %2").arg(m).arg(path)));
+			}
+			ok("set_param", {{"knob", path}, {"value", true}});
+		}
+	}
+
+	void savedSwitchValuesLoadAgain()
+	{
+		auto* track = addInstrumentTrack("Bass");
+		if (!hasTripleOscillator(track)) { QSKIP("TripleOscillator cannot load in this test executable"); }
+		ok("set_param", {{"knob", "tracks/\"Bass\"/knobs/\"Arpeggio\"/\"Arpeggio enabled\""}, {"value", true}});
+		ok("set_param", {{"knob", "tracks/\"Bass\"/knobs/\"TripleOscillator\"/\"Osc 2 wavetable enabled\""},
+			{"value", false}});
+
+		// The XML is the same as before the switches had a parent
+		const auto xml = savedXml(track);
+		QVERIFY(xml.contains("arp-enabled=\"1\""));
+		QVERIFY(xml.contains("useWaveTable1=\"1\""));
+		QVERIFY(xml.contains("useWaveTable2=\"0\""));
+		QVERIFY(xml.contains("useWaveTable3=\"1\""));
+
+		auto doc = QDomDocument{};
+		doc.setContent(xml);
+		auto* copy = addInstrumentTrack("Copy");
+		copy->restoreState(doc.documentElement().firstChildElement());
+		QVERIFY(copy->isArpeggioEnabled());
+		const auto copyPath = ok("list_tracks")["tracks"][1]["path"].toString();
+		const auto oscillator = copyPath + "/knobs/\"TripleOscillator\"/\"Osc %1 wavetable enabled\"";
+		auto values = QList<bool>{};
+		for (auto n = 1; n <= 3; ++n)
+		{
+			values << ok("list_params", {{"target", oscillator.arg(n)}})["knobs"][0]["value"].toBool();
+		}
+		QCOMPARE(values, (QList<bool>{true, false, true}));
 	}
 
 	void methodsListAllThirtySixMethods()

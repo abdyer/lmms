@@ -72,6 +72,10 @@ struct ControlKnobTableEntry
 	int nameless = -1;
 	//! For a knob with no name: the name in the socket. "%1" is the position + 1.
 	const char* socketName = nullptr;
+	//! For a knob with no name: "%1" in the socket name is the position + 1 of
+	//! the parent among the models of the same class with the same parent, for
+	//! example the number of an oscillator
+	bool parentNumber = false;
 	const char* unit = nullptr;
 	const char* description = nullptr;
 	//! The names of the values from the minimum

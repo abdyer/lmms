@@ -25,6 +25,7 @@
 #include "ControlKnobTable.h"
 
 #include <algorithm>
+#include <cstring>
 
 #include <QCoreApplication>
 #include <QHash>
@@ -96,6 +97,7 @@ std::vector<Entry> makeTable()
 		{.parent = "InstrumentSoundShaping", .socketName = "Filter enabled"},
 		{.text = "Cutoff frequency", .unit = "Hz"},
 		{.parent = "InstrumentFunctionNoteStacking", .socketName = "Chords enabled"},
+		{.parent = "InstrumentFunctionArpeggio", .socketName = "Arpeggio enabled"},
 		{.text = "Chord range", .unit = "octaves"},
 		{.text = "Arpeggio range", .unit = "octaves"},
 		{.text = "Note repeats", .unit = "times"},
@@ -193,6 +195,10 @@ std::vector<Entry> makeTable()
 		{.plugin = "tripleoscillator", .text = "Osc %1 stereo phase-detuning", .unit = "degrees"},
 		{.plugin = "tripleoscillator", .text = "Osc %1 wave shape",
 			.options = {"sine", "triangle", "saw", "square", "moog saw", "exponential", "noise", "user"}},
+		{.plugin = "tripleoscillator", .parent = "OscillatorObject", .socketName = "Osc %1 wavetable enabled",
+			.parentNumber = true,
+			.description = "On, the oscillator uses band-limited wavetables. Off gives a harsher sound with "
+				"aliasing."},
 		// There is no oscillator 4, so "Modulation type 3" does nothing
 		{.plugin = "tripleoscillator", .text = "Modulation type %1", .variants = {"3"}, .unused = true},
 		{.plugin = "tripleoscillator", .text = "Modulation type %1",
@@ -497,6 +503,20 @@ int namelessIndex(const AutomatableModel* knob)
 	return index;
 }
 
+//! The position of the parent of a knob among the models of the same class
+//! with the same parent
+int parentIndex(const AutomatableModel* knob)
+{
+	const auto* parent = knob->parent();
+	auto index = 0;
+	for (const auto* sibling : parent->parent()->children())
+	{
+		if (sibling == parent) { return index; }
+		if (std::strcmp(sibling->metaObject()->className(), parent->metaObject()->className()) == 0) { ++index; }
+	}
+	return index;
+}
+
 const Entry* findEntry(const AutomatableModel* knob, const KnobOwner& owner)
 {
 	const auto* parent = knob->parent();
@@ -620,7 +640,11 @@ ControlKnobData controlKnobData(const AutomatableModel* knob)
 		if (entry->socketName)
 		{
 			data.socketName = QString(entry->socketName);
-			if (data.socketName.contains("%1")) { data.socketName = data.socketName.arg(namelessIndex(knob) + 1); }
+			if (data.socketName.contains("%1"))
+			{
+				const auto number = entry->parentNumber ? parentIndex(knob) : namelessIndex(knob);
+				data.socketName = data.socketName.arg(number + 1);
+			}
 		}
 		data.unit = entry->unit;
 		data.description = entry->description;
@@ -658,8 +682,7 @@ QString controlGroupDescription(const Model* group)
 	}
 	if (dynamic_cast<const InstrumentFunctionArpeggio*>(group))
 	{
-		return "The arpeggio is off by default, and only the GUI can turn it on. These knobs do nothing while it "
-			"is off.";
+		return "These knobs do nothing while \"Arpeggio enabled\" is off. The arpeggio is off by default.";
 	}
 	if (dynamic_cast<const InstrumentFunctionNoteStacking*>(group))
 	{
