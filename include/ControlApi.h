@@ -97,11 +97,31 @@ public:
 	//! sets it. Without it, only the track itself is deleted.
 	void setTrackViewRemover(std::function<void(Track*)> remover) { m_trackViewRemover = std::move(remover); }
 
+	//! The functions that change the mixer through the mixer window, so that the
+	//! window shows each change. The GUI sets them. Without them, the methods
+	//! change the Mixer directly.
+	struct MixerViewHooks
+	{
+		//! Adds a channel at the end and gives its number
+		std::function<int()> addChannel;
+		//! Removes a channel that is not the master
+		std::function<void(int)> removeChannel;
+		//! Moves a channel one place to the left
+		std::function<void(int)> moveChannelLeft;
+		//! Shows the names and the sends of all channels again
+		std::function<void()> refresh;
+	};
+
+	//! Sets the mixer window hooks. With the hooks set, the mixer window also
+	//! connects the solo knobs to Mixer::toggledSolo(), so the methods do not call it.
+	void setMixerViewHooks(MixerViewHooks hooks) { m_mixerViewHooks = std::move(hooks); }
+
 private:
 	void newGen();
 
 	QString m_gen;
 	std::function<void(Track*)> m_trackViewRemover;
+	MixerViewHooks m_mixerViewHooks;
 };
 
 } // namespace lmms

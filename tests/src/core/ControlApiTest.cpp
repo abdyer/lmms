@@ -3937,14 +3937,499 @@ private slots:
 		QCOMPARE(values, (QList<bool>{true, false, true}));
 	}
 
-	void methodsListAllThirtySixMethods()
+	void listMixerChannels()
+	{
+		auto* mixer = Engine::mixer();
+		mixer->mixerChannel(0)->m_name = "Master";
+		const auto drums = mixer->createChannel();
+		mixer->mixerChannel(drums)->m_name = "Drums";
+		mixer->mixerChannel(drums)->m_volumeModel.setValue(0.5f);
+		mixer->mixerChannel(drums)->m_muteModel.setValue(true);
+		auto* kick = addInstrumentTrack("Kick");
+		kick->mixerChannelModel()->setValue(drums);
+		Track::create(Track::Type::Sample, Engine::getSong())->setName("Loop");
+		Engine::projectJournal()->clearJournal();
+
+		const auto channels = ok("list_mixer_channels")["channels"].toArray();
+		QCOMPARE(channels.size(), 2);
+		const auto master = channels[0].toObject();
+		QCOMPARE(master["path"].toString(), QString("mixer/0"));
+		QCOMPARE(master["index"].toInt(), 0);
+		QCOMPARE(master["name"].toString(), QString("Master"));
+		QVERIFY(master["sends"].toArray().isEmpty());
+		// The sample track "Loop" is on the master
+		QCOMPARE(master["tracks"].toArray().size(), 1);
+		QCOMPARE(master["tracks"].toArray()[0].toObject()["path"].toString(), QString("tracks/\"Loop\""));
+
+		const auto entry = channels[1].toObject();
+		QCOMPARE(entry["handle"].toString(),
+			QString("%1:channel:%2").arg(m_api->gen()).arg(mixer->mixerChannel(drums)->m_volumeModel.id()));
+		QCOMPARE(entry["path"].toString(), QString("mixer/\"Drums\""));
+		QCOMPARE(entry["index"].toInt(), 1);
+		QCOMPARE(entry["volume"].toDouble(), 0.5);
+		QVERIFY(entry["muted"].toBool());
+		QVERIFY(!entry["solo"].toBool());
+		QVERIFY(!entry["effects_enabled"].toBool());
+		QCOMPARE(entry["effect_count"].toInt(), 0);
+		const auto send = entry["sends"].toArray()[0].toObject();
+		QCOMPARE(send["path"].toString(), QString("mixer/\"Drums\"/sends/0"));
+		QCOMPARE(send["to"].toString(), QString("mixer/0"));
+		QCOMPARE(send["to_index"].toInt(), 0);
+		QCOMPARE(send["amount"].toDouble(), 1.0);
+		QCOMPARE(send["handle"].toString(), QString("%1:knob:%2").arg(m_api->gen())
+			.arg(mixer->channelSendModel(drums, 0)->id()));
+		QCOMPARE(entry["tracks"].toArray().size(), 1);
+		QCOMPARE(entry["tracks"].toArray()[0].toObject()["path"].toString(), QString("tracks/\"Kick\""));
+
+		// One channel, by path or by handle
+		for (const auto& address : {QJsonValue{"mixer/1"}, entry["handle"]})
+		{
+			const auto one = ok("list_mixer_channels", {{"channel", address}})["channels"].toArray();
+			QCOMPARE(one.size(), 1);
+			QCOMPARE(one[0].toObject()["path"].toString(), QString("mixer/\"Drums\""));
+		}
+		QCOMPARE(fail("list_mixer_channels", {{"channel", "tracks/\"Kick\""}}).data["reason"].toString(),
+			QString("wrong_object"));
+		QCOMPARE(fail("list_mixer_channels", {{"channel", "mixer/7"}}).data["reason"].toString(),
+			QString("path_not_found"));
+	}
+
+	//! Makes channels "Drums" (1) and "Reverb" (2). Drums sends to Reverb at 0.4 and to the master.
+	void drumsAndReverb()
+	{
+		auto* mixer = Engine::mixer();
+		mixer->mixerChannel(mixer->createChannel())->m_name = "Drums";
+		mixer->mixerChannel(mixer->createChannel())->m_name = "Reverb";
+		mixer->createChannelSend(1, 2, 0.4f);
+		Engine::projectJournal()->clearJournal();
+	}
+
+	void channelKnobsAndSends()
+	{
+		drumsAndReverb();
+		auto* mixer = Engine::mixer();
+		const auto summary = ok("list_params", {{"target", "mixer/\"Drums\""}});
+		auto paths = QStringList{};
+		auto names = QStringList{};
+		for (const auto& knob : summary["knobs"].toArray())
+		{
+			paths << knob.toObject()["path"].toString();
+			names << knob.toObject()["name"].toString();
+		}
+		QCOMPARE(paths, (QStringList{"mixer/\"Drums\"/knobs/\"Volume\"", "mixer/\"Drums\"/knobs/\"Mute\"",
+			"mixer/\"Drums\"/knobs/\"Solo\"", "mixer/\"Drums\"/knobs/\"Effects enabled\"",
+			"mixer/\"Drums\"/sends/0", "mixer/\"Drums\"/sends/\"Reverb\""}));
+		QCOMPARE(names.mid(4), (QStringList{"Send to Master", "Send to Reverb"}));
+		QVERIFY(summary["groups"].toArray().isEmpty());
+
+		// Each knob resolves by its path and by its handle to the same entry
+		for (const auto& item : summary["knobs"].toArray())
+		{
+			const auto knob = item.toObject();
+			for (const auto* key : {"path", "handle"})
+			{
+				const auto found = ok("list_params", {{"target", knob[key]}})["knobs"].toArray()[0].toObject();
+				QCOMPARE(found["handle"], knob["handle"]);
+				QCOMPARE(found["path"], knob["path"]);
+			}
+		}
+
+		// A send takes the name or the number of the receiving channel
+		ok("set_param", {{"knob", "mixer/1/sends/2"}, {"value", 0.25}});
+		QCOMPARE(mixer->channelSendModel(1, 2)->value(), 0.25f);
+		ok("set_param", {{"knob", "mixer/\"Drums\"/knobs/\"Volume\""}, {"value", 1.5}});
+		QCOMPARE(mixer->mixerChannel(1)->m_volumeModel.value(), 1.5f);
+		ok("set_param", {{"knob", "mixer/1/knobs/\"Mute\""}, {"value", true}});
+		QVERIFY(mixer->mixerChannel(1)->m_muteModel.value());
+		// Each knob edit is one undo step
+		ok("undo");
+		ok("undo");
+		ok("undo");
+		QCOMPARE(mixer->channelSendModel(1, 2)->value(), 0.4f);
+		QVERIFY(!Engine::projectJournal()->canUndo());
+
+		// The fixed names stay correct after a rename
+		mixer->mixerChannel(1)->m_name = "Beats";
+		QCOMPARE(ok("list_params", {{"target", paths[0].replace("Drums", "Beats")}})["knobs"].toArray()[0]
+			.toObject()["name"].toString(), QString("Volume"));
+
+		const auto reason = [&](const QString& address) {
+			return fail("list_params", {{"target", address}}).data["reason"].toString();
+		};
+		QCOMPARE(reason("mixer/0/sends/1"), QString("path_not_found"));
+		QCOMPARE(reason("mixer/2/sends/\"Master\"#1"), QString("bad_address"));
+		QCOMPARE(reason("mixer/2/sends"), QString("bad_address"));
+		QCOMPARE(reason("mixer/1/sends/0/knobs"), QString("bad_address"));
+		QCOMPARE(fail("set_param", {{"knob", "mixer/1"}, {"value", 1}}).data["reason"].toString(),
+			QString("wrong_object"));
+	}
+
+	//! The paths in changed_channels, and the muted value of each
+	static QMap<QString, bool> changedMutes(const QJsonObject& result)
+	{
+		auto out = QMap<QString, bool>{};
+		for (const auto& item : result["changed_channels"].toArray())
+		{
+			out[item.toObject()["path"].toString()] = item.toObject()["muted"].toBool();
+		}
+		return out;
+	}
+
+	void soloGivesChangedChannels()
+	{
+		drumsAndReverb();
+		auto* mixer = Engine::mixer();
+		mixer->mixerChannel(mixer->createChannel())->m_name = "Bass";
+		Engine::projectJournal()->clearJournal();
+		const auto muted = [mixer](int index) { return mixer->mixerChannel(index)->m_muteModel.value(); };
+
+		// Drums sends to Reverb, so Reverb stays on
+		const auto drums = ok("set_param", {{"knob", "mixer/\"Drums\"/knobs/\"Solo\""}, {"value", true}});
+		QCOMPARE(changedMutes(drums), (QMap<QString, bool>{{"mixer/\"Bass\"", true}}));
+		QVERIFY(!muted(1) && !muted(2) && muted(3));
+		QCOMPARE(drums["changed_channels"].toArray()[0].toObject()["solo"].toBool(), false);
+
+		// A change of solo turns the old solo off
+		const auto bass = ok("set_param", {{"knob", "mixer/3/knobs/\"Solo\""}, {"value", true}});
+		// The solo channel itself is not in the list
+		QCOMPARE(changedMutes(bass), (QMap<QString, bool>{{"mixer/\"Drums\"", true}, {"mixer/\"Reverb\"", true}}));
+		QVERIFY(!mixer->mixerChannel(1)->m_soloModel.value());
+
+		// Solo off unmutes the others. The same value changes nothing.
+		const auto off = ok("set_param", {{"knob", "mixer/3/knobs/\"Solo\""}, {"value", false}});
+		QCOMPARE(changedMutes(off), (QMap<QString, bool>{{"mixer/\"Drums\"", false}, {"mixer/\"Reverb\"", false}}));
+		QVERIFY(ok("set_param", {{"knob", "mixer/3/knobs/\"Solo\""}, {"value", false}})["changed_channels"]
+			.toArray().isEmpty());
+		// Other knobs have no changed_channels
+		QVERIFY(!ok("set_param", {{"knob", "mixer/3/knobs/\"Mute\""}, {"value", false}}).contains("changed_channels"));
+
+		// Each solo edit is one undo step, and undo and redo also set the mutes
+		QCOMPARE(undoAll(), 3);
+		QVERIFY(!muted(1) && !muted(2) && !muted(3));
+		// The change of solo from Drums to Bass has no clean undo (a known limit), so start again
+		Engine::projectJournal()->clearJournal();
+		ok("set_param", {{"knob", "mixer/1/knobs/\"Solo\""}, {"value", true}});
+		ok("undo");
+		QVERIFY(!muted(3));
+		ok("redo");
+		QVERIFY(mixer->mixerChannel(1)->m_soloModel.value());
+		QVERIFY(!muted(1) && !muted(2) && muted(3));
+		ok("undo");
+		QVERIFY(!muted(3));
+	}
+
+	void addAndRenameMixerChannel()
+	{
+		QTemporaryDir dir;
+		ok("save_project", {{"path", dir.filePath("song.mmp")}});
+		QVERIFY(!Engine::getSong()->isModified());
+		const auto added = ok("add_mixer_channel");
+		QCOMPARE(added["index"].toInt(), 1);
+		QCOMPARE(added["name"].toString(), QString("Channel 1"));
+		QCOMPARE(added["path"].toString(), QString("mixer/\"Channel 1\""));
+		QCOMPARE(added["sends"].toArray().size(), 1);
+		QCOMPARE(added["sends"].toArray()[0].toObject()["to_index"].toInt(), 0);
+		QCOMPARE(added["sends"].toArray()[0].toObject()["amount"].toDouble(), 1.0);
+		QVERIFY(Engine::getSong()->isModified());
+
+		const auto named = ok("add_mixer_channel", {{"name", "Drums"}});
+		QCOMPARE(named["path"].toString(), QString("mixer/\"Drums\""));
+		QCOMPARE(Engine::mixer()->numChannels(), 3);
+
+		// A repeated name is allowed. Then the paths use the numbers.
+		const auto renamed = ok("rename_mixer_channel", {{"channel", added["handle"]}, {"name", "Drums"}});
+		QCOMPARE(renamed["old_name"].toString(), QString("Channel 1"));
+		QCOMPARE(renamed["name"].toString(), QString("Drums"));
+		QCOMPARE(renamed["path"].toString(), QString("mixer/1"));
+		QCOMPARE(fail("list_mixer_channels", {{"channel", "mixer/\"Drums\""}}).data["reason"].toString(),
+			QString("ambiguous_path"));
+
+		// The master can be renamed, and stays mixer/0
+		const auto master = ok("rename_mixer_channel", {{"channel", "mixer/0"}, {"name", "Main"}});
+		QCOMPARE(master["path"].toString(), QString("mixer/0"));
+		QCOMPARE(Engine::mixer()->mixerChannel(0)->m_name, QString("Main"));
+
+		for (const auto& name : {QJsonValue{""}, QJsonValue{"  "}})
+		{
+			QCOMPARE(fail("rename_mixer_channel", {{"channel", "mixer/1"}, {"name", name}}).data["reason"].toString(),
+				QString("bad_value"));
+			QCOMPARE(fail("add_mixer_channel", {{"name", name}}).data["reason"].toString(), QString("bad_value"));
+		}
+		QCOMPARE(fail("rename_mixer_channel", {{"channel", "tracks/0"}, {"name", "X"}}).data["reason"].toString(),
+			QString("path_not_found"));
+
+		// Channel edits cannot be undone and leave no undo steps
+		QVERIFY(!Engine::projectJournal()->canUndo());
+
+		// While a channel is solo, a new channel is muted, as in LMMS
+		ok("set_param", {{"knob", "mixer/2/knobs/\"Solo\""}, {"value", true}});
+		QVERIFY(ok("add_mixer_channel")["muted"].toBool());
+	}
+
+	//! The paths of the channels in mixer order
+	QStringList channelPaths()
+	{
+		auto out = QStringList{};
+		for (const auto& item : ok("list_mixer_channels")["channels"].toArray())
+		{
+			out << item.toObject()["path"].toString();
+		}
+		return out;
+	}
+
+	//! Makes the channels Drums, Reverb and Bass, a track "Kick" on Drums, and an
+	//! automation clip that controls the "Mixer channel" knob of Kick. Gives the clip.
+	AutomationClip* channelsWithTrackAndAutomation()
+	{
+		drumsAndReverb();
+		Engine::mixer()->mixerChannel(Engine::mixer()->createChannel())->m_name = "Bass";
+		auto* kick = addInstrumentTrack("Kick");
+		kick->mixerChannelModel()->setValue(1);
+		auto* clip = addAutomationClip(addAutomationTrack("Auto"), 0);
+		clip->addObject(kick->mixerChannelModel());
+		Engine::projectJournal()->clearJournal();
+		return clip;
+	}
+
+	void moveMixerChannel()
+	{
+		auto* clip = channelsWithTrackAndAutomation();
+		auto* kick = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks().front());
+		const auto drums = ok("list_mixer_channels", {{"channel", "mixer/1"}})["channels"].toArray()[0].toObject();
+
+		// To the last place. The track follows its channel, and the automation is reported.
+		const auto moved = ok("move_mixer_channel", {{"channel", "mixer/\"Drums\""}, {"position", 3}});
+		QCOMPARE(moved["index"].toInt(), 3);
+		QCOMPARE(moved["handle"], drums["handle"]);
+		QCOMPARE(channelPaths(), (QStringList{"mixer/0", "mixer/\"Reverb\"", "mixer/\"Bass\"", "mixer/\"Drums\""}));
+		QCOMPARE(kick->mixerChannelModel()->value(), 3);
+		const auto check = moved["automation_to_check"].toArray();
+		QCOMPARE(check.size(), 1);
+		QCOMPARE(check[0].toObject()["handle"].toString(), QString("%1:clip:%2").arg(m_api->gen()).arg(clip->id()));
+		QCOMPARE(check[0].toObject()["path"].toString(), QString("tracks/\"Auto\"/clips/0"));
+		// The send of Drums to Reverb stays
+		QCOMPARE(Engine::mixer()->channelSendModel(3, 1)->value(), 0.4f);
+
+		// To the first place, and to the same place
+		QCOMPARE(ok("move_mixer_channel", {{"channel", drums["handle"]}, {"position", 1}})["index"].toInt(), 1);
+		QCOMPARE(channelPaths(), (QStringList{"mixer/0", "mixer/\"Drums\"", "mixer/\"Reverb\"", "mixer/\"Bass\""}));
+		QCOMPARE(kick->mixerChannelModel()->value(), 1);
+		QCOMPARE(ok("move_mixer_channel", {{"channel", "mixer/1"}, {"position", 1}})["index"].toInt(), 1);
+		QVERIFY(!Engine::projectJournal()->canUndo());
+
+		const auto reason = [&](const QString& channel, const QJsonValue& position) {
+			return fail("move_mixer_channel", {{"channel", channel}, {"position", position}}).data["reason"].toString();
+		};
+		QCOMPARE(reason("mixer/1", 0), QString("out_of_range"));
+		QCOMPARE(reason("mixer/1", 4), QString("out_of_range"));
+		QCOMPARE(reason("mixer/1", 1.5), QString("not_whole"));
+		QCOMPARE(reason("mixer/0", 1), QString("master_channel"));
+		QCOMPARE(reason("tracks/\"Kick\"", 1), QString("wrong_object"));
+		QCOMPARE(channelPaths(), (QStringList{"mixer/0", "mixer/\"Drums\"", "mixer/\"Reverb\"", "mixer/\"Bass\""}));
+
+		// automation_to_check is always there
+		clip->clearObjects();
+		QVERIFY(ok("move_mixer_channel", {{"channel", "mixer/1"}, {"position", 2}})["automation_to_check"]
+			.toArray().isEmpty());
+	}
+
+	void removeMixerChannel()
+	{
+		// Drums (1), Reverb (2), Bass (3). Kick is on Drums, Pad on Bass.
+		auto* clip = channelsWithTrackAndAutomation();
+		auto* mixer = Engine::mixer();
+		auto* kick = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks().front());
+		auto* pad = addInstrumentTrack("Pad");
+		pad->mixerChannelModel()->setValue(3);
+		// Bass sends only to Drums. Synth (4) sends to Drums and to the master.
+		mixer->deleteChannelSend(3, 0);
+		mixer->createChannelSend(3, 1, 0.7f);
+		mixer->mixerChannel(mixer->createChannel())->m_name = "Synth";
+		mixer->createChannelSend(4, 1, 0.5f);
+		// Drums is solo
+		ok("set_param", {{"knob", "mixer/1/knobs/\"Solo\""}, {"value", true}});
+		Engine::projectJournal()->clearJournal();
+		const auto drums = ok("list_mixer_channels", {{"channel", "mixer/1"}})["channels"].toArray()[0].toObject();
+
+		const auto result = ok("remove_mixer_channel", {{"channel", "mixer/\"Drums\""}});
+		QCOMPARE(result["removed"].toObject()["handle"], drums["handle"]);
+		QCOMPARE(result["removed"].toObject()["name"].toString(), QString("Drums"));
+		QCOMPARE(result["removed"].toObject()["index"].toInt(), 1);
+		const auto toMaster = result["tracks_to_master"].toArray();
+		QCOMPARE(toMaster.size(), 1);
+		QCOMPARE(toMaster[0].toObject()["path"].toString(), QString("tracks/\"Kick\""));
+		const auto channelsToMaster = result["channels_to_master"].toArray();
+		QCOMPARE(channelsToMaster.size(), 1);
+		QCOMPARE(channelsToMaster[0].toObject()["path"].toString(), QString("mixer/\"Bass\""));
+		QCOMPARE(result["automation_to_check"].toArray()[0].toObject()["handle"].toString(),
+			QString("%1:clip:%2").arg(m_api->gen()).arg(clip->id()));
+
+		QCOMPARE(channelPaths(), (QStringList{"mixer/0", "mixer/\"Reverb\"", "mixer/\"Bass\"", "mixer/\"Synth\""}));
+		QCOMPARE(kick->mixerChannelModel()->value(), 0);
+		QCOMPARE(pad->mixerChannelModel()->value(), 2);
+		// Bass had no other send, so it goes to the master with the old amount
+		QCOMPARE(mixer->channelSendModel(2, 0)->value(), 0.7f);
+		QCOMPARE(mixer->mixerChannel(2)->m_sends.size(), std::size_t{1});
+		QCOMPARE(mixer->mixerChannel(1)->m_sends.size(), std::size_t{1});
+		QCOMPARE(mixer->mixerChannel(3)->m_sends.size(), std::size_t{1});
+		QCOMPARE(mixer->channelSendModel(3, 0)->value(), 1.0f);
+		// The solo went off before the removal, so the other channels are not muted
+		QVERIFY(!mixer->mixerChannel(1)->m_muteModel.value());
+		QVERIFY(!mixer->mixerChannel(2)->m_muteModel.value());
+		ok("set_param", {{"knob", "mixer/2/knobs/\"Solo\""}, {"value", true}});
+		QVERIFY(mixer->mixerChannel(1)->m_muteModel.value());
+		ok("set_param", {{"knob", "mixer/2/knobs/\"Solo\""}, {"value", false}});
+		Engine::projectJournal()->clearJournal();
+
+		// No undo step. The handle of the channel is stale.
+		QVERIFY(!Engine::projectJournal()->canUndo());
+		QCOMPARE(fail("list_mixer_channels", {{"channel", drums["handle"]}}).data["reason"].toString(),
+			QString("not_found"));
+		QCOMPARE(fail("remove_mixer_channel", {{"channel", "mixer/0"}}).data["reason"].toString(),
+			QString("master_channel"));
+
+		// A channel with no tracks and no senders
+		const auto empty = ok("remove_mixer_channel", {{"channel", "mixer/1"}});
+		QVERIFY(empty["tracks_to_master"].toArray().isEmpty());
+		QVERIFY(empty["channels_to_master"].toArray().isEmpty());
+		QCOMPARE(channelPaths(), (QStringList{"mixer/0", "mixer/\"Bass\"", "mixer/\"Synth\""}));
+	}
+
+	//! The receiving channel numbers and amounts of the sends of a channel
+	static QMap<int, float> sendsOf(int index)
+	{
+		auto out = QMap<int, float>{};
+		for (auto* route : Engine::mixer()->mixerChannel(index)->m_sends)
+		{
+			out[route->receiverIndex()] = route->amount()->value();
+		}
+		return out;
+	}
+
+	void addAndRemoveSends()
+	{
+		// Drums (1) sends to Reverb (2) at 0.4 and to the master. Bass (3) sends to the master.
+		drumsAndReverb();
+		Engine::mixer()->mixerChannel(Engine::mixer()->createChannel())->m_name = "Bass";
+		Engine::projectJournal()->clearJournal();
+
+		// A new send, with the default amount
+		const auto added = ok("add_send", {{"from", "mixer/\"Drums\""}, {"to", "mixer/\"Bass\""}});
+		QCOMPARE(added["path"].toString(), QString("mixer/\"Drums\""));
+		QCOMPARE(added["sends"].toArray().size(), 3);
+		QVERIFY(added["removed_sends"].toArray().isEmpty());
+		QCOMPARE(sendsOf(1), (QMap<int, float>{{0, 1.f}, {2, 0.4f}, {3, 1.f}}));
+
+		// A send that exists needs replace
+		const auto exists = fail("add_send", {{"from", "mixer/1"}, {"to", "mixer/2"}, {"amount", 0.5}});
+		QCOMPARE(exists.data["reason"].toString(), QString("send_exists"));
+		QVERIFY(exists.message.contains("set_param"));
+
+		// replace with a send that exists: the send stays and gets the amount, the others go
+		const auto replaced = ok("add_send", {{"from", "mixer/1"}, {"to", "mixer/2"}, {"amount", 0.8},
+			{"replace", true}});
+		QCOMPARE(sendsOf(1), (QMap<int, float>{{2, 0.8f}}));
+		const auto removedSends = replaced["removed_sends"].toArray();
+		QCOMPARE(removedSends.size(), 2);
+		QCOMPARE(removedSends[0].toObject(), (QJsonObject{{"to", "mixer/0"}, {"to_index", 0}, {"amount", 1.0}}));
+		QCOMPARE(removedSends[1].toObject()["to"].toString(), QString("mixer/\"Bass\""));
+
+		// replace with no send: the new send is the only one
+		ok("add_send", {{"from", "mixer/3"}, {"to", "mixer/2"}, {"amount", 0.3}, {"replace", true}});
+		QCOMPARE(sendsOf(3), (QMap<int, float>{{2, 0.3f}}));
+
+		// Remove a send. The last send can be removed.
+		const auto removed = ok("remove_send", {{"from", "mixer/3"}, {"to", "mixer/\"Reverb\""}});
+		QCOMPARE(removed["removed_sends"].toArray()[0].toObject(),
+			(QJsonObject{{"to", "mixer/\"Reverb\""}, {"to_index", 2}, {"amount", 0.3}}));
+		QVERIFY(removed["sends"].toArray().isEmpty());
+		QVERIFY(sendsOf(3).isEmpty());
+		QVERIFY(!Engine::projectJournal()->canUndo());
+
+		const auto reason = [&](const QString& method, const QJsonObject& params) {
+			return fail(method, params).data["reason"].toString();
+		};
+		QCOMPARE(reason("add_send", {{"from", "mixer/2"}, {"to", "mixer/1"}}), QString("send_loop"));
+		QCOMPARE(reason("add_send", {{"from", "mixer/2"}, {"to", "mixer/2"}}), QString("send_loop"));
+		QCOMPARE(reason("add_send", {{"from", "mixer/0"}, {"to", "mixer/2"}}), QString("master_channel"));
+		QCOMPARE(reason("remove_send", {{"from", "mixer/0"}, {"to", "mixer/2"}}), QString("master_channel"));
+		QCOMPARE(reason("remove_send", {{"from", "mixer/3"}, {"to", "mixer/2"}}), QString("send_not_found"));
+		QCOMPARE(reason("add_send", {{"from", "mixer/3"}, {"to", "mixer/2"}, {"amount", 1.5}}), QString("out_of_range"));
+		QCOMPARE(reason("add_send", {{"from", "mixer/3"}, {"to", "mixer/2"}, {"amount", -0.1}}), QString("out_of_range"));
+		QCOMPARE(reason("add_send", {{"from", "mixer/3"}, {"to", "mixer/2"}, {"amount", "1"}}), QString("bad_value"));
+		QCOMPARE(reason("add_send", {{"from", "mixer/3"}, {"to", "mixer/2"}, {"replace", 1}}), QString("bad_value"));
+		QCOMPARE(reason("add_send", {{"from", "mixer/3"}, {"to", "tracks/0"}}), QString("path_not_found"));
+		// The errors changed nothing
+		QVERIFY(sendsOf(3).isEmpty());
+		QCOMPARE(sendsOf(1), (QMap<int, float>{{2, 0.8f}}));
+	}
+
+	void putTrackOnChannelByAddress()
+	{
+		drumsAndReverb();
+		auto* kick = addInstrumentTrack("Kick");
+		Engine::projectJournal()->clearJournal();
+		const auto knob = QString("tracks/\"Kick\"/knobs/\"Mixer channel\"");
+		const auto reverb = ok("list_mixer_channels", {{"channel", "mixer/2"}})["channels"].toArray()[0].toObject();
+
+		QCOMPARE(ok("set_param", {{"knob", knob}, {"value", "mixer/\"Drums\""}})["value"].toInt(), 1);
+		QCOMPARE(ok("set_param", {{"knob", knob}, {"value", reverb["handle"]}})["value"].toInt(), 2);
+		QCOMPARE(ok("set_param", {{"knob", knob}, {"value", 0}})["value"].toInt(), 0);
+		QCOMPARE(kick->mixerChannelModel()->value(), 0);
+		// Each assignment is one undo step
+		ok("undo");
+		QCOMPARE(kick->mixerChannelModel()->value(), 2);
+
+		const auto reason = [&](const QJsonValue& value) {
+			const auto error = fail("set_param", {{"knob", knob}, {"value", value}});
+			[&] { QCOMPARE(error.data["param"].toString(), QString("value")); }();
+			return error.data["reason"].toString();
+		};
+		QCOMPARE(reason("mixer/9"), QString("path_not_found"));
+		QCOMPARE(reason("tracks/\"Kick\""), QString("wrong_object"));
+		QCOMPARE(reason("Drums"), QString("bad_address"));
+		QCOMPARE(reason(3), QString("out_of_range"));
+		// Other int knobs do not take a string
+		QCOMPARE(fail("set_param", {{"knob", "tracks/\"Kick\"/knobs/\"Volume\""}, {"value", "mixer/1"}}).data["reason"]
+			.toString(), QString("bad_value"));
+	}
+
+	void automationOfChannelKnobsAndSends()
+	{
+		drumsAndReverb();
+		auto* clip = addAutomationClip(addAutomationTrack("Auto"), 0);
+		Engine::projectJournal()->clearJournal();
+		ok("set_automation_targets", {{"clip", "tracks/\"Auto\"/clips/0"},
+			{"add", QJsonArray{"mixer/\"Drums\"/sends/\"Reverb\""}}});
+		QVERIFY(clip->objects()[0] == Engine::mixer()->channelSendModel(1, 2));
+
+		// A link made in the GUI shows with its handle and path too
+		clip->addObject(&Engine::mixer()->mixerChannel(2)->m_muteModel);
+		const auto targets = ok("get_automation", {{"clip", "tracks/\"Auto\"/clips/0"}})["targets"].toArray();
+		QCOMPARE(targets[0].toObject()["path"].toString(), QString("mixer/\"Drums\"/sends/\"Reverb\""));
+		QCOMPARE(targets[1].toObject()["path"].toString(), QString("mixer/\"Reverb\"/knobs/\"Mute\""));
+		for (const auto& target : targets) { QVERIFY(target.toObject()["handle"].isString()); }
+
+		// The send path follows a rename of the receiving channel
+		ok("rename_mixer_channel", {{"channel", "mixer/2"}, {"name", "Hall"}});
+		QCOMPARE(ok("get_automation", {{"clip", "tracks/\"Auto\"/clips/0"}})["targets"].toArray()[0].toObject()["path"]
+			.toString(), QString("mixer/\"Drums\"/sends/\"Hall\""));
+
+		// The removal of a send unlinks it
+		ok("remove_send", {{"from", "mixer/1"}, {"to", "mixer/2"}});
+		QCOMPARE(ok("get_automation", {{"clip", "tracks/\"Auto\"/clips/0"}})["targets"].toArray().size(), 1);
+	}
+
+	void methodsListAllFortyThreeMethods()
 	{
 		const auto methods = ControlApi::methods();
-		QCOMPARE(methods.size(), 36);
+		QCOMPARE(methods.size(), 43);
 		for (const auto* name : {"set_tempo", "transport", "set_loop", "undo", "redo", "save_project", "load_file",
 			"find_files", "add_pattern_track", "add_pattern_clip", "list_patterns", "set_steps",
 			"add_automation_track", "add_automation_clip", "get_automation", "set_automation",
-			"set_automation_targets", "find_effects", "list_effects", "add_effect", "remove_effect", "move_effect"})
+			"set_automation_targets", "find_effects", "list_effects", "add_effect", "remove_effect", "move_effect",
+			"list_mixer_channels", "add_mixer_channel", "rename_mixer_channel", "move_mixer_channel",
+			"remove_mixer_channel", "add_send", "remove_send"})
 		{
 			QVERIFY2(methods.contains(name), name);
 		}
