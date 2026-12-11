@@ -30,6 +30,7 @@
 #include <QtAlgorithms>
 #include <algorithm>
 
+#include "AudioEngine.h"
 #include "ConfigManager.h"
 #include "MidiPort.h"
 #include "Note.h"
@@ -43,27 +44,49 @@ namespace lmms
 
 const unsigned int SYSEX_LENGTH=1024;
 
-MidiApple::MidiApple() :
+MidiApple::MidiApple(AudioEngine& audioEngine) :
 	MidiClient(),
+	m_audioEngine(audioEngine),
+	m_callbackGate(new CallbackGate), // never deleted, see CallbackGate
 	m_inputDevices(),
 	m_outputDevices(),
 	m_inputSubs(),
 	m_outputSubs()
 {
 	openDevices();
+	startCallbacks();
 }
 
 
 
 MidiApple::~MidiApple()
 {
+	stopCallbacks();
 	closeDevices();
+}
+
+
+
+void MidiApple::startCallbacks()
+{
+	const auto lock = std::lock_guard{m_callbackGate->mutex};
+	m_callbackGate->client = this;
+}
+
+
+
+void MidiApple::stopCallbacks()
+{
+	const auto lock = std::lock_guard{m_callbackGate->mutex};
+	m_callbackGate->client = nullptr;
 }
 
 
 
 void MidiApple::processOutEvent( const MidiEvent& event, const TimePos& time, const MidiPort* port )
 {
+	// Do not take the lock of the audio engine here. The worker threads of the
+	// engine call this method while the render thread holds the lock.
 	qDebug("MidiApple:processOutEvent displayName:'%s'",port->displayName().toLatin1().constData());
 	
 	QStringList outDevs;
@@ -117,6 +140,7 @@ MIDIPacketList MidiApple::createMidiPacketList( const MidiEvent& event )
 
 void MidiApple::applyPortMode( MidiPort* port )
 {
+	const auto guard = m_audioEngine.requestChangesGuard();
 	qDebug("applyPortMode displayName:'%s'",port->displayName().toLatin1().constData());
 	// make sure no subscriptions exist which are not possible with
 	// current port-mode
@@ -141,6 +165,7 @@ void MidiApple::applyPortMode( MidiPort* port )
 
 void MidiApple::removePort( MidiPort* port )
 {
+	const auto guard = m_audioEngine.requestChangesGuard();
 	qDebug("removePort displayName:'%s'",port->displayName().toLatin1().constData());
 	for( SubMap::Iterator it = m_inputSubs.begin(); it != m_inputSubs.end(); ++it )
 	{
@@ -173,6 +198,7 @@ QString MidiApple::sourcePortName( const MidiEvent& event ) const
 
 void MidiApple::subscribeReadablePort( MidiPort* port, const QString& dest, bool subscribe )
 {
+	const auto guard = m_audioEngine.requestChangesGuard();
 	qDebug("subscribeReadablePort %s subscribe=%d",dest.toLatin1().constData(),subscribe);
 	if( subscribe && port->isInputEnabled() == false )
 	{
@@ -199,6 +225,7 @@ void MidiApple::subscribeReadablePort( MidiPort* port, const QString& dest, bool
 
 void MidiApple::subscribeWritablePort( MidiPort* port, const QString& dest, bool subscribe )
 {
+	const auto guard = m_audioEngine.requestChangesGuard();
 	qDebug("subscribeWritablePort %s", port->displayName().toLatin1().constData());
 	
 	if( subscribe && port->isOutputEnabled() == false )
@@ -225,19 +252,18 @@ void MidiApple::subscribeWritablePort( MidiPort* port, const QString& dest, bool
 
 void MidiApple::ReadCallback( const MIDIPacketList *pktlist, void *readProcRefCon, void *srcConnRefCon )
 {
-	MidiApple *caller = static_cast<MidiApple*>(readProcRefCon);
-	if (!caller)
-	{
-		qDebug("Error: !caller: MidiApple::ReadCallback");
-		return;
-	}
-	caller->HandleReadCallback(pktlist,srcConnRefCon);
+	auto gate = static_cast<CallbackGate*>(readProcRefCon);
+	const auto lock = std::lock_guard{gate->mutex};
+	if (!gate->client) { return; }
+	gate->client->HandleReadCallback(pktlist, srcConnRefCon);
 }
 
 
 
 void MidiApple::HandleReadCallback( const MIDIPacketList *pktlist, void *srcConnRefCon )
 {
+	// The main thread changes m_inputSubs, and can delete the ports in it
+	const auto guard = m_audioEngine.requestChangesGuard();
 	const char * refName = (const char *) srcConnRefCon;
 
 	MIDIEndpointRef endPointRef = m_inputDevices.value(refName);
@@ -362,8 +388,14 @@ void MidiApple::HandleReadCallback( const MIDIPacketList *pktlist, void *srcConn
 
 void MidiApple::updateDeviceList()
 {
-	closeDevices();
-	openDevices();
+	stopCallbacks();
+	{
+		// The audio threads read the output tables
+		const auto guard = m_audioEngine.requestChangesGuard();
+		closeDevices();
+		openDevices();
+	}
+	startCallbacks();
 	
 	emit readablePortsChanged();
 	emit writablePortsChanged();
@@ -510,7 +542,7 @@ void MidiApple::openMidiReference( MIDIEndpointRef reference, QString refName, b
 	CFStringRef inName = CFStringCreateWithCString(0, registeredName, kCFStringEncodingASCII);
 	if(isIn)
 	{
-		MIDIInputPortCreate(mClient, inName, &MidiApple::ReadCallback, this, &mPort);
+		MIDIInputPortCreate(mClient, inName, &MidiApple::ReadCallback, m_callbackGate, &mPort);
 	}
 	else
 	{

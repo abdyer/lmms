@@ -33,6 +33,7 @@
 #include "MidiClient.h"
 #include "MidiPort.h"
 #include <CoreMIDI/CoreMIDI.h>
+#include <mutex>
 
 
 class QLineEdit;
@@ -41,12 +42,13 @@ class QLineEdit;
 namespace lmms
 {
 
+class AudioEngine;
 
 class MidiApple : public QObject, public MidiClient
 {
 	Q_OBJECT
 public:
-	MidiApple();
+	explicit MidiApple(AudioEngine& audioEngine);
 	virtual ~MidiApple();
 
 	inline static QString probeDevice()
@@ -121,6 +123,22 @@ private:// slots:
 
 
 private:
+	//! The object that CoreMIDI gives to ReadCallback. It stays in memory after
+	//! the client is deleted, because CoreMIDI can still start a callback then.
+	struct CallbackGate
+	{
+		//! A callback holds this mutex until it returns. A callback takes it before
+		//! the lock of the audio engine, so never take it while you hold that lock.
+		//! It does not protect the tables: the lock of the audio engine does that.
+		std::mutex mutex;
+		MidiApple* client = nullptr; //!< null: the callback ignores its messages
+	};
+
+	void startCallbacks();
+	//! Waits for a callback that runs now. The caller must not hold the lock of
+	//! the audio engine.
+	void stopCallbacks();
+
 	void openDevices();
 	void closeDevices();
 	void openMidiReference( MIDIEndpointRef reference, QString refName,bool isIn );
@@ -134,12 +152,17 @@ private:
 	void sendMidiOut( MIDIEndpointRef & endPointRef, const MidiEvent& event );
 	MIDIPacketList createMidiPacketList( const MidiEvent& event );
 
+	//! The engine that owns this client. Do not use Engine::audioEngine() here:
+	//! it is already null when the engine deletes its MIDI client.
+	AudioEngine& m_audioEngine;
+	CallbackGate* const m_callbackGate;
+
 	MIDIClientRef mClient = 0;
 	QMap<QString, MIDIEndpointRef> m_inputDevices;
 	QMap<QString, MIDIEndpointRef> m_outputDevices;
 	QMap<MIDIEndpointRef, MIDIPortRef> m_sourcePortRef;
 
-	// subscriptions
+	// subscriptions, protected by the lock of the audio engine
 	using SubMap = QMap<QString, MidiPortList>;
 	SubMap m_inputSubs;
 	SubMap m_outputSubs;
