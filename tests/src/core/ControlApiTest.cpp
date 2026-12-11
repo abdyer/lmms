@@ -42,6 +42,7 @@
 #include "lmmsconfig.h"
 #include "MidiClip.h"
 #include "Note.h"
+#include "NotePlayHandle.h"
 #include "PathUtil.h"
 #include "PatternStore.h"
 #include "PatternTrack.h"
@@ -185,6 +186,8 @@ private slots:
 		// takes its own checkpoint, so one track checkpoint gives three undo steps.
 		// Turn auto-assign off, so that the tests count only the checkpoints of the API.
 		ConfigManager::inst()->setValue("midi", "midiautoassign", "none");
+		// The note handles must exist before a live MIDI note arrives, as in main.cpp
+		NotePlayHandleManager::init();
 		Engine::init(true);
 		m_api = new ControlApi;
 	}

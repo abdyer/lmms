@@ -819,6 +819,21 @@ AudioDevice * AudioEngine::tryAudioDevices()
 
 
 
+void AudioEngine::setMidiClient(MidiClient* client, const QString& name)
+{
+	auto* oldClient = m_midiClient;
+	{
+		const auto guard = requestChangesGuard();
+		m_midiClient = client;
+		m_midiClientName = name;
+	}
+	// Do not hold the lock here: a client can wait for a callback that needs the lock
+	delete oldClient;
+}
+
+
+
+
 MidiClient * AudioEngine::tryMidiClients()
 {
 	QString client_name = ConfigManager::inst()->value( "audioengine", "mididev" );

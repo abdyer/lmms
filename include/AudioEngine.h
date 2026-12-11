@@ -158,6 +158,12 @@ public:
 		return m_midiClient;
 	}
 
+	//! Replaces the MIDI client and deletes the old one. Takes ownership of @p client.
+	//! The MIDI ports that exist lose their connections, because they do not move to
+	//! the new client. Thus, call this before you make the tracks, and do not hold the
+	//! lock of the audio engine.
+	void setMidiClient(MidiClient* client, const QString& name);
+
 
 	// play-handle stuff
 	bool addPlayHandle( PlayHandle* handle );

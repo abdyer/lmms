@@ -8,6 +8,7 @@ set(LMMS_TESTS
 	src/core/AudioBufferTest.cpp
 	src/core/AutomatableModelTest.cpp
 	src/core/MathTest.cpp
+	src/core/MidiPortTest.cpp
 	src/core/ProjectVersionTest.cpp
 	src/core/RelativePathsTest.cpp
 	src/core/TimelineTest.cpp
@@ -40,6 +41,9 @@ foreach(LMMS_TEST_SRC IN LISTS LMMS_TESTS)
 	target_compile_features(${LMMS_TEST_NAME} PRIVATE cxx_std_20)
 	target_compile_definitions(${LMMS_TEST_NAME} PRIVATE LMMS_TESTING)
 endforeach()
+
+# AUTOMOC must see the header of the fake MIDI client
+target_sources(MidiPortTest PRIVATE src/core/FakeMidiClient.h)
 
 if(LMMS_HAVE_CONTROL_SOCKET)
 	# ControlApiTest loads the real plugins from the build tree: TripleOscillator,
