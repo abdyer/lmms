@@ -110,6 +110,8 @@ MidiPort::MidiPort( const QString& name,
 			this, SLOT(updateMidiPortMode()), Qt::DirectConnection );
 	connect( &m_outputProgramModel, SIGNAL(dataChanged()),
 			this, SLOT(updateOutputProgram()), Qt::DirectConnection );
+	connect( &m_inputChannelModel, SIGNAL(dataChanged()),
+			this, SLOT(updateInputChannel()), Qt::DirectConnection );
 
 
 	// when using with non-raw-clients we can provide buttons showing
@@ -132,6 +134,9 @@ MidiPort::MidiPort( const QString& name,
 
 MidiPort::~MidiPort()
 {
+	// the event processor owns this port, so it is also being destroyed
+	m_isBeingDestroyed = true;
+
 	// unsubscribe ports
 	m_readableModel.setValue( false );
 	m_writableModel.setValue( false );
@@ -478,6 +483,22 @@ void MidiPort::connectReadablePort( const QString& port, bool connect )
 	}
 
 	m_midiClient->subscribeReadablePort( this, port, connect );
+
+	if( !connect )
+	{
+		endHeldNotes();
+	}
+}
+
+
+
+
+void MidiPort::endHeldNotes()
+{
+	if( !m_isBeingDestroyed )
+	{
+		m_midiEventProcessor->endHeldNotes();
+	}
 }
 
 
@@ -506,6 +527,7 @@ void MidiPort::updateMidiPortMode()
 		{ Mode::Disabled, Mode::Output },
 		{ Mode::Input, Mode::Duplex }
 	} ;
+	const bool wasInputEnabled = isInputEnabled();
 	setMode( modeTable[m_readableModel.value()][m_writableModel.value()] );
 
 	// check whether we have to dis-check items in connection-menu
@@ -515,6 +537,11 @@ void MidiPort::updateMidiPortMode()
 		for( const auto& port : m_readablePorts.keys( true ) )
 		{
 			connectReadablePort( port, false );
+		}
+		// a raw driver has no device to disconnect
+		if( wasInputEnabled )
+		{
+			endHeldNotes();
 		}
 	}
 
@@ -602,6 +629,18 @@ void MidiPort::updateWritablePorts()
 void MidiPort::updateOutputProgram()
 {
 	processOutEvent( MidiEvent( MidiProgramChange, realOutputChannel(), outputProgram()-1 ) );
+}
+
+
+
+
+void MidiPort::updateInputChannel()
+{
+	// the port now drops the note-offs of the old channel
+	if( isInputEnabled() )
+	{
+		endHeldNotes();
+	}
 }
 
 

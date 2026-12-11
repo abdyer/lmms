@@ -73,6 +73,8 @@ public:
 
 	void processInEvent( const MidiEvent& event, const TimePos& time = TimePos(), f_cnt_t offset = 0 ) override;
 	void processOutEvent( const MidiEvent& event, const TimePos& time = TimePos(), f_cnt_t offset = 0 ) override;
+	//! Ends the live notes and releases the sustain pedal. Does not change the notes of clips.
+	void endHeldNotes() override;
 	// silence all running notes played by this track
 	void silenceAllNotes( bool removeIPH = false );
 
@@ -282,6 +284,8 @@ protected slots:
 
 private:
 	void processCCEvent(int controller);
+	void releaseKey(int key, f_cnt_t offset);
+	void releaseSustainPedal();
 
 	MidiPort m_midiPort;
 

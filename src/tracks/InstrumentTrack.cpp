@@ -338,21 +338,7 @@ void InstrumentTrack::processInEvent( const MidiEvent& event, const TimePos& tim
 			}
 
 		case MidiNoteOff:
-			if( m_notes[event.key()] != nullptr )
-			{
-				// do actual note off and remove internal reference to NotePlayHandle (which itself will
-				// be deleted later automatically)
-				Engine::audioEngine()->requestChangeInModel();
-				m_notes[event.key()]->noteOff( offset );
-				if (isSustainPedalPressed() &&
-					m_notes[event.key()]->origin() ==
-					NotePlayHandle::Origin::MidiInput)
-				{
-					m_sustainedNotes << m_notes[event.key()];
-				}
-				m_notes[event.key()] = nullptr;
-				Engine::audioEngine()->doneChangeInModel();
-			}
+			releaseKey(event.key(), offset);
 			eventHandled = true;
 			break;
 
@@ -381,23 +367,7 @@ void InstrumentTrack::processInEvent( const MidiEvent& event, const TimePos& tim
 				}
 				else if (isSustainPedalPressed())
 				{
-					for (NotePlayHandle* nph : m_sustainedNotes)
-					{
-						if (nph && nph->isReleased())
-						{
-							if( nph->origin() ==
-								NotePlayHandle::Origin::MidiInput)
-							{
-								nph->setLength(
-									TimePos( static_cast<f_cnt_t>(
-									nph->totalFramesPlayed() /
-									Engine::framesPerTick() ) ) );
-								midiNoteOff( *nph );
-							}
-						}
-					}
-					m_sustainedNotes.clear();
-					m_sustainPedalPressed = false;
+					releaseSustainPedal();
 				}
 			}
 			if( event.controllerNumber() == MidiControllerAllSoundOff ||
@@ -439,6 +409,55 @@ void InstrumentTrack::processInEvent( const MidiEvent& event, const TimePos& tim
 		qWarning("InstrumentTrack: unhandled MIDI event %d", event.type());
 	}
 
+}
+
+
+
+
+void InstrumentTrack::releaseKey(int key, f_cnt_t offset)
+{
+	if (m_notes[key] == nullptr) { return; }
+
+	// do actual note off and remove internal reference to NotePlayHandle (which itself will
+	// be deleted later automatically)
+	const auto guard = Engine::audioEngine()->requestChangesGuard();
+	m_notes[key]->noteOff(offset);
+	if (isSustainPedalPressed() && m_notes[key]->origin() == NotePlayHandle::Origin::MidiInput)
+	{
+		m_sustainedNotes << m_notes[key];
+	}
+	m_notes[key] = nullptr;
+}
+
+
+
+
+void InstrumentTrack::releaseSustainPedal()
+{
+	const auto guard = Engine::audioEngine()->requestChangesGuard();
+	for (NotePlayHandle* nph : m_sustainedNotes)
+	{
+		if (nph && nph->isReleased() && nph->origin() == NotePlayHandle::Origin::MidiInput)
+		{
+			nph->setLength(TimePos(static_cast<f_cnt_t>(nph->totalFramesPlayed() / Engine::framesPerTick())));
+			midiNoteOff(*nph);
+		}
+	}
+	m_sustainedNotes.clear();
+	m_sustainPedalPressed = false;
+}
+
+
+
+
+void InstrumentTrack::endHeldNotes()
+{
+	const auto guard = Engine::audioEngine()->requestChangesGuard();
+	for (int key = 0; key < NumKeys; ++key)
+	{
+		releaseKey(key, 0);
+	}
+	releaseSustainPedal();
 }
 
 

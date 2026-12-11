@@ -24,12 +24,14 @@
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QtTest>
+#include <limits>
 
 #include "AudioEngine.h"
 #include "ConfigManager.h"
 #include "Engine.h"
 #include "FakeMidiClient.h"
 #include "InstrumentTrack.h"
+#include "MidiController.h"
 #include "MidiDummy.h"
 #include "NotePlayHandle.h"
 #include "ProjectJournal.h"
@@ -85,6 +87,11 @@ private:
 
 	static MidiEvent noteOn(int key, int channel = 0) { return MidiEvent(MidiNoteOn, channel, key, 100); }
 	static MidiEvent noteOff(int key, int channel = 0) { return MidiEvent(MidiNoteOff, channel, key, 0); }
+
+	static MidiEvent pedalEvent(bool down)
+	{
+		return MidiEvent(MidiControlChange, 0, MidiControllerSustain, down ? 127 : 0);
+	}
 
 	//! Puts in a driver with no device list
 	static void useRawDriver()
@@ -441,6 +448,134 @@ private slots:
 		QVERIFY(!port->isAutomaticallyAssigned());
 		if (raw) { QVERIFY(!port->isReadable()); }
 		else { QVERIFY(m_midi->inputsOf(port).isEmpty()); }
+	}
+
+	void lostNoteOffsEndTheHeldNotes_data()
+	{
+		QTest::addColumn<QString>("cause");
+		QTest::addColumn<bool>("pedal");
+		for (const auto* cause : {"disconnect", "switch", "channel", "focus"})
+		{
+			QTest::addRow("%s", cause) << QString(cause) << false;
+			QTest::addRow("%s with the pedal down", cause) << QString(cause) << true;
+		}
+	}
+
+	void lostNoteOffsEndTheHeldNotes()
+	{
+		QFETCH(QString, cause);
+		QFETCH(bool, pedal);
+		if (cause == "focus") { setAutomaticDevice(InA); }
+		auto* track = addTrack("T");
+		auto* port = track->midiPort();
+		if (cause != "focus") { port->subscribeReadablePort(InA, true); }
+		auto notesOn = QSignalSpy(track, &InstrumentTrack::midiNoteOn);
+		auto notesOff = QSignalSpy(track, &InstrumentTrack::midiNoteOff);
+
+		if (pedal) { m_midi->receive(InA, pedalEvent(true)); }
+		m_midi->receive(InA, noteOn(60));
+		m_midi->receive(InA, noteOn(64));
+		// With the pedal down, the pedal holds this note after its note-off
+		m_midi->receive(InA, noteOff(64));
+		QCOMPARE(notesOff.count(), pedal ? 0 : 1);
+		QCOMPARE(track->isSustainPedalPressed(), pedal);
+
+		if (cause == "disconnect") { port->subscribeReadablePort(InA, false); }
+		else if (cause == "switch") { port->setReadable(false); }
+		else if (cause == "channel") { port->setInputChannel(5); }
+		else { addTrack("Other"); }
+		QCOMPARE(notesOff.count(), 2);
+		QVERIFY(!track->isSustainPedalPressed());
+
+		// The same key plays again after the next connection
+		port->setInputChannel(0);
+		port->subscribeReadablePort(InA, true);
+		m_midi->receive(InA, noteOn(60));
+		QCOMPARE(notesOn.count(), 3);
+		m_midi->receive(InA, noteOff(60));
+		QCOMPARE(notesOff.count(), 3);
+	}
+
+	void focusOnTheSameTrackKeepsTheHeldNotes()
+	{
+		setAutomaticDevice(InA);
+		auto* track = addTrack("T");
+		auto notesOff = QSignalSpy(track, &InstrumentTrack::midiNoteOff);
+		m_midi->receive(InA, noteOn(60));
+		track->autoAssignMidiDevice(true);
+		savedPort(track);
+		QCOMPARE(notesOff.count(), 0);
+		m_midi->receive(InA, noteOff(60));
+		QCOMPARE(notesOff.count(), 1);
+	}
+
+	void disconnectKeepsTheNotesOfClips()
+	{
+		auto* track = addTrack("T");
+		track->midiPort()->subscribeReadablePort(InA, true);
+		auto* clipNote = NotePlayHandleManager::acquire(track, 0, std::numeric_limits<f_cnt_t>::max() / 2,
+			Note(TimePos(), TimePos(), 40), nullptr, -1, NotePlayHandle::Origin::MidiClip);
+		QVERIFY(Engine::audioEngine()->addPlayHandle(clipNote));
+		m_midi->receive(InA, noteOn(60));
+		track->midiPort()->subscribeReadablePort(InA, false);
+		QVERIFY(!clipNote->isReleased());
+		track->silenceAllNotes();
+	}
+
+	void disconnectKeepsTheValueOfAMidiController()
+	{
+		QDomDocument doc;
+		auto settings = doc.createElement("Midicontroller");
+		settings.setAttribute("inputchannel", 1);
+		settings.setAttribute("inputcontroller", MidiControllerSustain);
+		settings.setAttribute("readable", 1);
+		settings.setAttribute("inports", InA);
+		auto controller = MidiController(Engine::getSong());
+		controller.loadSettings(settings);
+		auto* track = addTrack("T");
+		track->midiPort()->subscribeReadablePort(InA, true);
+		auto changes = QSignalSpy(&controller, &Controller::valueChanged);
+		m_midi->receive(InA, pedalEvent(true));
+		QCOMPARE(changes.count(), 1);
+
+		track->midiPort()->subscribeReadablePort(InA, false);
+		controller.subscribeReadablePorts({{InA, false}});
+		QCOMPARE(changes.count(), 1);
+	}
+
+	void restoreWithThePedalDownIsSafe()
+	{
+		auto* track = addTrack("T");
+		track->midiPort()->setReadable(true);
+		Engine::projectJournal()->clearJournal();
+		track->addJournalCheckPoint();
+		track->midiPort()->subscribeReadablePort(InA, true);
+		m_midi->receive(InA, pedalEvent(true));
+		for (int key = 40; key < 60; ++key)
+		{
+			m_midi->receive(InA, noteOn(key));
+			m_midi->receive(InA, noteOff(key));
+		}
+		// The restore deletes the notes, and then disconnects the device and releases the pedal
+		auto notesOff = QSignalSpy(track, &InstrumentTrack::midiNoteOff);
+		Engine::projectJournal()->undo();
+		QVERIFY(m_midi->inputsOf(track->midiPort()).isEmpty());
+		QVERIFY(!track->isSustainPedalPressed());
+		QCOMPARE(notesOff.count(), 0);
+	}
+
+	void deletionOfATrackWithHeldNotesIsSafe()
+	{
+		setAutomaticDevice(InA);
+		auto* automatic = addTrack("T");
+		m_midi->receive(InA, pedalEvent(true));
+		m_midi->receive(InA, noteOn(60));
+		delete automatic;
+		setAutomaticDevice("none");
+		auto* chosen = addTrack("U");
+		chosen->midiPort()->subscribeReadablePort(InA, true);
+		m_midi->receive(InA, noteOn(60));
+		delete chosen;
 	}
 };
 

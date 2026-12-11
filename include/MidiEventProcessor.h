@@ -43,6 +43,12 @@ public:
 	virtual void processInEvent( const MidiEvent& event, const TimePos& time = TimePos(), f_cnt_t offset = 0 ) = 0;
 	virtual void processOutEvent( const MidiEvent& event, const TimePos& time = TimePos(), f_cnt_t offset = 0 ) = 0;
 
+	//! The MIDI port calls this when it can lose the next note-offs and the pedal release,
+	//! for example after a device disconnects. A class that holds notes must end them here.
+	virtual void endHeldNotes()
+	{
+	}
+
 } ;
 
 } // namespace lmms

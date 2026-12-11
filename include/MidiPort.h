@@ -191,17 +191,20 @@ private slots:
 	void updateReadablePorts();
 	void updateWritablePorts();
 	void updateOutputProgram();
+	void updateInputChannel();
 
 
 private:
 	void loadReadable( const QDomElement& thisElement );
 	void connectReadablePort( const QString& port, bool connect );
 	void clearAutomaticAssignment();
+	void endHeldNotes();
 
 	MidiClient* m_midiClient;
 	MidiEventProcessor* m_midiEventProcessor;
 
 	Mode m_mode;
+	bool m_isBeingDestroyed = false;
 
 	IntModel m_inputChannelModel;
 	IntModel m_outputChannelModel;
