@@ -62,15 +62,26 @@ void MidiPortMenu::modelChanged()
 
 void MidiPortMenu::activatedPort( QAction * _item )
 {
+	auto port = castModel<MidiPort>();
+	const auto device = _item->text();
+	const bool subscribe = _item->isChecked();
+
+	// Each change of a device choice is one undo step
 	if( m_mode == MidiPort::Mode::Input )
 	{
-		castModel<MidiPort>()->subscribeReadablePort( _item->text(),
-							_item->isChecked() );
+		if( port->isReadablePortChosen( device ) != subscribe )
+		{
+			port->addJournalCheckPoint();
+		}
+		port->subscribeReadablePort( device, subscribe );
 	}
 	else if( m_mode == MidiPort::Mode::Output )
 	{
-		castModel<MidiPort>()->subscribeWritablePort( _item->text(),
-							_item->isChecked() );
+		if( port->writablePorts().value( device ) != subscribe )
+		{
+			port->addJournalCheckPoint();
+		}
+		port->subscribeWritablePort( device, subscribe );
 	}
 }
 

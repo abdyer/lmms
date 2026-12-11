@@ -491,6 +491,8 @@ void MidiPort::connectReadablePort( const QString& port, bool connect )
 	// make sure, MIDI-port is configured for input
 	if( connect && !isInputEnabled() )
 	{
+		// the undo step of the port also has the switch
+		const auto blocker = JournallingBlocker( m_readableModel );
 		m_readableModel.setValue( true );
 	}
 
@@ -528,6 +530,7 @@ void MidiPort::subscribeWritablePort( const QString& port, bool subscribe )
 	// make sure, MIDI-port is configured for output
 	if( subscribe == true && !isOutputEnabled() )
 	{
+		const auto blocker = JournallingBlocker( m_writableModel );
 		m_writableModel.setValue( true );
 	}
 	m_midiClient->subscribeWritablePort( this, port, subscribe );

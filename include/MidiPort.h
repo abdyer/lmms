@@ -52,7 +52,7 @@ class InstrumentMidiIOView;
 
 
 // class for abstraction of MIDI-port
-class MidiPort : public Model, public SerializingObject
+class MidiPort : public Model, public JournallingObject
 {
 	Q_OBJECT
 	mapPropertyFromModel(int,inputChannel,setInputChannel,m_inputChannelModel);
@@ -129,6 +129,9 @@ public:
 	 * Automatic assignment connects one more device while the track has the focus. LMMS
 	 * does not save this connection. The same device can be connected in both ways, and
 	 * the choice then stays when the automatic assignment ends.
+	 *
+	 * These methods take no undo step. To make a change one undo step, call
+	 * addJournalCheckPoint() on this port first. Do that only if a choice changes.
 	 */
 	//! @{
 

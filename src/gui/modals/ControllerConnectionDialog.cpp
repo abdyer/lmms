@@ -356,6 +356,8 @@ void ControllerConnectionDialog::midiToggled()
 		if( !m_midiController )
 		{
 			m_midiController = new AutoDetectMidiController( Engine::getSong() );
+			// This controller is temporary, so the device menu must not add undo steps
+			m_midiController->m_midiPort.setJournalling( false );
 
 			MidiPort::Map map = m_midiController->m_midiPort.readablePorts();
 			for( MidiPort::Map::Iterator it = map.begin(); it != map.end(); ++it )

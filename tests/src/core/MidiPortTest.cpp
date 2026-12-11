@@ -93,6 +93,23 @@ private:
 		return MidiEvent(MidiControlChange, 0, MidiControllerSustain, down ? 127 : 0);
 	}
 
+	//! Makes the full set of device choices one undo step
+	static void choose(MidiPort* port, const QStringList& inputs, const QStringList& outputs)
+	{
+		port->addJournalCheckPoint();
+		for (const auto& device : port->readablePorts().keys())
+		{
+			port->chooseReadablePort(device, inputs.contains(device));
+		}
+		for (const auto& device : port->writablePorts().keys())
+		{
+			port->subscribeWritablePort(device, outputs.contains(device));
+		}
+	}
+
+	static void undo() { Engine::projectJournal()->undo(); }
+	static void redo() { Engine::projectJournal()->redo(); }
+
 	//! Puts in a driver with no device list
 	static void useRawDriver()
 	{
@@ -678,6 +695,117 @@ private slots:
 		track->autoAssignMidiDevice(true);
 		track->midiPort()->chooseReadablePort(InA, true);
 		QVERIFY(Engine::getSong()->isModified());
+	}
+
+	void eachChangeIsOneUndoStep()
+	{
+		auto* track = addTrack("T");
+		auto* port = track->midiPort();
+		choose(port, {InA}, {OutA}); // also turns on the two switches
+		choose(port, {InB}, {OutA});
+		choose(port, {}, {});
+
+		const auto check = [&](const QStringList& inputs, const QStringList& outputs) {
+			QCOMPARE(m_midi->inputsOf(port), inputs);
+			QCOMPARE(m_midi->outputsOf(port), outputs);
+		};
+		undo(); check({InB}, {OutA});
+		undo(); check({InA}, {OutA});
+		undo(); check({}, {});
+		QVERIFY(!port->isReadable());
+		QVERIFY(!port->isWritable());
+		QVERIFY(!Engine::projectJournal()->canUndo());
+		redo(); check({InA}, {OutA});
+		QVERIFY(port->isReadable());
+		QVERIFY(port->isWritable());
+		redo(); check({InB}, {OutA});
+		redo(); check({}, {});
+		QVERIFY(!Engine::projectJournal()->canRedo());
+	}
+
+	void deviceStepsMixWithTrackSteps()
+	{
+		auto* track = addTrack("T");
+		auto* port = track->midiPort();
+		choose(port, {InA}, {});
+		track->addJournalCheckPoint();
+		track->createClip(TimePos(0));
+		choose(port, {InA, InB}, {});
+
+		undo();
+		QCOMPARE(m_midi->inputsOf(port), QStringList{InA});
+		QCOMPARE(track->numOfClips(), 1);
+		undo();
+		QCOMPARE(m_midi->inputsOf(port), QStringList{InA});
+		QCOMPARE(track->numOfClips(), 0);
+		undo();
+		QVERIFY(m_midi->inputsOf(port).isEmpty());
+		redo();
+		redo();
+		redo();
+		QCOMPARE(m_midi->inputsOf(port), (QStringList{InA, InB}));
+		QCOMPARE(track->numOfClips(), 1);
+	}
+
+	void undoStepDoesNotHaveTheAutomaticDevice()
+	{
+		setAutomaticDevice(InA);
+		auto* track = addTrack("T"); // has A automatically
+		auto* port = track->midiPort();
+		choose(port, {InB}, {});
+		addTrack("U")->setName("U"); // takes the automatic device
+		port->addJournalCheckPoint();
+		port->subscribeReadablePort(InB, false);
+		undo();
+		QCOMPARE(m_midi->inputsOf(port), QStringList{InB});
+
+		// A step that the port takes while it has the automatic device
+		track->autoAssignMidiDevice(true);
+		Engine::projectJournal()->clearJournal();
+		choose(port, {}, {});
+		findTrack("U")->autoAssignMidiDevice(true);
+		undo();
+		QCOMPARE(m_midi->inputsOf(port), QStringList{InB});
+	}
+
+	void undoAndRedoEndTheHeldNotes()
+	{
+		auto* track = addTrack("T");
+		auto* port = track->midiPort();
+		choose(port, {InA}, {});
+		auto notesOff = QSignalSpy(track, &InstrumentTrack::midiNoteOff);
+		m_midi->receive(InA, noteOn(60));
+		undo();
+		QCOMPARE(notesOff.count(), 1);
+		redo();
+		choose(port, {}, {});
+		undo();
+		m_midi->receive(InA, noteOn(60));
+		redo();
+		QCOMPARE(notesOff.count(), 2);
+	}
+
+	void undoStepOfADeletedTrackIsSkipped()
+	{
+		auto* track = addTrack("T");
+		choose(track->midiPort(), {InA}, {});
+		delete track;
+		undo();
+		QVERIFY(!Engine::projectJournal()->canUndo());
+	}
+
+	void projectFileHasNoJournalData()
+	{
+		QTemporaryDir dir;
+		addTrack("T")->midiPort()->subscribeReadablePort(InA, true);
+		QVERIFY(Engine::getSong()->saveProjectFile(dir.filePath("p.mmp")));
+		QFile file(dir.filePath("p.mmp"));
+		QVERIFY(file.open(QIODevice::ReadOnly));
+		QDomDocument doc;
+		QVERIFY(doc.setContent(file.readAll()));
+		const auto ports = doc.elementsByTagName("midiport");
+		QVERIFY(!ports.isEmpty());
+		for (int i = 0; i < ports.size(); ++i) { QVERIFY(!ports.at(i).hasChildNodes()); }
 	}
 };
 
