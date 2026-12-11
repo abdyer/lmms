@@ -28,14 +28,17 @@
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QPointer>
+#include <QRegularExpression>
 #include <QSet>
 #include <QTemporaryDir>
+#include <QTranslator>
 #include <QtTest>
 
 #include "AutomatableModel.h"
 #include "AutomationClip.h"
 #include "ConfigManager.h"
 #include "ControlApi.h"
+#include "ControlKnobTable.h"
 #include "DataFile.h"
 #include "DummyEffect.h"
 #include "Effect.h"
@@ -296,6 +299,84 @@ private:
 		doc.appendChild(root);
 		object->saveState(doc, root);
 		return doc.toString();
+	}
+
+	//! True if a name is one that the socket gives to a knob with no name
+	static bool isSocketName(const QString& name)
+	{
+		for (const auto& entry : controlKnobTable())
+		{
+			if (!entry.socketName) { continue; }
+			const auto parts = QString(entry.socketName).split("%1");
+			auto pattern = QStringList{};
+			for (const auto& part : parts) { pattern << QRegularExpression::escape(part); }
+			if (QRegularExpression("^" + pattern.join("\\d+") + "$").match(name).hasMatch()) { return true; }
+		}
+		return false;
+	}
+
+	//! Checks that each entry of the knob table finds at least one knob, and that
+	//! each list of names has one name for each value. Loads each plugin of the table.
+	void checkKnobTable()
+	{
+		auto plugins = QSet<QString>{};
+		for (const auto& entry : controlKnobTable())
+		{
+			plugins.insert(entry.instrument ? entry.instrument : entry.plugin);
+		}
+		plugins.remove("*");
+		plugins.remove("");
+		plugins.insert("tripleoscillator");
+		auto loaded = QSet<QString>{"", "*"};
+		auto skipped = QStringList{};
+		const auto bass = addInstrumentTrack("Bass");
+		for (const auto& plugin : plugins)
+		{
+			if (m_api->call("add_instrument_track", {{"plugin", plugin}}).ok
+				|| m_api->call("add_effect", {{"target", "tracks/\"Bass\""}, {"plugin", plugin}}).ok)
+			{
+				loaded.insert(plugin);
+			}
+			else { skipped << plugin; }
+		}
+		if (!skipped.isEmpty()) { qWarning() << "These plugins did not load, so their table entries are skipped:" << skipped; }
+		if (!hasTripleOscillator(bass)) { QSKIP("TripleOscillator cannot load in this test executable"); }
+
+		// All knobs of the tracks, their instruments and their effects
+		auto models = std::vector<AutomatableModel*>{};
+		for (auto* track : Engine::getSong()->tracks())
+		{
+			auto objects = std::vector<QObject*>{track};
+			auto* instrumentTrack = dynamic_cast<InstrumentTrack*>(track);
+			if (instrumentTrack->instrument()) { objects.push_back(instrumentTrack->instrument()); }
+			for (auto* effect : instrumentTrack->audioBusHandle()->effects()->effects()) { objects.push_back(effect); }
+			for (auto* object : objects)
+			{
+				for (auto* model : object->findChildren<AutomatableModel*>()) { models.push_back(model); }
+			}
+		}
+
+		auto found = QSet<const ControlKnobTableEntry*>{};
+		for (auto* model : models)
+		{
+			const auto* entry = controlKnobTableEntry(model);
+			if (!entry) { continue; }
+			found.insert(entry);
+			if (!entry->options.empty())
+			{
+				const auto values = static_cast<int>(std::lround(model->maxValue<float>() - model->minValue<float>())) + 1;
+				QVERIFY2(values == static_cast<int>(entry->options.size()),
+					qPrintable(QString("%1 has %2 values and %3 names").arg(model->fullDisplayName())
+						.arg(values).arg(entry->options.size())));
+			}
+		}
+		for (const auto& entry : controlKnobTable())
+		{
+			const auto* plugin = entry.instrument ? entry.instrument : entry.plugin;
+			if (!loaded.contains(plugin)) { continue; }
+			QVERIFY2(found.contains(&entry), qPrintable(QString("No knob for the entry %1 \"%2\" %3")
+				.arg(plugin, entry.text, entry.socketName ? entry.socketName : "")));
+		}
 	}
 
 private slots:
@@ -838,6 +919,12 @@ private slots:
 			{
 				const auto knob = item.toObject();
 				const auto path = knob["path"].toString();
+				QVERIFY2(!knob["name"].toString().isEmpty(), qPrintable("Knob with no name: " + path));
+				// No sibling has the name that the socket gives to a knob with no name
+				if (isSocketName(knob["name"].toString()))
+				{
+					QVERIFY2(!path.contains(QRegularExpression("#\\d+$")), qPrintable("Socket name repeats: " + path));
+				}
 				QVERIFY2(!seen.contains(path), qPrintable("Path listed twice: " + path));
 				seen.insert(path);
 
@@ -3474,11 +3561,10 @@ private slots:
 		const auto effect = addEffect("pattern_editor/\"Kick\"", "delay");
 		QCOMPARE(effect["path"].toString(), QString("pattern_editor/\"Kick\"/effects/\"Delay\""));
 		const auto knobs = allKnobs(effect["path"].toString());
-		// Delay has three tempo-sync knobs. The pair of "Decay" is left out.
-		auto paths = QStringList{};
-		for (const auto& knob : knobs) { paths << knob.toObject()["path"].toString(); }
-		QVERIFY(paths.contains(effect["path"].toString() + "/knobs/\"Numerator\"#2"));
-		QVERIFY(!paths.contains(effect["path"].toString() + "/knobs/\"Numerator\"#3"));
+		// Delay has three tempo-sync knobs. Their "Numerator" and "Denominator" are left out.
+		QVERIFY(!findByName(knobs, "Delay samples").isEmpty());
+		QVERIFY(findByName(knobs, "Numerator").isEmpty());
+		QVERIFY(findByName(knobs, "Denominator").isEmpty());
 
 		// A pattern track has no effects
 		Track::create(Track::Type::Pattern, Engine::getSong())->setName("Beat");
@@ -3506,6 +3592,239 @@ private slots:
 		{
 			QVERIFY(chains.item(i).toElement().firstChildElement("journallingObject").isNull());
 		}
+	}
+
+	// -----------------------------------------------------------------------
+	// Knob data: unit, time_ms, options, unused and description
+	// -----------------------------------------------------------------------
+
+	void knobTableEntriesFindKnobs()
+	{
+		checkKnobTable();
+	}
+
+	void knobTableEntriesFindKnobsInGerman()
+	{
+		// The table compares the translated text, so it must also work in a translated LMMS
+		const auto file = QString(LMMS_TEST_LOCALE_DIR) + "/de.qm";
+		if (!QFileInfo::exists(file)) { QSKIP("de.qm is not built"); }
+		auto translator = QTranslator{};
+		QVERIFY(translator.load(file));
+		QCoreApplication::installTranslator(&translator);
+		checkKnobTable();
+		QCoreApplication::removeTranslator(&translator);
+	}
+
+	void pitchGivesUnitAndTheKnobThatSetsItsRange()
+	{
+		auto* track = addInstrumentTrack("Bass");
+		if (!hasTripleOscillator(track)) { QSKIP("TripleOscillator cannot load in this test executable"); }
+		const auto pitch = QString("tracks/\"Bass\"/knobs/\"Pitch\"");
+		auto knob = ok("list_params", {{"target", pitch}})["knobs"][0].toObject();
+		QCOMPARE(knob["unit"].toString(), QString("cents"));
+		QCOMPARE(knob["max"].toDouble(), 100.0);
+		QVERIFY(knob["description"].toString().contains("\"Pitch range\""));
+
+		const auto range = ok("set_param", {{"knob", "tracks/\"Bass\"/knobs/\"Pitch range\""}, {"value", 12}});
+		QCOMPARE(range["unit"].toString(), QString("semitones"));
+		knob = ok("list_params", {{"target", pitch}})["knobs"][0].toObject();
+		QCOMPARE(knob["unit"].toString(), QString("cents"));
+		QCOMPARE(knob["min"].toDouble(), -1200.0);
+		QCOMPARE(knob["max"].toDouble(), 1200.0);
+	}
+
+	void envelopeAndLfoTimes()
+	{
+		auto* track = addInstrumentTrack("Bass");
+		if (!hasTripleOscillator(track)) { QSKIP("TripleOscillator cannot load in this test executable"); }
+		const auto volume = QString("tracks/\"Bass\"/knobs/\"Envelopes/LFOs\"/\"Volume\"/");
+
+		const auto attack = ok("set_param", {{"knob", volume + "\"Env attack\""}, {"value", 0.5}});
+		QCOMPARE(attack["time_ms"].toDouble(), 1250.0);
+		QVERIFY(!attack.contains("unit"));
+		QCOMPARE(attack["description"].toString(), QString("Time = 5 s x value^2."));
+
+		// The decay uses value x (1 - sustain): 5000 ms x (0.5 x 0.5)^2
+		ok("set_param", {{"knob", volume + "\"Env sustain\""}, {"value", 0.5}});
+		const auto decay = ok("set_param", {{"knob", volume + "\"Env decay\""}, {"value", 0.5}});
+		QCOMPARE(decay["time_ms"].toDouble(), 312.5);
+		QVERIFY(decay["description"].toString().contains("Env sustain"));
+
+		// LFO pre-delay: 20 s x value^2
+		const auto predelay = ok("set_param", {{"knob", volume + "\"LFO pre-delay\""}, {"value", 0.5}});
+		QCOMPARE(predelay["time_ms"].toDouble(), 5000.0);
+
+		// "LFO frequency" is a period: 20 s x value, or 0.2 s x value with x 100 on
+		auto period = ok("set_param", {{"knob", volume + "\"LFO frequency\""}, {"value", 0.1}});
+		QCOMPARE(period["time_ms"].toDouble(), 2000.0);
+		QVERIFY(period["description"].toString().contains("period"));
+		ok("set_param", {{"knob", volume + "\"LFO frequency x 100\""}, {"value", true}});
+		period = ok("list_params", {{"target", volume + "\"LFO frequency\""}})["knobs"][0].toObject();
+		QCOMPARE(period["time_ms"].toDouble(), 20.0);
+
+		// A tempo-sync knob whose value is in ms gives its unit and no time_ms
+		const auto arpTime = ok("list_params", {{"target", "tracks/\"Bass\"/knobs/\"Arpeggio\"/\"Arpeggio time\""}})
+			["knobs"][0].toObject();
+		QCOMPARE(arpTime["unit"].toString(), QString("ms"));
+		QVERIFY(!arpTime.contains("time_ms"));
+	}
+
+	void lfoWaveShapeHasSixNamedValues()
+	{
+		addInstrumentTrack("Bass");
+		const auto shape = ok("list_params", {{"target",
+			"tracks/\"Bass\"/knobs/\"Envelopes/LFOs\"/\"Volume\"/\"LFO wave shape\""}})["knobs"][0].toObject();
+		QCOMPARE(shape["type"].toString(), QString("int"));
+		QCOMPARE(shape["max"].toInt(), 5);
+		QCOMPARE(shape["options"].toArray().size(), 6);
+		QCOMPARE(shape["options"][0].toString(), QString("sine"));
+	}
+
+	void setParamTakesTheNameOfANumber()
+	{
+		auto* track = addPluginTrack("lb302");
+		if (!track) { QSKIP("LB302 did not load"); }
+		const auto waveform = QString("%1/knobs/\"LB302\"/\"Waveform\"").arg(ok("list_tracks")["tracks"][0]["path"].toString());
+		auto knob = ok("list_params", {{"target", waveform}})["knobs"][0].toObject();
+		QCOMPARE(knob["type"].toString(), QString("int"));
+		QCOMPARE(knob["options"].toArray().size(), knob["max"].toInt() + 1);
+		QCOMPARE(knob["options"][0].toString(), QString("saw"));
+
+		knob = ok("set_param", {{"knob", waveform}, {"value", "SINE"}});
+		QCOMPARE(knob["value"].toInt(), 5);
+		knob = ok("set_param", {{"knob", waveform}, {"value", 2}});
+		QCOMPARE(knob["value"].toInt(), 2);
+
+		const auto error = fail("set_param", {{"knob", waveform}, {"value", "wobble"}});
+		QCOMPARE(error.code, int{ControlError::InvalidParams});
+		QCOMPARE(error.data["reason"].toString(), QString("unknown_option"));
+		QCOMPARE(error.data["options"].toArray(), knob["options"].toArray());
+		QCOMPARE(ok("list_params", {{"target", waveform}})["knobs"][0]["value"].toInt(), 2);
+
+		// A knob with no names takes no name
+		const auto noNames = fail("set_param", {{"knob", "tracks/0/knobs/\"Volume\""}, {"value", "loud"}});
+		QCOMPARE(noNames.data["reason"].toString(), QString("bad_value"));
+	}
+
+	void singleStreamedInstrumentMarksUnusedKnobs()
+	{
+		auto* track = addPluginTrack("lb302");
+		if (!track) { QSKIP("LB302 did not load"); }
+		const auto path = ok("list_tracks")["tracks"][0]["path"].toString();
+		const auto envelopes = path + "/knobs/\"Envelopes/LFOs\"";
+
+		const auto groups = ok("list_params", {{"target", path}})["groups"].toArray();
+		QVERIFY(findByName(groups, "Envelopes/LFOs")["description"].toString().contains("step notes"));
+
+		const auto knobs = ok("list_params", {{"target", envelopes}})["knobs"].toArray();
+		const auto knobAt = [&](const QString& knobPath) {
+			for (const auto& knob : knobs)
+			{
+				if (knob.toObject()["path"].toString() == envelopes + "/" + knobPath) { return knob.toObject(); }
+			}
+			[&] { QFAIL(qPrintable("No knob " + knobPath)); }();
+			return QJsonObject{};
+		};
+		const auto attack = knobAt("\"Volume\"/\"Env attack\"");
+		QVERIFY(!attack.contains("unused"));
+		QVERIFY(attack["description"].toString().contains("step notes"));
+		QCOMPARE(attack["time_ms"].toDouble(), 0.0);
+		QCOMPARE(knobAt("\"Volume\"/\"Env release\"")["unused"].toBool(), true);
+		QCOMPARE(knobAt("\"Volume\"/\"LFO frequency\"")["unused"].toBool(), true);
+		QCOMPARE(knobAt("\"Filter enabled\"")["unused"].toBool(), true);
+		QCOMPARE(knobAt("\"Cutoff frequency\"#1")["unused"].toBool(), true);
+		const auto cutoffAmount = knobAt("\"Cutoff frequency\"#0/\"Env mod amount\"");
+		QVERIFY(!cutoffAmount.contains("unused"));
+		QVERIFY(cutoffAmount["description"].toString().contains("step notes"));
+		QCOMPARE(knobAt("\"Volume\"/\"Env mod amount\"")["unused"].toBool(), true);
+
+		const auto lb302 = ok("list_params", {{"target", path + "/knobs/\"LB302\""}})["knobs"].toArray();
+		QCOMPARE(findByName(lb302, "Accent")["unused"].toBool(), true);
+		QVERIFY(!findByName(lb302, "Slide").contains("unused"));
+
+		// TripleOscillator uses its envelopes, so it has no such marks
+		auto* triple = addInstrumentTrack("Lead");
+		if (!hasTripleOscillator(triple)) { QSKIP("TripleOscillator cannot load in this test executable"); }
+		const auto lead = allKnobs("tracks/\"Lead\"");
+		auto unused = QStringList{};
+		for (const auto& knob : lead)
+		{
+			if (knob.toObject()["unused"].toBool()) { unused << knob.toObject()["path"].toString(); }
+			QVERIFY(!knob.toObject()["description"].toString().contains("step notes"));
+		}
+		QCOMPARE(unused, QStringList{"tracks/\"Lead\"/knobs/\"TripleOscillator\"/\"Modulation type 3\""});
+		const auto leadGroups = ok("list_params", {{"target", "tracks/\"Lead\""}})["groups"].toArray();
+		QVERIFY(!findByName(leadGroups, "Envelopes/LFOs")["description"].toString().contains("step notes"));
+		QVERIFY(findByName(leadGroups, "Chords")["description"].toString().contains("\"Chords enabled\""));
+	}
+
+	void knobsWithNoNameGetASocketName()
+	{
+		addInstrumentTrack("Bass");
+		const auto filter = ok("set_param", {{"knob", "tracks/\"Bass\"/knobs/\"Envelopes/LFOs\"/\"Filter enabled\""},
+			{"value", true}});
+		QCOMPARE(filter["name"].toString(), QString("Filter enabled"));
+		QCOMPARE(filter["value"].toBool(), true);
+		QVERIFY(!filter["path"].toString().contains('#'));
+		ok("list_params", {{"target", "tracks/\"Bass\"/knobs/\"Chords\"/\"Chords enabled\""}});
+
+		QVERIFY(isSocketName("String 3 octave"));
+		QVERIFY(!isSocketName("String 3"));
+
+		// The old path with "" stops working
+		const auto old = fail("list_params", {{"target", "tracks/\"Bass\"/knobs/\"Chords\"/\"\""}});
+		QCOMPARE(old.data["reason"].toString(), QString("path_not_found"));
+	}
+
+	void knobsThatAreNeverUsefulAreLeftOut()
+	{
+		auto* track = addInstrumentTrack("Bass");
+		const auto knobs = allKnobs("tracks/\"Bass\"");
+		for (const auto* name : {"Numerator", "Denominator", "Input controller", "Output controller"})
+		{
+			for (const auto& knob : knobs) { QVERIFY2(!knob.toObject()["path"].toString().contains(name), name); }
+		}
+
+		// Automation from the GUI on such a knob gives a target with no handle and no path
+		AutomatableModel* numerator = nullptr;
+		for (auto* model : track->findChildren<AutomatableModel*>())
+		{
+			if (model->displayName() == "Numerator") { numerator = model; break; }
+		}
+		QVERIFY(numerator);
+		auto* clip = addAutomationClip(addAutomationTrack("Auto"), 0);
+		clip->addObject(numerator);
+		const auto targets = ok("get_automation", {{"clip", "tracks/\"Auto\"/clips/0"}})["targets"].toArray();
+		QCOMPARE(targets.size(), 1);
+		QVERIFY(targets[0]["handle"].isNull());
+		QVERIFY(targets[0]["path"].isNull());
+	}
+
+	void automationTargetsGiveTheKnobData()
+	{
+		addInstrumentTrack("Bass");
+		addAutomationClip(addAutomationTrack("Auto"), 0);
+		const auto result = ok("set_automation_targets", {{"clip", "tracks/1/clips/0"},
+			{"add", QJsonArray{"tracks/\"Bass\"/knobs/\"Envelopes/LFOs\"/\"Volume\"/\"Env attack\""}}});
+		const auto target = result["targets"][0].toObject();
+		QCOMPARE(target["time_ms"].toDouble(), 0.0);
+		QCOMPARE(target["description"].toString(), QString("Time = 5 s x value^2."));
+		addAutomationClip(Engine::getSong()->tracks()[1], 192);
+		const auto pitch = ok("set_automation_targets", {{"clip", "tracks/1/clips/1"},
+			{"add", QJsonArray{"tracks/\"Bass\"/knobs/\"Pitch\""}}})["targets"].toArray()[0].toObject();
+		QCOMPARE(pitch["unit"].toString(), QString("cents"));
+	}
+
+	void effectKnobsGiveTheirUnit()
+	{
+		if (!hasEffects()) { QSKIP("The effects cannot load in this test executable"); }
+		const auto effect = addEffect("mixer/0", "compressor");
+		const auto knobs = allKnobs(effect["path"].toString());
+		QCOMPARE(findByName(knobs, "Threshold")["unit"].toString(), QString("dB"));
+		QCOMPARE(findByName(knobs, "Attack")["unit"].toString(), QString("ms"));
+		QVERIFY(!findByName(knobs, "Ratio").contains("unit"));
+		QVERIFY(findByName(knobs, "Ratio")["description"].toString().contains(":1"));
+		QCOMPARE(findByName(knobs, "Stereo Link")["options"].toArray().size(), 5);
 	}
 
 	void methodsListAllThirtySixMethods()

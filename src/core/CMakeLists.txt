@@ -2,6 +2,7 @@ set(CONTROL_SOCKET_SRCS)
 if(LMMS_HAVE_CONTROL_SOCKET)
 	set(CONTROL_SOCKET_SRCS
 		core/ControlApi.cpp
+		core/ControlKnobTable.cpp
 		core/ControlServer.cpp
 	)
 endif()

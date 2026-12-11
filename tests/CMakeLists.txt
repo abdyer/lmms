@@ -56,6 +56,11 @@ if(LMMS_HAVE_CONTROL_SOCKET)
 		add_dependencies(ControlApiTest cmt)
 		target_compile_definitions(ControlApiTest PRIVATE LMMS_TEST_CMT)
 	endif()
+	# The knob table test loads the German translation
+	target_compile_definitions(ControlApiTest PRIVATE LMMS_TEST_LOCALE_DIR="${CMAKE_SOURCE_DIR}/data/locale")
+	if(TARGET de.qm)
+		add_dependencies(ControlApiTest de.qm)
+	endif()
 	set_target_properties(ControlApiTest PROPERTIES ENABLE_EXPORTS ON)
 	set_tests_properties(ControlApiTest PROPERTIES
 		ENVIRONMENT "LMMS_PLUGIN_DIR=${CMAKE_BINARY_DIR}/plugins"

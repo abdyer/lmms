@@ -52,6 +52,7 @@
 #include "AutomationClip.h"
 #include "Clip.h"
 #include "ComboBoxModel.h"
+#include "ControlKnobTable.h"
 #include "DummyEffect.h"
 #include "Effect.h"
 #include "EffectChain.h"
@@ -476,6 +477,8 @@ struct KnobNode
 	//! Set when siblings have the same name: 0, 1, ... in tree order
 	std::optional<int> occurrence;
 	AutomatableModel* knob = nullptr;
+	//! The model of a group, for its description
+	const Model* model = nullptr;
 	std::vector<std::unique_ptr<KnobNode>> children;
 
 	//! The path segment of this node, with "#<n>" if its name is repeated
@@ -510,6 +513,9 @@ void addKnobNodes(QObject* object, KnobNode& parent)
 		auto* target = &parent;
 		auto* knob = dynamic_cast<AutomatableModel*>(child);
 		auto* model = qobject_cast<Model*>(child);
+		const auto data = knob ? controlKnobData(knob) : ControlKnobData{};
+		// A knob that is never useful to a client is not in the tree
+		if (data.leftOut) { continue; }
 		if (knob || (model && !model->displayName().isEmpty()))
 		{
 			auto node = std::make_unique<KnobNode>();
@@ -517,7 +523,10 @@ void addKnobNodes(QObject* object, KnobNode& parent)
 			// plugin, so that name can be the same as the name of the instrument group.
 			// A fixed name keeps the paths different, also after a rename of the track.
 			node->name = qobject_cast<MidiPort*>(child) ? QStringLiteral("MIDI") : model->displayName();
+			// A knob with no name gets a name in the socket only
+			if (!data.socketName.isEmpty()) { node->name = data.socketName; }
 			node->knob = knob;
+			node->model = model;
 			target = node.get();
 			parent.children.push_back(std::move(node));
 		}
@@ -1142,6 +1151,21 @@ struct KnobRef
 	QString path;
 };
 
+//! Adds the fields of the knob table: unit, time_ms, options, unused and
+//! description. A field is there only if it has a value.
+void addKnobData(QJsonObject& entry, const AutomatableModel* knob)
+{
+	const auto data = controlKnobData(knob);
+	if (!data.unit.isEmpty()) { entry["unit"] = data.unit; }
+	if (data.timeMs) { entry["time_ms"] = std::round(*data.timeMs * 1000.) / 1000.; }
+	if (!data.options.isEmpty() && !entry.contains("options"))
+	{
+		entry["options"] = QJsonArray::fromStringList(data.options);
+	}
+	if (data.unused) { entry["unused"] = true; }
+	if (!data.description.isEmpty()) { entry["description"] = data.description; }
+}
+
 QJsonObject knobEntry(const Addressing& addressing, const KnobRef& ref)
 {
 	auto* knob = ref.knob;
@@ -1193,6 +1217,7 @@ QJsonObject knobEntry(const Addressing& addressing, const KnobRef& ref)
 	entry["log_scale"] = knob->isScaleLogarithmic();
 	entry["automated"] = knob->isAutomated();
 	entry["controlled"] = knob->controllerConnection() != nullptr;
+	addKnobData(entry, knob);
 	return entry;
 }
 
@@ -1642,11 +1667,14 @@ QJsonObject listParams(const QJsonObject& raw, const Context& context)
 			}
 			if (!child->children.empty())
 			{
-				groups.append(QJsonObject{
+				auto group = QJsonObject{
 					{"path", Addressing::knobPath(ownerPath, {child->segment()})},
 					{"name", child->name},
 					{"count", child->knobCount() - (child->knob ? 1 : 0)},
-				});
+				};
+				const auto description = child->model ? controlGroupDescription(child->model) : QString{};
+				if (!description.isEmpty()) { group["description"] = description; }
+				groups.append(group);
 			}
 		}
 		return {{"target", addressing.ref(target.owner)}, {"knobs", knobs}, {"groups", groups}};
@@ -2369,6 +2397,17 @@ float knobValue(AutomatableModel* knob, const QJsonValue& value)
 		}
 		return number;
 	}
+	// A number knob with names for its values takes the name too
+	const auto names = controlKnobData(knob).options;
+	if (value.isString() && !names.isEmpty())
+	{
+		for (auto i = 0; i < names.size(); ++i)
+		{
+			if (names[i].compare(value.toString(), Qt::CaseInsensitive) == 0) { return knob->minValue<float>() + i; }
+		}
+		raiseParam("value", QString("'%1' is not an option of this knob.").arg(value.toString()),
+			{{"reason", "unknown_option"}, {"options", QJsonArray::fromStringList(names)}});
+	}
 	if (!value.isDouble()) { raiseParam("value", "The value must be a number.", {{"reason", "bad_value"}}); }
 	const auto number = value.toDouble();
 	if (dynamic_cast<IntModel*>(knob) && number != std::floor(number))
@@ -2783,6 +2822,7 @@ QJsonArray automationTargets(const Addressing& addressing, const AutomationClip*
 		auto entry = QJsonObject{{"name", object->fullDisplayName()}};
 		entry["handle"] = ref ? QJsonValue{addressing.handle("knob", object)} : QJsonValue{};
 		entry["path"] = ref ? QJsonValue{ref->path} : QJsonValue{};
+		if (ref) { addKnobData(entry, object); }
 		list.append(entry);
 	}
 	return list;
