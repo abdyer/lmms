@@ -2447,7 +2447,7 @@ void rescalePoints(AutomationClip* clip, float oldMin, float oldMax, float newMi
 
 //! Links knobs to an automation clip and unlinks them. Removes happen before
 //! adds, and an error changes nothing. No undo step: the GUI takes none, and the
-//! clip state that undo restores does not relink knobs.
+//! clip state that undo restores does not unlink knobs.
 //! The same as in the GUI: a link to a clip with no points adds a point at 0
 //! with the value of the knob, and an unlink of the last knob moves the points
 //! into the range 0 to 1.
@@ -2670,6 +2670,16 @@ QJsonObject setLoop(const QJsonObject& raw, const Context&)
 	return loopEntry(timeline);
 }
 
+//! Links the automation clips again to the knobs that an undo or a redo made
+//! again. ProjectJournal does this only after the undo of a state that contains
+//! an automation clip.
+void relinkAutomation()
+{
+	// The audio thread reads the knobs of a clip with no lock
+	const auto guard = Engine::audioEngine()->requestChangesGuard();
+	AutomationClip::resolveAllIDs();
+}
+
 //! Undoes the most recent change in LMMS, which can be the user's own edit
 QJsonObject undo(const QJsonObject& raw, const Context&)
 {
@@ -2680,6 +2690,7 @@ QJsonObject undo(const QJsonObject& raw, const Context&)
 		raise(ControlError::NotAllowed, "There is nothing to undo.", {{"reason", "nothing_to_undo"}});
 	}
 	journal->undo();
+	relinkAutomation();
 	return {};
 }
 
@@ -2692,6 +2703,7 @@ QJsonObject redo(const QJsonObject& raw, const Context&)
 		raise(ControlError::NotAllowed, "There is nothing to redo.", {{"reason", "nothing_to_redo"}});
 	}
 	journal->redo();
+	relinkAutomation();
 	return {};
 }
 

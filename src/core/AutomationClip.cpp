@@ -1016,12 +1016,13 @@ void AutomationClip::resolveAllIDs()
 				auto a = dynamic_cast<AutomationClip*>(clip);
 				if( a )
 				{
+					// A clip that undo restored keeps its links, so addObject must look for duplicates
 					for (const auto& id : a->m_idsToResolve)
 					{
 						JournallingObject* o = Engine::projectJournal()->journallingObject(id);
 						if( o && dynamic_cast<AutomatableModel *>( o ) )
 						{
-							a->addObject( dynamic_cast<AutomatableModel *>( o ), false );
+							a->addObject( dynamic_cast<AutomatableModel *>( o ) );
 						}
 						else
 						{
@@ -1030,7 +1031,7 @@ void AutomationClip::resolveAllIDs()
 							o = Engine::projectJournal()->journallingObject(ProjectJournal::idFromSave(id));
 							if( o && dynamic_cast<AutomatableModel *>( o ) )
 							{
-								a->addObject( dynamic_cast<AutomatableModel *>( o ), false );
+								a->addObject( dynamic_cast<AutomatableModel *>( o ) );
 							}
 							else
 							{
@@ -1039,7 +1040,7 @@ void AutomationClip::resolveAllIDs()
 								o = Engine::projectJournal()->journallingObject(ProjectJournal::idToSave(id));
 								if( o && dynamic_cast<AutomatableModel *>( o ) )
 								{
-									a->addObject( dynamic_cast<AutomatableModel *>( o ), false );
+									a->addObject( dynamic_cast<AutomatableModel *>( o ) );
 								}
 							}
 						}

@@ -27,6 +27,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
+#include <QPointer>
 #include <QSet>
 #include <QTemporaryDir>
 #include <QtTest>
@@ -1923,6 +1924,8 @@ private slots:
 			}
 		}
 		QVERIFY2(!knobHandle.isEmpty(), "AFP has no Amplify knob");
+		auto* clip = addAutomationClip(addAutomationTrack("Auto"), 0);
+		ok("set_automation_targets", {{"clip", "tracks/1/clips/0"}, {"add", QJsonArray{knobPath}}});
 
 		Engine::projectJournal()->clearJournal();
 		ok("load_file", {{"track", "tracks/0"}, {"path", second}});
@@ -1935,6 +1938,8 @@ private slots:
 		QCOMPARE(error.code, int{ControlError::NotFound});
 		qInfo() << "A knob handle after undo of a load gives" << error.data["reason"].toString();
 		ok("list_params", {{"target", knobPath}});
+		// The automation is linked to the new knob
+		QCOMPARE(clip->objects().size(), std::size_t{1});
 	}
 
 	void loadFileIntoSlicerT()
@@ -2997,6 +3002,44 @@ private slots:
 
 		// No undo step: the GUI takes none, and undo does not restore links
 		QVERIFY(!Engine::projectJournal()->canUndo());
+	}
+
+	void undoAndRedoOfTrackKeepAutomationOfItsKnobs()
+	{
+		auto* bass = addInstrumentTrack("Bass");
+		if (!hasTripleOscillator(bass)) { QSKIP("TripleOscillator cannot load in this test executable"); }
+		auto* clip = addAutomationClip(addAutomationTrack("Auto"), 0);
+		const auto knob = QString("tracks/0/knobs/\"TripleOscillator\"/\"Osc 1 volume\"");
+		ok("set_automation_targets", {{"clip", "tracks/1/clips/0"}, {"add", QJsonArray{knob}}});
+		const auto oldKnob = QPointer<AutomatableModel>(clip->objects()[0]);
+		Engine::projectJournal()->clearJournal();
+		ok("rename_track", {{"track", "tracks/0"}, {"name", "Low"}});
+
+		// The state of the track has no automation clip. Its undo and its redo make
+		// the instrument and its knobs again.
+		for (const auto* method : {"undo", "redo", "undo"})
+		{
+			QCOMPARE(ok(method), QJsonObject{});
+			QVERIFY(oldKnob.isNull());
+			QCOMPARE(clip->objects().size(), std::size_t{1});
+			const auto targets = ok("get_automation", {{"clip", "tracks/1/clips/0"}})["targets"].toArray();
+			QCOMPARE(targets.size(), 1);
+			const auto knobs = ok("list_params", {{"target", knob}})["knobs"].toArray();
+			QCOMPARE(targets[0].toObject()["handle"], knobs[0].toObject()["handle"]);
+		}
+	}
+
+	void undoAndRedoOfClipLinkEachKnobOnce()
+	{
+		auto* clip = volumeClip();
+		Engine::projectJournal()->clearJournal();
+		ok("set_automation", {{"clip", "tracks/1/clips/0"}, {"add", QJsonArray{point(0, 50)}}});
+
+		for (const auto* method : {"undo", "redo", "undo", "redo"})
+		{
+			QCOMPARE(ok(method), QJsonObject{});
+			QCOMPARE(clip->objects().size(), std::size_t{1});
+		}
 	}
 
 	void setAutomationTargetsUnlinkLastKnobRescalesPoints()
