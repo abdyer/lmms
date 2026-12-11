@@ -64,6 +64,14 @@ private:
 	const bool m_wasJournalling;
 };
 
+
+//! True if @p ports, a saved list with commas between the names, has the device @p port.
+//! Do not split the list: a device name can contain a comma.
+bool isInSavedList(const QString& ports, const QString& port)
+{
+	return QString(',' + ports + ',').contains(',' + port + ',');
+}
+
 } // namespace
 
 
@@ -276,39 +284,30 @@ void MidiPort::loadSettings( const QDomElement& thisElement )
 	m_fixedOutputNoteModel.loadSettings( thisElement, "fixedoutputnote" );
 	m_outputProgramModel.loadSettings( thisElement, "outputprogram" );
 	m_baseVelocityModel.loadSettings( thisElement, "basevelocity" );
-	m_readableModel.loadSettings( thisElement, "readable" );
+	loadReadable( thisElement );
 	m_writableModel.loadSettings( thisElement, "writable" );
-
-	// With a raw driver the switch can be on automatically. If it is also on in the
-	// settings, it is a choice. (If it is off there, the assignment is gone now.)
-	if( m_isAutomaticallyAssigned && m_automaticPort.isEmpty() )
-	{
-		m_automaticIsChosen = true;
-	}
 
 	// restore connections
 
 	if( isInputEnabled() )
 	{
-		QStringList rp = thisElement.attribute( "inports" ).split( ',' );
-		for( Map::ConstIterator it = m_readablePorts.begin(); it != m_readablePorts.end(); ++it )
+		const auto chosen = thisElement.attribute( "inports" );
+		for( const auto& port : m_readablePorts.keys() )
 		{
-			if( isReadablePortChosen( it.key() ) != ( rp.indexOf( it.key() ) != -1 ) )
-			{
-				subscribeReadablePort( it.key() );
-			}
+			chooseReadablePort( port, isInSavedList( chosen, port ) );
 		}
 		emit readablePortsChanged();
 	}
 
 	if( isOutputEnabled() )
 	{
-		QStringList wp = thisElement.attribute( "outports" ).split( ',' );
-		for( Map::ConstIterator it = m_writablePorts.begin(); it != m_writablePorts.end(); ++it )
+		const auto chosen = thisElement.attribute( "outports" );
+		for( const auto& port : m_writablePorts.keys() )
 		{
-			if( it.value() != ( wp.indexOf( it.key() ) != -1 ) )
+			const bool choose = isInSavedList( chosen, port );
+			if( m_writablePorts[port] != choose )
 			{
-				subscribeWritablePort( it.key() );
+				subscribeWritablePort( port, choose );
 			}
 		}
 		emit writablePortsChanged();
@@ -323,6 +322,29 @@ void MidiPort::loadSettings( const QDomElement& thisElement )
 	}
 }
 
+
+
+
+
+void MidiPort::loadReadable( const QDomElement& thisElement )
+{
+	if( !m_isAutomaticallyAssigned )
+	{
+		m_readableModel.loadSettings( thisElement, "readable" );
+		return;
+	}
+
+	// The automatic connection needs the switch, and the settings must not change that
+	// connection. So the switch stays on, and nobody gets a signal.
+	const auto journallingBlocker = JournallingBlocker( m_readableModel );
+	const auto signalBlocker = QSignalBlocker( m_readableModel );
+	m_readableModel.loadSettings( thisElement, "readable" );
+	if( m_automaticPort.isEmpty() )
+	{
+		m_automaticIsChosen = m_readableModel.value();
+	}
+	m_readableModel.setValue( true );
+}
 
 
 

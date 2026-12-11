@@ -335,6 +335,113 @@ private slots:
 		addTrack("Other");
 		QVERIFY(clone->midiPort()->isReadable());
 	}
+
+	void restoreDisconnectsDevices()
+	{
+		auto* track = addTrack("T");
+		auto* port = track->midiPort();
+		port->subscribeReadablePort(InA, true);
+		port->subscribeWritablePort(OutA, true);
+		Engine::projectJournal()->clearJournal();
+		track->addJournalCheckPoint();
+		port->subscribeReadablePort(InA, false);
+		port->subscribeReadablePort(InB, true);
+		port->subscribeWritablePort(OutA, false);
+		port->subscribeWritablePort(OutB, true);
+
+		Engine::projectJournal()->undo();
+		QCOMPARE(m_midi->inputsOf(port), QStringList{InA});
+		QCOMPARE(m_midi->outputsOf(port), QStringList{OutA});
+		Engine::projectJournal()->redo();
+		QCOMPARE(m_midi->inputsOf(port), QStringList{InB});
+		QCOMPARE(m_midi->outputsOf(port), QStringList{OutB});
+	}
+
+	void commaInADeviceNameSurvivesSaveAndLoad()
+	{
+		const auto comma = QString("Acme, Inc:In");
+		const auto commaOut = QString("Acme, Inc:Out");
+		m_midi = new FakeMidiClient({InA, comma, InB, "Inc:In"}, {OutA, commaOut});
+		Engine::audioEngine()->setMidiClient(m_midi, "Fake MIDI");
+		auto* port = addTrack("T")->midiPort();
+		port->subscribeReadablePort(comma, true);
+		port->subscribeReadablePort(InB, true);
+		port->subscribeWritablePort(commaOut, true);
+
+		QTemporaryDir dir;
+		const auto file = dir.filePath("p.mmp");
+		QVERIFY(Engine::getSong()->saveProjectFile(file));
+		Engine::getSong()->loadProject(file);
+		port = findTrack("T")->midiPort();
+		QCOMPARE(m_midi->inputsOf(port), (QStringList{comma, InB}));
+		QCOMPARE(m_midi->outputsOf(port), QStringList{commaOut});
+	}
+
+	void fileFormatOfDevicesDoesNotChange()
+	{
+		auto* track = addTrack("T");
+		track->midiPort()->subscribeReadablePort(InA, true);
+		track->midiPort()->subscribeReadablePort(InB, true);
+		QCOMPARE(savedInputs(track), QString("Fake A:In,Fake B:In"));
+	}
+
+	void restoreDoesNotChangeTheAutomaticConnection()
+	{
+		setAutomaticDevice(InA);
+		auto* track = addTrack("T");
+		auto* other = addTrack("U");
+		auto* port = track->midiPort();
+		Engine::projectJournal()->clearJournal();
+		track->addJournalCheckPoint(); // no device
+		port->subscribeReadablePort(InA, true);
+		track->addJournalCheckPoint(); // A is a choice
+		port->subscribeReadablePort(InA, false);
+		track->autoAssignMidiDevice(true);
+
+		Engine::projectJournal()->undo();
+		QVERIFY(port->isAutomaticallyAssigned());
+		QCOMPARE(port->chosenReadablePorts(), QStringList{InA});
+		Engine::projectJournal()->undo();
+		QVERIFY(port->isAutomaticallyAssigned());
+		QVERIFY(port->chosenReadablePorts().isEmpty());
+		QCOMPARE(m_midi->inputsOf(port), QStringList{InA});
+		other->autoAssignMidiDevice(true);
+		QVERIFY(m_midi->inputsOf(port).isEmpty());
+	}
+
+	void restoreWithTheSwitchOffKeepsTheAutomaticConnection_data()
+	{
+		QTest::addColumn<bool>("raw");
+		QTest::newRow("device list") << false;
+		QTest::newRow("raw driver") << true;
+	}
+
+	void restoreWithTheSwitchOffKeepsTheAutomaticConnection()
+	{
+		QFETCH(bool, raw);
+		if (raw) { useRawDriver(); }
+		auto* track = addTrack("T");
+		auto* other = addTrack("U");
+		auto* port = track->midiPort();
+		QVERIFY(!port->isReadable());
+		track->addJournalCheckPoint();
+		setAutomaticDevice(InA);
+		track->autoAssignMidiDevice(true);
+		if (!raw) { port->subscribeReadablePort(InB, true); }
+
+		Engine::projectJournal()->undo();
+		QVERIFY(port->isAutomaticallyAssigned());
+		QVERIFY(port->isReadable());
+		QVERIFY(port->isInputEnabled());
+		QVERIFY(port->chosenReadablePorts().isEmpty());
+		if (!raw) { QCOMPARE(m_midi->inputsOf(port), QStringList{InA}); }
+		QVERIFY(!Engine::projectJournal()->canUndo());
+
+		other->autoAssignMidiDevice(true);
+		QVERIFY(!port->isAutomaticallyAssigned());
+		if (raw) { QVERIFY(!port->isReadable()); }
+		else { QVERIFY(m_midi->inputsOf(port).isEmpty()); }
+	}
 };
 
 QTEST_GUILESS_MAIN(MidiPortTest)

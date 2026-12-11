@@ -194,6 +194,7 @@ private slots:
 
 
 private:
+	void loadReadable( const QDomElement& thisElement );
 	void connectReadablePort( const QString& port, bool connect );
 	void clearAutomaticAssignment();
 
