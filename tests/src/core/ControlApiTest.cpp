@@ -22,6 +22,8 @@
  *
  */
 
+#include <algorithm>
+
 #include <QDir>
 #include <QDomDocument>
 #include <QFile>
@@ -30,6 +32,7 @@
 #include <QPointer>
 #include <QRegularExpression>
 #include <QSet>
+#include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTranslator>
 #include <QtTest>
@@ -50,10 +53,12 @@
 #include "Effect.h"
 #include "EffectChain.h"
 #include "Engine.h"
+#include "FakeMidiClient.h"
 #include "Instrument.h"
 #include "InstrumentTrack.h"
 #include "lmmsconfig.h"
 #include "MidiClip.h"
+#include "MidiDummy.h"
 #include "Mixer.h"
 #include "Note.h"
 #include "NotePlayHandle.h"
@@ -74,6 +79,8 @@ class ControlApiTest : public QObject
 	Q_OBJECT
 private:
 	ControlApi* m_api = nullptr;
+	//! The fake MIDI client of the test that called useFakeMidi(), or nullptr
+	FakeMidiClient* m_midi = nullptr;
 	//! The home folder of the test. See initTestCase().
 	QTemporaryDir m_home;
 
@@ -452,6 +459,85 @@ private:
 		return value;
 	}
 
+	//! Puts in a MIDI driver with a device list. Call it before you make the tracks.
+	FakeMidiClient* useFakeMidi()
+	{
+		m_midi = new FakeMidiClient({"APC Key 25:APC Key 25", "IAC Driver:Bus 1", "Synth, Port 1"},
+			{"APC Key 25:APC Key 25", "IAC Driver:Bus 1"});
+		Engine::audioEngine()->setMidiClient(m_midi, "Fake MIDI");
+		return m_midi;
+	}
+
+	static void setAutomaticDevice(const QString& device)
+	{
+		ConfigManager::inst()->setValue("midi", "midiautoassign", device);
+	}
+
+	//! Adds a track with TripleOscillator through the API and gives its path
+	QString addMidiTrack(const QString& name)
+	{
+		auto* track = addInstrumentTrack(name);
+		Engine::projectJournal()->clearJournal();
+		return QString("tracks/%1").arg(trackIndex(track));
+	}
+
+	static int trackIndex(const Track* track)
+	{
+		const auto& tracks = Engine::getSong()->tracks();
+		return static_cast<int>(std::find(tracks.begin(), tracks.end(), track) - tracks.begin());
+	}
+
+	//! The "midi" part of the list_tracks entry of a track
+	QJsonObject midiOf(const QString& track)
+	{
+		return ok("list_tracks")["tracks"].toArray()[track.section('/', 1).toInt()].toObject()["midi"].toObject();
+	}
+
+	static QStringList strings(const QJsonValue& value)
+	{
+		auto list = QStringList{};
+		for (const auto& item : value.toArray()) { list << item.toString(); }
+		return list;
+	}
+
+	static QStringList inputNames(const QJsonObject& list)
+	{
+		auto names = QStringList{};
+		for (const auto& item : list["inputs"].toArray()) { names << item.toObject()["name"].toString(); }
+		return names;
+	}
+
+	//! Calls set_midi_devices, which must fail, and checks that the call changed nothing
+	ControlError failMidiDevices(const QString& track, const QJsonObject& lists)
+	{
+		auto params = lists;
+		params["track"] = track;
+		const auto before = midiOf(track);
+		const auto error = fail("set_midi_devices", params);
+		[&] { QCOMPARE(midiOf(track), before); }();
+		[&] { QVERIFY(!Engine::projectJournal()->canUndo()); }();
+		return error;
+	}
+
+	//! Saves the project and gives the "inports" and "outports" of each track by name, from the file
+	QMap<QString, QStringList> savedDevices(const QString& file)
+	{
+		ok("save_project", {{"path", file}, {"overwrite", true}});
+		auto doc = QDomDocument{};
+		QFile in(file);
+		[&] { QVERIFY(in.open(QIODevice::ReadOnly)); }();
+		[&] { QVERIFY(bool(doc.setContent(&in))); }();
+		auto devices = QMap<QString, QStringList>{};
+		const auto tracks = doc.elementsByTagName("track");
+		for (auto i = 0; i < tracks.size(); ++i)
+		{
+			const auto track = tracks.at(i).toElement();
+			const auto port = track.elementsByTagName("midiport").at(0).toElement();
+			devices[track.attribute("name")] = QStringList{port.attribute("inports"), port.attribute("outports")};
+		}
+		return devices;
+	}
+
 	//! Links a knob to a controller as the GUI does
 	static void linkInLmms(AutomatableModel* knob, Controller* controller)
 	{
@@ -498,6 +584,16 @@ private slots:
 	void init()
 	{
 		Engine::getSong()->clearProject();
+	}
+
+	void cleanup()
+	{
+		if (!m_midi) { return; }
+		// Delete the tracks first, so that no port has the fake client
+		Engine::getSong()->clearProject();
+		setAutomaticDevice("none");
+		Engine::audioEngine()->setMidiClient(new MidiDummy, MidiDummy::name());
+		m_midi = nullptr;
 	}
 
 	void methodsListTheReadMethods()
@@ -5122,16 +5218,445 @@ private slots:
 		QCOMPARE(peakTargets(peakPath), QStringList{});
 	}
 
-	void methodsListAllFortyFourMethods()
+	// -----------------------------------------------------------------------
+	// MIDI devices
+	// -----------------------------------------------------------------------
+
+	void listMidiDevicesGivesNamesAndAutomaticMark()
+	{
+		useFakeMidi();
+		setAutomaticDevice("IAC Driver:Bus 1");
+		const auto list = ok("list_midi_devices");
+		QCOMPARE(list["driver"].toString(), QString("Fake MIDI"));
+		QCOMPARE(list["has_device_list"].toBool(), true);
+		const auto inputs = list["inputs"].toArray();
+		QCOMPARE(inputs.size(), 3);
+		QCOMPARE(inputs[0].toObject(), (QJsonObject{{"name", "APC Key 25:APC Key 25"}, {"automatic", false}}));
+		QCOMPARE(inputs[1].toObject(), (QJsonObject{{"name", "IAC Driver:Bus 1"}, {"automatic", true}}));
+		QCOMPARE(inputs[2].toObject(), (QJsonObject{{"name", "Synth, Port 1"}, {"automatic", false}}));
+		QCOMPARE(list["outputs"].toArray(), (QJsonArray{QJsonObject{{"name", "APC Key 25:APC Key 25"}},
+			QJsonObject{{"name", "IAC Driver:Bus 1"}}}));
+	}
+
+	void listMidiDevicesOfRawDriver()
+	{
+		const auto list = ok("list_midi_devices");
+		QCOMPARE(list["driver"].toString(), Engine::audioEngine()->midiClientName());
+		QCOMPARE(list["has_device_list"].toBool(), false);
+		QCOMPARE(list["inputs"].toArray(), QJsonArray{});
+		QCOMPARE(list["outputs"].toArray(), QJsonArray{});
+	}
+
+	void listTracksGivesMidiOfInstrumentTracks()
+	{
+		useFakeMidi();
+		addMidiTrack("Kick");
+		auto* sample = Track::create(Track::Type::Sample, Engine::getSong());
+		const auto tracks = ok("list_tracks")["tracks"].toArray();
+		QCOMPARE(tracks[0].toObject()["midi"].toObject(), (QJsonObject{{"receive", false}, {"send", false},
+			{"inputs", QJsonArray{}}, {"outputs", QJsonArray{}}, {"automatic_input", QJsonValue::Null}}));
+		QVERIFY(!tracks[trackIndex(sample)].toObject().contains("midi"));
+	}
+
+	void listTracksGivesAutomaticInput()
+	{
+		useFakeMidi();
+		setAutomaticDevice("APC Key 25:APC Key 25");
+		const auto kick = addMidiTrack("Kick");
+		dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks()[0])->autoAssignMidiDevice(true);
+		const auto midi = midiOf(kick);
+		QCOMPARE(midi["receive"].toBool(), true);
+		QCOMPARE(midi["inputs"].toArray(), QJsonArray{});
+		QCOMPARE(midi["automatic_input"].toString(), QString("APC Key 25:APC Key 25"));
+	}
+
+	void listMidiDevicesGivesRepeatedNameOnce()
+	{
+		m_midi = new FakeMidiClient({"Bus", "Bus", "Keys"}, {"Bus", "Bus"});
+		Engine::audioEngine()->setMidiClient(m_midi, "Fake MIDI");
+		const auto list = ok("list_midi_devices");
+		QCOMPARE(inputNames(list), (QStringList{"Bus", "Keys"}));
+		QCOMPARE(list["outputs"].toArray(), (QJsonArray{QJsonObject{{"name", "Bus"}}}));
+	}
+
+	void listTracksGivesMidiOfRawDriver()
+	{
+		const auto kick = addMidiTrack("Kick");
+		const auto midi = midiOf(kick);
+		QCOMPARE(midi["inputs"].toArray(), QJsonArray{});
+		QVERIFY(midi["automatic_input"].isNull());
+	}
+
+	void setMidiDevicesConnectsInput()
+	{
+		auto* midi = useFakeMidi();
+		const auto kick = addMidiTrack("Kick");
+		const auto acid = addMidiTrack("Acid");
+		auto* kickTrack = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks()[0]);
+		auto* acidTrack = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks()[1]);
+		const auto entry = ok("set_midi_devices", {{"track", kick}, {"inputs", QJsonArray{"APC Key 25:APC Key 25"}}});
+		QCOMPARE(entry["name"].toString(), QString("Kick"));
+		QCOMPARE(entry["handle"], ok("list_tracks")["tracks"].toArray()[0].toObject()["handle"]);
+		const auto result = entry["midi"].toObject();
+		QCOMPARE(result["receive"].toBool(), true);
+		QCOMPARE(strings(result["inputs"]), QStringList{"APC Key 25:APC Key 25"});
+		QCOMPARE(strings(result["outputs"]), QStringList{});
+		QCOMPARE(midiOf(kick), result);
+
+		auto kickNotes = QSignalSpy(kickTrack, &InstrumentTrack::midiNoteOn);
+		auto acidNotes = QSignalSpy(acidTrack, &InstrumentTrack::midiNoteOn);
+		midi->receive("IAC Driver:Bus 1", MidiEvent(MidiNoteOn, 0, 60, 100));
+		midi->receive("APC Key 25:APC Key 25", MidiEvent(MidiNoteOn, 0, 61, 100));
+		QCOMPARE(kickNotes.count(), 1);
+		QCOMPARE(acidNotes.count(), 0);
+		midi->receive("APC Key 25:APC Key 25", MidiEvent(MidiNoteOff, 0, 61, 0));
+		QCOMPARE(strings(midiOf(acid)["inputs"]), QStringList{});
+	}
+
+	void setMidiDevicesReplacesAddsAndRemoves()
+	{
+		auto* midi = useFakeMidi();
+		const auto kick = addMidiTrack("Kick");
+		auto* port = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks()[0])->midiPort();
+		const auto apc = QString("APC Key 25:APC Key 25");
+		const auto iac = QString("IAC Driver:Bus 1");
+		const auto set = [&](const QString& param, const QStringList& devices) {
+			return strings(ok("set_midi_devices", {{"track", kick},
+				{param, QJsonArray::fromStringList(devices)}})["midi"].toObject()[param]);
+		};
+
+		for (const auto* param : {"inputs", "outputs"})
+		{
+			const auto connected = [&] {
+				return QString(param) == "inputs" ? midi->inputsOf(port) : midi->outputsOf(port);
+			};
+			QCOMPARE(set(param, {apc}), QStringList{apc});
+			QCOMPARE(set(param, {iac}), QStringList{iac});
+			QCOMPARE(connected(), QStringList{iac});
+			QCOMPARE(set(param, {iac, apc}), (QStringList{apc, iac}));
+			QCOMPARE(connected(), (QStringList{apc, iac}));
+			QCOMPARE(set(param, {apc}), QStringList{apc});
+			QCOMPARE(connected(), QStringList{apc});
+			QCOMPARE(set(param, {}), QStringList{});
+			QCOMPARE(connected(), QStringList{});
+		}
+	}
+
+	void setMidiDevicesKeepsMissingList()
+	{
+		auto* midi = useFakeMidi();
+		const auto kick = addMidiTrack("Kick");
+		auto* port = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks()[0])->midiPort();
+		ok("set_midi_devices", {{"track", kick}, {"inputs", QJsonArray{"APC Key 25:APC Key 25"}},
+			{"outputs", QJsonArray{"IAC Driver:Bus 1"}}});
+		ok("set_midi_devices", {{"track", kick}, {"outputs", QJsonArray{"APC Key 25:APC Key 25"}}});
+		QCOMPARE(midi->inputsOf(port), QStringList{"APC Key 25:APC Key 25"});
+		ok("set_midi_devices", {{"track", kick}, {"inputs", QJsonArray{}}});
+		QCOMPARE(midi->outputsOf(port), QStringList{"APC Key 25:APC Key 25"});
+		QCOMPARE(midiOf(kick)["outputs"].toArray(), QJsonArray{"APC Key 25:APC Key 25"});
+	}
+
+	void setMidiDevicesSendsToOutput()
+	{
+		auto* midi = useFakeMidi();
+		const auto kick = addMidiTrack("Kick");
+		auto* port = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks()[0])->midiPort();
+		ok("set_midi_devices", {{"track", kick}, {"outputs", QJsonArray{"IAC Driver:Bus 1"}}});
+		port->processOutEvent(MidiEvent(MidiNoteOn, 0, 60, 100));
+		const auto sent = midi->sent();
+		QCOMPARE(sent.size(), std::size_t{1});
+		QCOMPARE(sent[0].device, QString("IAC Driver:Bus 1"));
+		QCOMPARE(sent[0].event.key(), 60);
+	}
+
+	void setMidiDevicesLeavesSwitchesOn()
+	{
+		useFakeMidi();
+		const auto kick = addMidiTrack("Kick");
+		auto midi = ok("set_midi_devices", {{"track", kick}, {"inputs", QJsonArray{"IAC Driver:Bus 1"}},
+			{"outputs", QJsonArray{"IAC Driver:Bus 1"}}})["midi"].toObject();
+		QCOMPARE(midi["receive"].toBool(), true);
+		QCOMPARE(midi["send"].toBool(), true);
+		midi = ok("set_midi_devices", {{"track", kick}, {"inputs", QJsonArray{}},
+			{"outputs", QJsonArray{}}})["midi"].toObject();
+		QCOMPARE(midi["receive"].toBool(), true);
+		QCOMPARE(midi["send"].toBool(), true);
+		QCOMPARE(midi["inputs"].toArray(), QJsonArray{});
+	}
+
+	void setMidiDevicesErrors()
+	{
+		useFakeMidi();
+		const auto kick = addMidiTrack("Kick");
+		ok("set_midi_devices", {{"track", kick}, {"inputs", QJsonArray{"IAC Driver:Bus 1"}}});
+		Engine::projectJournal()->clearJournal();
+
+		auto error = failMidiDevices(kick, {});
+		QCOMPARE(error.code, int{ControlError::InvalidParams});
+		QCOMPARE(error.data, (QJsonObject{{"reason", "no_params"}}));
+
+		error = failMidiDevices(kick, {{"inputs", QJsonArray{"APC Key 25:APC Key 25"}}, {"outputs", QJsonArray{"x", 3}}});
+		QCOMPARE(error.code, int{ControlError::InvalidParams});
+		QCOMPARE(error.data, (QJsonObject{{"reason", "bad_value"}, {"param", "outputs"}, {"index", 1}}));
+
+		error = failMidiDevices(kick, {{"outputs", QJsonArray{"APC Key 25:APC Key 25"}},
+			{"inputs", QJsonArray{"APC Key 25:APC Key 25", "apc key 25:apc key 25"}}});
+		QCOMPARE(error.code, int{ControlError::InvalidParams});
+		QCOMPARE(error.message, QString("There is no MIDI input device named 'apc key 25:apc key 25'."));
+		QCOMPARE(error.data, (QJsonObject{{"reason", "unknown_midi_device"}, {"param", "inputs"}, {"index", 1},
+			{"name", "apc key 25:apc key 25"},
+			{"valid", QJsonArray{"APC Key 25:APC Key 25", "IAC Driver:Bus 1", "Synth, Port 1"}}}));
+
+		// Part of a name is not a name
+		error = failMidiDevices(kick, {{"outputs", QJsonArray{"APC Key 25"}}});
+		QCOMPARE(error.data["reason"].toString(), QString("unknown_midi_device"));
+		QCOMPARE(error.data["param"].toString(), QString("outputs"));
+		QCOMPARE(error.data["valid"].toArray(), (QJsonArray{"APC Key 25:APC Key 25", "IAC Driver:Bus 1"}));
+		QCOMPARE(error.message, QString("There is no MIDI output device named 'APC Key 25'."));
+	}
+
+	void setMidiDevicesRefusesOtherTracks()
+	{
+		useFakeMidi();
+		Track::create(Track::Type::Sample, Engine::getSong());
+		Engine::projectJournal()->clearJournal();
+		const auto error = fail("set_midi_devices", {{"track", "tracks/0"}, {"inputs", QJsonArray{}}});
+		QCOMPARE(error.code, int{ControlError::InvalidParams});
+		QCOMPARE(error.data, (QJsonObject{{"reason", "wrong_track_type"}, {"param", "track"}, {"type", "sample"}}));
+		QVERIFY(!Engine::projectJournal()->canUndo());
+	}
+
+	void setMidiDevicesRefusesRawDriver()
+	{
+		const auto kick = addMidiTrack("Kick");
+		auto error = failMidiDevices(kick, {{"inputs", QJsonArray{}}});
+		QCOMPARE(error.code, int{ControlError::NotAllowed});
+		QCOMPARE(error.data, (QJsonObject{{"reason", "no_device_list"},
+			{"driver", Engine::audioEngine()->midiClientName()}}));
+		QVERIFY(error.message.contains("Receive MIDI-events"));
+		QVERIFY(error.message.contains("Input channel"));
+		QVERIFY(error.message.contains("set_param"));
+
+		// The params come before the driver, and the driver before the names
+		QCOMPARE(failMidiDevices(kick, {}).data["reason"].toString(), QString("no_params"));
+		QCOMPARE(failMidiDevices(kick, {{"inputs", QJsonArray{true}}}).data["reason"].toString(), QString("bad_value"));
+		QCOMPARE(failMidiDevices(kick, {{"inputs", QJsonArray{"No such device"}}}).data["reason"].toString(),
+			QString("no_device_list"));
+	}
+
+	void setMidiDevicesIsOneUndoStep()
+	{
+		auto* midi = useFakeMidi();
+		const auto kick = addMidiTrack("Kick");
+		auto* port = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks()[0])->midiPort();
+		const auto apc = QString("APC Key 25:APC Key 25");
+		const auto iac = QString("IAC Driver:Bus 1");
+		const auto empty = midiOf(kick);
+		// A device step does not load the instrument again, as a track step does
+		const auto instrument = QPointer<Instrument>{
+			dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks()[0])->instrument()};
+
+		// Both lists, while both switches are off
+		const auto both = ok("set_midi_devices", {{"track", kick}, {"inputs", QJsonArray{apc}},
+			{"outputs", QJsonArray{iac}}})["midi"].toObject();
+		ok("undo");
+		QVERIFY(!Engine::projectJournal()->canUndo());
+		QCOMPARE(midiOf(kick), empty);
+		QCOMPARE(midi->inputsOf(port), QStringList{});
+		QCOMPARE(midi->outputsOf(port), QStringList{});
+		ok("redo");
+		QCOMPARE(midiOf(kick), both);
+		QCOMPARE(midi->inputsOf(port), QStringList{apc});
+		QCOMPARE(midi->outputsOf(port), QStringList{iac});
+
+		// Replace, then remove
+		Engine::projectJournal()->clearJournal();
+		const auto replaced = ok("set_midi_devices", {{"track", kick}, {"inputs", QJsonArray{iac}}})["midi"].toObject();
+		ok("set_midi_devices", {{"track", kick}, {"inputs", QJsonArray{}}});
+		ok("undo");
+		QCOMPARE(midiOf(kick), replaced);
+		QCOMPARE(midi->inputsOf(port), QStringList{iac});
+		ok("undo");
+		QCOMPARE(midiOf(kick), both);
+		QCOMPARE(midi->inputsOf(port), QStringList{apc});
+		QVERIFY(!Engine::projectJournal()->canUndo());
+		QVERIFY(!instrument.isNull());
+	}
+
+	void setMidiDevicesWithNoChangeTakesNoStep()
+	{
+		useFakeMidi();
+		const auto kick = addMidiTrack("Kick");
+		const auto apc = QString("APC Key 25:APC Key 25");
+		ok("set_midi_devices", {{"track", kick}, {"inputs", QJsonArray{apc}}});
+		Engine::projectJournal()->clearJournal();
+		QTemporaryDir dir;
+		ok("save_project", {{"path", dir.filePath("song.mmp")}});
+		QVERIFY(!Engine::getSong()->isModified());
+
+		ok("set_midi_devices", {{"track", kick}, {"inputs", QJsonArray{apc, apc}}, {"outputs", QJsonArray{}}});
+		ok("set_midi_devices", {{"track", kick}, {"inputs", QJsonArray{apc}}});
+		QVERIFY(!Engine::projectJournal()->canUndo());
+		QVERIFY(!Engine::getSong()->isModified());
+
+		// A repeated name is one name, and the change is one step
+		ok("set_midi_devices", {{"track", kick}, {"outputs", QJsonArray{apc, apc}}});
+		QCOMPARE(midiOf(kick)["outputs"].toArray(), QJsonArray{apc});
+		QVERIFY(Engine::getSong()->isModified());
+		ok("undo");
+		QVERIFY(!Engine::projectJournal()->canUndo());
+		QCOMPARE(midiOf(kick)["outputs"].toArray(), QJsonArray{});
+	}
+
+	void setMidiDevicesUndoMixesWithClipSteps()
+	{
+		useFakeMidi();
+		const auto kick = addMidiTrack("Kick");
+		auto* track = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks()[0]);
+		const auto knob = ok("set_param", {{"knob", kick + "/knobs/\"MIDI\"/\"Base velocity\""},
+			{"value", 90}})["handle"].toString();
+		Engine::projectJournal()->clearJournal();
+		const auto apc = QString("APC Key 25:APC Key 25");
+		const auto iac = QString("IAC Driver:Bus 1");
+		const auto inputs = [&] { return strings(midiOf(kick)["inputs"]); };
+
+		ok("set_midi_devices", {{"track", kick}, {"inputs", QJsonArray{apc}}});
+		ok("add_midi_clip", {{"track", kick}, {"start", 0}});
+		ok("set_midi_devices", {{"track", kick}, {"inputs", QJsonArray{iac}}});
+		ok("add_midi_clip", {{"track", kick}, {"start", 192}});
+
+		ok("undo");
+		QCOMPARE(track->numOfClips(), 1);
+		QCOMPARE(inputs(), QStringList{iac});
+		ok("undo");
+		QCOMPARE(inputs(), QStringList{apc});
+		QCOMPARE(track->numOfClips(), 1);
+		ok("undo");
+		QCOMPARE(track->numOfClips(), 0);
+		QCOMPARE(inputs(), QStringList{apc});
+		ok("undo");
+		QCOMPARE(inputs(), QStringList{});
+		QVERIFY(!Engine::projectJournal()->canUndo());
+
+		ok("redo");
+		QCOMPARE(inputs(), QStringList{apc});
+		QCOMPARE(track->numOfClips(), 0);
+		ok("redo");
+		QCOMPARE(track->numOfClips(), 1);
+		ok("redo");
+		QCOMPARE(inputs(), QStringList{iac});
+		ok("redo");
+		QCOMPARE(track->numOfClips(), 2);
+
+		// The undo of a clip step loads the track again, but the knob handle of the MIDI port still works
+		QCOMPARE(ok("set_param", {{"knob", knob}, {"value", 80}})["value"].toInt(), 80);
+		QCOMPARE(track->midiPort()->baseVelocity(), 80);
+	}
+
+	void setMidiDevicesWithAutomaticDevice()
+	{
+		auto* midi = useFakeMidi();
+		const auto apc = QString("APC Key 25:APC Key 25");
+		setAutomaticDevice(apc);
+		const auto kick = addMidiTrack("Kick");
+		const auto acid = addMidiTrack("Acid");
+		auto* kickTrack = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks()[0]);
+		auto* acidTrack = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks()[1]);
+		QTemporaryDir dir;
+		const auto file = dir.filePath("song.mmp");
+
+		// The focus gives the automatic device. It is not a choice.
+		kickTrack->autoAssignMidiDevice(true);
+		Engine::projectJournal()->clearJournal();
+		auto midiKick = midiOf(kick);
+		QCOMPARE(midiKick["automatic_input"].toString(), apc);
+		QCOMPARE(midiKick["inputs"].toArray(), QJsonArray{});
+		QCOMPARE(savedDevices(file)["Kick"], (QStringList{"", ""}));
+
+		// A choice of the automatic device is a change
+		midiKick = ok("set_midi_devices", {{"track", kick}, {"inputs", QJsonArray{apc}}})["midi"].toObject();
+		QCOMPARE(midiKick["inputs"].toArray(), QJsonArray{apc});
+		QCOMPARE(midiKick["automatic_input"].toString(), apc);
+		QVERIFY(Engine::projectJournal()->canUndo());
+		QCOMPARE(savedDevices(file)["Kick"], (QStringList{apc, ""}));
+
+		// The choice stays when the focus moves
+		acidTrack->autoAssignMidiDevice(true);
+		QCOMPARE(midiOf(kick)["inputs"].toArray(), QJsonArray{apc});
+		QVERIFY(midiOf(kick)["automatic_input"].isNull());
+		QCOMPARE(midiOf(acid)["automatic_input"].toString(), apc);
+		QCOMPARE(midi->inputsOf(kickTrack->midiPort()), QStringList{apc});
+		auto saved = savedDevices(file);
+		QCOMPARE(saved["Kick"], (QStringList{apc, ""}));
+		QCOMPARE(saved["Acid"], (QStringList{"", ""}));
+
+		// The removal of the choice while the track has the focus leaves the connection
+		kickTrack->autoAssignMidiDevice(true);
+		Engine::projectJournal()->clearJournal();
+		midiKick = ok("set_midi_devices", {{"track", kick}, {"inputs", QJsonArray{}}})["midi"].toObject();
+		QCOMPARE(midiKick["inputs"].toArray(), QJsonArray{});
+		QCOMPARE(midiKick["automatic_input"].toString(), apc);
+		QCOMPARE(midi->inputsOf(kickTrack->midiPort()), QStringList{apc});
+		QCOMPARE(savedDevices(file)["Kick"], (QStringList{"", ""}));
+
+		// It goes when the focus moves
+		acidTrack->autoAssignMidiDevice(true);
+		QCOMPARE(midi->inputsOf(kickTrack->midiPort()), QStringList{});
+		QCOMPARE(savedDevices(file)["Kick"], (QStringList{"", ""}));
+		ok("undo");
+		QCOMPARE(midiOf(kick)["inputs"].toArray(), QJsonArray{apc});
+		QCOMPARE(midi->inputsOf(kickTrack->midiPort()), QStringList{apc});
+	}
+
+	void setMidiDevicesKeepsCommaNameAfterLoad()
+	{
+		auto* midi = useFakeMidi();
+		const auto synth = QString("Synth, Port 1");
+		const auto iac = QString("IAC Driver:Bus 1");
+		const auto kick = addMidiTrack("Kick");
+		ok("set_midi_devices", {{"track", kick}, {"inputs", QJsonArray{synth, iac}}});
+		QTemporaryDir dir;
+		const auto file = dir.filePath("song.mmp");
+		QCOMPARE(savedDevices(file)["Kick"], (QStringList{iac + "," + synth, ""}));
+
+		Engine::getSong()->loadProject(file);
+		QCOMPARE(strings(midiOf("tracks/0")["inputs"]), (QStringList{iac, synth}));
+		auto* track = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks()[0]);
+		QCOMPARE(midi->inputsOf(track->midiPort()), (QStringList{iac, synth}));
+		auto notes = QSignalSpy(track, &InstrumentTrack::midiNoteOn);
+		midi->receive(synth, MidiEvent(MidiNoteOn, 0, 60, 100));
+		midi->receive(synth, MidiEvent(MidiNoteOff, 0, 60, 0));
+		QCOMPARE(notes.count(), 1);
+	}
+
+	void setMidiDevicesOfPatternEditorRow()
+	{
+		useFakeMidi();
+		addPatternTrack("Beat");
+		addPatternRow("Kick");
+		const auto row = QString("pattern_editor/\"Kick\"");
+		const auto entry = ok("set_midi_devices", {{"track", row}, {"inputs", QJsonArray{"APC Key 25:APC Key 25"}}});
+		QCOMPARE(entry["path"].toString(), row);
+		QCOMPARE(entry["container"].toString(), QString("pattern_editor"));
+		QCOMPARE(entry["midi"].toObject()["inputs"].toArray(), QJsonArray{"APC Key 25:APC Key 25"});
+		const auto listed = ok("list_tracks", {{"track", row}})["tracks"].toArray()[0].toObject();
+		QCOMPARE(listed["midi"], entry["midi"]);
+
+		const auto error = fail("set_midi_devices", {{"track", "tracks/\"Beat\""}, {"inputs", QJsonArray{}}});
+		QCOMPARE(error.data, (QJsonObject{{"reason", "wrong_track_type"}, {"param", "track"}, {"type", "pattern"}}));
+	}
+
+	void methodsListAllFortySixMethods()
 	{
 		const auto methods = ControlApi::methods();
-		QCOMPARE(methods.size(), 44);
+		QCOMPARE(methods.size(), 46);
 		for (const auto* name : {"set_tempo", "transport", "set_loop", "undo", "redo", "save_project", "load_file",
 			"find_files", "add_pattern_track", "add_pattern_clip", "list_patterns", "set_steps",
 			"add_automation_track", "add_automation_clip", "get_automation", "set_automation",
 			"set_automation_targets", "find_effects", "list_effects", "add_effect", "remove_effect", "move_effect",
 			"list_mixer_channels", "add_mixer_channel", "rename_mixer_channel", "move_mixer_channel",
-			"remove_mixer_channel", "add_send", "remove_send", "set_controller_targets"})
+			"remove_mixer_channel", "add_send", "remove_send", "set_controller_targets", "list_midi_devices",
+			"set_midi_devices"})
 		{
 			QVERIFY2(methods.contains(name), name);
 		}

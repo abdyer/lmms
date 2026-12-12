@@ -50,6 +50,7 @@ if(LMMS_HAVE_CONTROL_SOCKET)
 	# and every instrument plugin for the knob path test.
 	# The plugins find the LMMS symbols in the test executable.
 	get_property(PLUGINS_BUILT GLOBAL PROPERTY PLUGINS_BUILT)
+	target_sources(ControlApiTest PRIVATE src/core/FakeMidiClient.h)
 	add_dependencies(ControlApiTest ${PLUGINS_BUILT})
 	if(LMMS_HAVE_CMT)
 		# The LADSPA libraries are not in PLUGINS_BUILT. The effect tests load an effect from CMT.

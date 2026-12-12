@@ -52,6 +52,7 @@
 #include "AutomationClip.h"
 #include "Clip.h"
 #include "ComboBoxModel.h"
+#include "ConfigManager.h"
 #include "Controller.h"
 #include "ControllerConnection.h"
 #include "ControlKnobTable.h"
@@ -65,6 +66,7 @@
 #include "Ladspa2LMMS.h"
 #include "LadspaBase.h"
 #include "LadspaControl.h"
+#include "MidiClient.h"
 #include "MidiClip.h"
 #include "MidiPort.h"
 #include "Mixer.h"
@@ -1202,6 +1204,21 @@ private:
 // Result objects
 // ---------------------------------------------------------------------------
 
+//! The "midi" part of an instrument track entry: the switches, the device
+//! choices and the device that the track has automatically now
+QJsonObject midiEntry(const MidiPort* port)
+{
+	const auto& automatic = port->automaticReadablePort();
+	return {
+		{"receive", port->isReadable()},
+		{"send", port->isWritable()},
+		{"inputs", QJsonArray::fromStringList(port->chosenReadablePorts())},
+		{"outputs", QJsonArray::fromStringList(port->writablePorts().keys(true))},
+		{"automatic_input", port->isAutomaticallyAssigned() && !automatic.isEmpty()
+			? QJsonValue{automatic} : QJsonValue{QJsonValue::Null}},
+	};
+}
+
 QJsonObject trackEntry(const Addressing& addressing, Track* track, int index)
 {
 	auto entry = addressing.ref(track);
@@ -1225,6 +1242,7 @@ QJsonObject trackEntry(const Addressing& addressing, Track* track, int index)
 		entry["volume"] = cleanFloat(it->volumeModel()->value());
 		entry["pan"] = cleanFloat(it->panningModel()->value());
 		entry["mixer_channel"] = it->mixerChannelModel()->value();
+		entry["midi"] = midiEntry(it->midiPort());
 	}
 	else if (auto* st = dynamic_cast<SampleTrack*>(track))
 	{
@@ -4562,6 +4580,132 @@ QJsonObject redo(const QJsonObject& raw, const Context& context)
 }
 
 // ---------------------------------------------------------------------------
+// MIDI devices
+// ---------------------------------------------------------------------------
+
+//! Gives the device names of the driver once each. CoreMIDI can give two
+//! devices with the same name, and LMMS cannot tell them apart.
+QStringList uniqueNames(QStringList names)
+{
+	names.removeDuplicates();
+	return names;
+}
+
+//! Lists the MIDI devices of the driver. A raw driver has no device list: then
+//! the lists are empty.
+QJsonObject listMidiDevices(const QJsonObject& raw, const Context&)
+{
+	Params{raw, {}};
+	auto* engine = Engine::audioEngine();
+	const auto* client = engine->midiClient();
+	const auto automatic = ConfigManager::inst()->value("midi", "midiautoassign");
+	auto inputs = QJsonArray{};
+	auto outputs = QJsonArray{};
+	if (!client->isRaw())
+	{
+		for (const auto& name : uniqueNames(client->readablePorts()))
+		{
+			inputs.append(QJsonObject{{"name", name}, {"automatic", name == automatic}});
+		}
+		for (const auto& name : uniqueNames(client->writablePorts()))
+		{
+			outputs.append(QJsonObject{{"name", name}});
+		}
+	}
+	return {{"driver", engine->midiClientName()}, {"has_device_list", !client->isRaw()},
+		{"inputs", inputs}, {"outputs", outputs}};
+}
+
+//! Reads one device list of set_midi_devices. A name that is in the list two
+//! times counts as one.
+QStringList deviceList(const Params& params, const QString& param)
+{
+	auto names = QStringList{};
+	const auto list = params.array(param);
+	for (auto i = 0; i < list.size(); ++i)
+	{
+		if (!list[i].isString())
+		{
+			raiseParam(param, QString("Each item of '%1' must be a device name.").arg(param),
+				{{"reason", "bad_value"}, {"index", i}});
+		}
+		names << list[i].toString();
+	}
+	return names;
+}
+
+//! Checks that each name is a device of the driver, with the same case
+void checkDeviceNames(const QStringList& names, const QStringList& devices, const QString& param)
+{
+	for (auto i = 0; i < names.size(); ++i)
+	{
+		if (devices.contains(names[i])) { continue; }
+		const auto direction = param == "inputs" ? "input" : "output";
+		raiseParam(param, QString("There is no MIDI %1 device named '%2'.").arg(direction, names[i]),
+			{{"reason", "unknown_midi_device"}, {"index", i}, {"name", names[i]},
+				{"valid", QJsonArray::fromStringList(uniqueNames(devices))}});
+	}
+}
+
+//! Sets the input and the output devices of an instrument track. Each list
+//! replaces the full set of its direction, and a missing list does not change.
+//! One undo step on the MIDI port, and none if nothing changes.
+QJsonObject setMidiDevices(const QJsonObject& raw, const Context& context)
+{
+	const auto params = Params(raw, {"track", "inputs", "outputs"});
+	const auto addressing = Addressing{context.gen};
+	auto* track = instrumentTrack(Resolver(context.gen, addressing), "track", params.string("track"));
+	auto* port = track->midiPort();
+	const auto inputs = params.has("inputs") ? std::optional{deviceList(params, "inputs")} : std::nullopt;
+	const auto outputs = params.has("outputs") ? std::optional{deviceList(params, "outputs")} : std::nullopt;
+	if (!inputs && !outputs)
+	{
+		raise(ControlError::InvalidParams, "Give at least one of 'inputs' and 'outputs'.", {{"reason", "no_params"}});
+	}
+	auto* engine = Engine::audioEngine();
+	auto* client = engine->midiClient();
+	if (client->isRaw())
+	{
+		raise(ControlError::NotAllowed,
+			QString("The MIDI driver '%1' has no device list, so a track cannot choose a device. The track "
+				"receives from all MIDI inputs when its knob \"Receive MIDI-events\" is on: use set_param on "
+				"that knob, and on \"Input channel\" to choose a channel.").arg(engine->midiClientName()),
+			{{"reason", "no_device_list"}, {"driver", engine->midiClientName()}});
+	}
+	if (inputs) { checkDeviceNames(*inputs, client->readablePorts(), "inputs"); }
+	if (outputs) { checkDeviceNames(*outputs, client->writablePorts(), "outputs"); }
+
+	// Compare as sets: the order and a repeated name do not matter
+	const auto toSet = [](const QStringList& names) { return QSet<QString>{names.begin(), names.end()}; };
+	const auto inputsChange = inputs && toSet(*inputs) != toSet(port->chosenReadablePorts());
+	const auto outputsChange = outputs && toSet(*outputs) != toSet(port->writablePorts().keys(true));
+	if (inputsChange || outputsChange)
+	{
+		// One step on the port holds the devices and the switches
+		port->addJournalCheckPoint();
+		const auto journalling = pauseJournalling();
+		// The render thread reads the output connections
+		const auto guard = engine->requestChangesGuard();
+		if (inputs)
+		{
+			for (const auto& device : port->readablePorts().keys())
+			{
+				port->chooseReadablePort(device, inputs->contains(device));
+			}
+		}
+		if (outputs)
+		{
+			for (const auto& device : port->writablePorts().keys())
+			{
+				port->subscribeWritablePort(device, outputs->contains(device));
+			}
+		}
+	}
+
+	return trackEntry(addressing, track, trackIndex(track));
+}
+
+// ---------------------------------------------------------------------------
 // Files
 // ---------------------------------------------------------------------------
 
@@ -4918,6 +5062,8 @@ const std::map<QString, Method>& methodTable()
 		{"get_notes", getNotes},
 		{"list_plugins", listPlugins},
 		{"list_params", listParams},
+		{"list_midi_devices", listMidiDevices},
+		{"set_midi_devices", setMidiDevices},
 		{"find_files", findFiles},
 		{"add_instrument_track", addInstrumentTrack},
 		{"remove_track", removeTrack},
