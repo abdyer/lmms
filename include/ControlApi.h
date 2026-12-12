@@ -26,6 +26,7 @@
 #define LMMS_CONTROL_API_H
 
 #include <functional>
+#include <memory>
 
 #include <QJsonObject>
 #include <QObject>
@@ -38,6 +39,7 @@ namespace lmms
 {
 
 class Track;
+struct ControllerLinkStore;
 
 //! An error that a control method gives back to the client.
 //! The codes are the JSON-RPC 2.0 codes and the control socket codes.
@@ -120,6 +122,9 @@ private:
 	void newGen();
 
 	QString m_gen;
+	//! The Peak Controller links that an undo, a redo or remove_effect cut, so
+	//! that a later undo or redo can make them again. New and Open clear it.
+	std::shared_ptr<ControllerLinkStore> m_links;
 	std::function<void(Track*)> m_trackViewRemover;
 	MixerViewHooks m_mixerViewHooks;
 };

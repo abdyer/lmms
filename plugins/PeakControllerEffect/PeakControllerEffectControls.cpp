@@ -26,7 +26,10 @@
 
 #include <QDomElement>
 
+#include <algorithm>
+
 #include "PeakControllerEffectControls.h"
+#include "PeakController.h"
 #include "PeakControllerEffect.h"
 #include "Song.h"
 #include "lmms_math.h"
@@ -75,9 +78,14 @@ void PeakControllerEffectControls::loadSettings( const QDomElement & _this )
 	 * m_effectId is copied, then there would be two instruments
 	 * having the same id.
 	 */
-	if( Engine::getSong()->isLoadingProject() == true )
+	// An undo makes the effect again: keep its id, so that the links to the
+	// effect can be found. A clone gets a new id, because the original has it.
+	const int savedId = _this.attribute( "effectId" ).toInt();
+	const bool idInUse = std::any_of(PeakController::s_effects.begin(), PeakController::s_effects.end(),
+		[this, savedId](const PeakControllerEffect* effect) { return effect != m_effect && effect->m_effectId == savedId; });
+	if( Engine::getSong()->isLoadingProject() == true || ( _this.hasAttribute( "effectId" ) && !idInUse ) )
 	{
-		m_effect->m_effectId = _this.attribute( "effectId" ).toInt();
+		m_effect->m_effectId = savedId;
 	}
 	else
 	{

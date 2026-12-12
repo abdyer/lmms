@@ -262,6 +262,8 @@ public:
 	void linkToModel(AutomatableModel* model);
 	//! @return number of other models linked to this
 	size_t countLinks() const;
+	//! @return true if the `model` is in the linked list
+	bool isLinkedToModel(AutomatableModel* model) const;
 
 	//! @brief Saves settings of AutomatableModel into a DOM element
 	//!
@@ -386,8 +388,6 @@ private:
 	//! or `this` if there are no linked models
 	AutomatableModel* getLastLinkedModel() const;
 
-	//! @return true if the `model` is in the linked list
-	bool isLinkedToModel(AutomatableModel* model) const;
 	
 	//! @brief Scales @p value from linear to logarithmic.
 	//! @param value A linear value. Should be within [0,1].

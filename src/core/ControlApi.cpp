@@ -52,6 +52,8 @@
 #include "AutomationClip.h"
 #include "Clip.h"
 #include "ComboBoxModel.h"
+#include "Controller.h"
+#include "ControllerConnection.h"
 #include "ControlKnobTable.h"
 #include "DummyEffect.h"
 #include "Effect.h"
@@ -73,6 +75,7 @@
 #include "PatternClip.h"
 #include "PatternStore.h"
 #include "PatternTrack.h"
+#include "PeakController.h"
 #include "PluginFactory.h"
 #include "ProjectJournal.h"
 #include "SampleCache.h"
@@ -83,9 +86,59 @@
 #include "Timeline.h"
 #include "Track.h"
 #include "volume.h"
+#include "plugins/PeakControllerEffect/PeakControllerEffect.h"
 
 namespace lmms
 {
+
+//! Where a knob is, so that it can be found again after an undo makes it again
+struct KnobKey
+{
+	enum class Root
+	{
+		//! A knob with no parent (channel knobs, sends, the switch of a chain)
+		Knob,
+		Track,
+		Instrument,
+		Effect,
+	};
+
+	//! The journal ID of the knob. A knob with a controller saves its ID, so an
+	//! undo that makes the knob again gives it the same ID.
+	jo_id_t id = 0;
+	Root root = Root::Knob;
+	//! The journal ID of the track, or of the owner of the chain of the effect
+	//! (a track, or the volume knob of a mixer channel)
+	jo_id_t holder = 0;
+	//! For an effect: its plugin, and its place among the effects of this plugin in the chain
+	QString plugin;
+	int occurrence = 0;
+	//! The places of the QObject children from the root down to the knob
+	std::vector<int> children;
+
+	bool operator==(const KnobKey& other) const
+	{
+		return id == other.id && root == other.root && holder == other.holder && plugin == other.plugin
+			&& occurrence == other.occurrence && children == other.children;
+	}
+};
+
+//! A link from a Peak Controller effect (by its effectId) to a knob
+struct ControllerLink
+{
+	int effectId = 0;
+	KnobKey knob;
+
+	bool operator==(const ControllerLink& other) const
+	{
+		return effectId == other.effectId && knob == other.knob;
+	}
+};
+
+struct ControllerLinkStore
+{
+	std::vector<ControllerLink> links;
+};
 
 namespace
 {
@@ -1235,6 +1288,125 @@ void addKnobData(QJsonObject& entry, const AutomatableModel* knob)
 	if (!data.description.isEmpty()) { entry["description"] = data.description; }
 }
 
+// ---------------------------------------------------------------------------
+// Controllers
+// ---------------------------------------------------------------------------
+
+//! All knobs of the shown tracks, their instruments and effects, and of the
+//! mixer channels, with no knob two times
+std::vector<AutomatableModel*> allKnobs()
+{
+	auto out = std::vector<AutomatableModel*>{};
+	auto seen = QSet<AutomatableModel*>{};
+	const auto add = [&](AutomatableModel* knob) {
+		if (knob && !seen.contains(knob))
+		{
+			seen.insert(knob);
+			out.push_back(knob);
+		}
+	};
+	const auto addBelow = [&](QObject* object) {
+		if (!object) { return; }
+		for (auto* knob : object->findChildren<AutomatableModel*>()) { add(knob); }
+	};
+	for (const auto& tracks : {songTracks(), patternRows()})
+	{
+		for (auto* track : tracks)
+		{
+			addBelow(track);
+			if (auto* instrumentTrack = dynamic_cast<InstrumentTrack*>(track)) { addBelow(instrumentTrack->instrument()); }
+		}
+	}
+	for (auto* channel : mixerChannels())
+	{
+		add(&channel->m_volumeModel);
+		add(&channel->m_muteModel);
+		add(&channel->m_soloModel);
+		for (auto* route : channel->m_sends) { add(route->amount()); }
+	}
+	for (const auto& owner : chainOwners())
+	{
+		auto* chain = effectChain(owner);
+		add(chain->enabledModel());
+		for (auto* effect : chain->effects()) { addBelow(effect); }
+	}
+	return out;
+}
+
+//! The connection that controls a knob: its own, or the one of a knob that is
+//! linked to it (the value of a linked knob comes from the controller of a copy).
+//! Nullptr if no controller controls the knob.
+ControllerConnection* controllingConnection(AutomatableModel* knob)
+{
+	if (knob->controllerConnection()) { return knob->controllerConnection(); }
+	if (!knob->isLinked()) { return nullptr; }
+	for (auto* other : allKnobs())
+	{
+		if (other != knob && other->controllerConnection() && knob->isLinkedToModel(other))
+		{
+			return other->controllerConnection();
+		}
+	}
+	return nullptr;
+}
+
+//! The Peak Controller effect that has a controller, or nullptr
+PeakControllerEffect* peakEffectOf(const Controller* controller)
+{
+	for (auto* effect : PeakController::s_effects)
+	{
+		if (effect->controller() == controller) { return effect; }
+	}
+	return nullptr;
+}
+
+//! The effect as a Peak Controller effect, or nullptr. The plugin has the type
+//! information of the class, so look in the list of all such effects.
+PeakControllerEffect* asPeak(const Effect* effect)
+{
+	for (auto* peak : PeakController::s_effects)
+	{
+		if (static_cast<const Effect*>(peak) == effect) { return peak; }
+	}
+	return nullptr;
+}
+
+//! The Peak Controller effect that holds a knob, or nullptr
+PeakControllerEffect* peakHolding(const AutomatableModel* knob)
+{
+	for (auto* o = knob->parent(); o; o = o->parent())
+	{
+		if (auto* effect = qobject_cast<Effect*>(o)) { return asPeak(effect); }
+	}
+	return nullptr;
+}
+
+QString controllerKind(const Controller* controller)
+{
+	switch (controller->type())
+	{
+		case Controller::ControllerType::Peak: return "peak";
+		case Controller::ControllerType::Midi: return "midi";
+		case Controller::ControllerType::Lfo: return "lfo";
+		default: return "none";
+	}
+}
+
+//! The "controller" object of a knob. Only a Peak Controller has a handle and a path.
+QJsonObject controllerObject(const Addressing& addressing, Controller* controller)
+{
+	auto out = QJsonObject{{"kind", controllerKind(controller)}};
+	if (auto* effect = peakEffectOf(controller))
+	{
+		const auto owner = ownerOfEffect(effect);
+		out["name"] = effect->displayName();
+		out["handle"] = owner ? QJsonValue{addressing.handle(owner)} : QJsonValue{};
+		out["path"] = owner ? QJsonValue{addressing.path(owner)} : QJsonValue{};
+	}
+	else { out["name"] = controller->name(); }
+	return out;
+}
+
 QJsonObject knobEntry(const Addressing& addressing, const KnobRef& ref)
 {
 	auto* knob = ref.knob;
@@ -1285,7 +1457,9 @@ QJsonObject knobEntry(const Addressing& addressing, const KnobRef& ref)
 	entry["display"] = knob->displayValue(knob->inverseScaledValue(knob->value<float>()));
 	entry["log_scale"] = knob->isScaleLogarithmic();
 	entry["automated"] = knob->isAutomated();
-	entry["controlled"] = knob->controllerConnection() != nullptr;
+	auto* connection = controllingConnection(knob);
+	entry["controlled"] = connection != nullptr;
+	if (connection) { entry["controller"] = controllerObject(addressing, connection->getController()); }
 	addKnobData(entry, knob);
 	return entry;
 }
@@ -1385,6 +1559,242 @@ KnobRef resolveKnob(const Addressing& addressing, const Resolver& resolver, cons
 	return {node->knob, node->name, Addressing::knobPath(ownerPath, canonical)};
 }
 
+//! A knob that an automation clip or a controller controls. A knob that
+//! list_params does not show (for example the tempo) has no handle and no path.
+QJsonObject targetEntry(const Addressing& addressing, AutomatableModel* knob)
+{
+	const auto ref = findKnob(addressing, knob);
+	auto entry = QJsonObject{{"name", knob->fullDisplayName()}};
+	entry["handle"] = ref ? QJsonValue{addressing.handle("knob", knob)} : QJsonValue{};
+	entry["path"] = ref ? QJsonValue{ref->path} : QJsonValue{};
+	if (ref) { addKnobData(entry, knob); }
+	return entry;
+}
+
+//! The knobs that a controller controls, in the order of their paths
+QJsonArray controllerTargets(const Addressing& addressing, const Controller* controller)
+{
+	auto entries = std::vector<QJsonObject>{};
+	for (auto* knob : allKnobs())
+	{
+		auto* connection = knob->controllerConnection();
+		if (connection && connection->getController() == controller) { entries.push_back(targetEntry(addressing, knob)); }
+	}
+	std::stable_sort(entries.begin(), entries.end(), [](const QJsonObject& a, const QJsonObject& b) {
+		return a["path"].toString() < b["path"].toString();
+	});
+	auto list = QJsonArray{};
+	for (const auto& entry : entries) { list.append(entry); }
+	return list;
+}
+
+//! Removes the controller of a knob. The knob gets its own value again.
+void unlinkController(AutomatableModel* knob, ControllerConnection* connection)
+{
+	// The connection tells its knob when it is deleted. A MIDI connection also deletes its controller.
+	delete connection;
+	knob->setControllerConnection(nullptr);
+	emit knob->dataChanged();
+}
+
+QString ladspaName(const EffectKey& key);
+
+//! The plugin of an effect, for a KnobKey
+QString effectPluginKey(const Effect* effect)
+{
+	const auto kind = effectKind(effect);
+	if (kind == "built_in") { return effect->descriptor()->name; }
+	if (kind == "ladspa") { return ladspaName(effect->key()); }
+	return effect->displayName();
+}
+
+//! The journal ID of the owner of a chain: a track, or the volume knob of a mixer channel
+jo_id_t chainHolder(const Owner& owner)
+{
+	return owner.channel ? owner.channel->m_volumeModel.id() : owner.track->id();
+}
+
+//! The key of a knob, or nothing for a knob that no shown object holds
+std::optional<KnobKey> knobKey(AutomatableModel* knob)
+{
+	auto key = KnobKey{};
+	key.id = knob->id();
+	auto children = std::vector<int>{};
+	for (QObject* object = knob; object->parent(); object = object->parent())
+	{
+		auto* parent = object->parent();
+		children.insert(children.begin(), static_cast<int>(parent->children().indexOf(object)));
+		if (auto* effect = qobject_cast<Effect*>(parent))
+		{
+			const auto owner = ownerOfEffect(effect);
+			if (!owner) { return std::nullopt; }
+			key.root = KnobKey::Root::Effect;
+			key.holder = chainHolder(owner);
+			key.plugin = effectPluginKey(effect);
+			for (const auto* other : effectChain(owner)->effects())
+			{
+				if (other == effect) { break; }
+				if (effectPluginKey(other) == key.plugin) { ++key.occurrence; }
+			}
+			key.children = children;
+			return key;
+		}
+		if (auto* instrument = dynamic_cast<Instrument*>(parent))
+		{
+			if (!instrument->instrumentTrack()) { return std::nullopt; }
+			key.root = KnobKey::Root::Instrument;
+			key.holder = instrument->instrumentTrack()->id();
+			key.children = children;
+			return key;
+		}
+		if (auto* track = qobject_cast<Track*>(parent))
+		{
+			key.root = KnobKey::Root::Track;
+			key.holder = track->id();
+			key.children = children;
+			return key;
+		}
+	}
+	return key;
+}
+
+//! Finds a knob by its key. With byPlace, a knob whose ID changed is found by
+//! its place below its track, instrument or effect.
+AutomatableModel* findByKey(const KnobKey& key, const QSet<AutomatableModel*>& knobs, bool byPlace)
+{
+	auto* byId = dynamic_cast<AutomatableModel*>(Engine::projectJournal()->journallingObject(key.id));
+	if (byId && knobs.contains(byId)) { return byId; }
+	if (!byPlace || key.root == KnobKey::Root::Knob) { return nullptr; }
+
+	auto* holder = Engine::projectJournal()->journallingObject(key.holder);
+	QObject* root = nullptr;
+	if (key.root == KnobKey::Root::Effect)
+	{
+		auto owner = Owner{dynamic_cast<Track*>(holder)};
+		for (auto* channel : mixerChannels())
+		{
+			if (&channel->m_volumeModel == holder) { owner = Owner{nullptr, channel}; }
+		}
+		auto* chain = owner ? effectChain(owner) : nullptr;
+		if (!chain) { return nullptr; }
+		auto occurrence = 0;
+		for (auto* effect : chain->effects())
+		{
+			if (effectPluginKey(effect) != key.plugin) { continue; }
+			if (occurrence++ == key.occurrence) { root = effect; }
+		}
+	}
+	else if (auto* track = dynamic_cast<Track*>(holder))
+	{
+		root = track;
+		if (key.root == KnobKey::Root::Instrument)
+		{
+			auto* instrumentTrack = dynamic_cast<InstrumentTrack*>(track);
+			root = instrumentTrack ? instrumentTrack->instrument() : nullptr;
+		}
+	}
+	for (const auto index : key.children)
+	{
+		if (!root || index < 0 || index >= root->children().size()) { return nullptr; }
+		root = root->children()[index];
+	}
+	auto* knob = dynamic_cast<AutomatableModel*>(root);
+	return knob && knobs.contains(knob) ? knob : nullptr;
+}
+
+//! The Peak Controller effect with an effectId in a shown chain, or nullptr
+PeakControllerEffect* livePeak(int effectId)
+{
+	for (auto* effect : PeakController::s_effects)
+	{
+		if (effect->m_effectId == effectId && ownerOfEffect(effect)) { return effect; }
+	}
+	return nullptr;
+}
+
+//! The links of the Peak Controllers in the shown chains. With only, the links of one effect.
+std::vector<ControllerLink> peakLinks(const std::vector<AutomatableModel*>& knobs,
+	const PeakControllerEffect* only = nullptr)
+{
+	auto out = std::vector<ControllerLink>{};
+	for (auto* knob : knobs)
+	{
+		auto* connection = knob->controllerConnection();
+		if (!connection) { continue; }
+		const auto* effect = peakEffectOf(connection->getController());
+		if (!effect || (only && effect != only)) { continue; }
+		if (const auto key = knobKey(knob)) { out.push_back({effect->m_effectId, *key}); }
+	}
+	return out;
+}
+
+//! Makes the links of before again after an undo or a redo, and the links in
+//! the store whose effect and knob are there again. A link from the store is
+//! not made if the knob has automation or another controller now. Removes the
+//! Peak Controller links that the undo or redo loaded from an older state: LMMS
+//! saves a link as a place in the list of controllers, which can be wrong now.
+void restoreLinks(const std::vector<ControllerLink>& before, ControllerLinkStore* store)
+{
+	const auto knobList = allKnobs();
+	const auto knobs = QSet<AutomatableModel*>(knobList.begin(), knobList.end());
+	auto kept = std::vector<ControllerLink>{};
+	auto made = QSet<QPair<AutomatableModel*, Controller*>>{};
+	// The knobs of before, which stay linked as they were
+	auto linkedBefore = QSet<AutomatableModel*>{};
+	for (const auto& link : before)
+	{
+		if (auto* knob = findByKey(link.knob, knobs, true)) { linkedBefore.insert(knob); }
+	}
+
+	const auto guard = Engine::audioEngine()->requestChangesGuard();
+	const auto relink = [&](const ControllerLink& link, bool fromStore) {
+		auto* effect = livePeak(link.effectId);
+		auto* knob = findByKey(link.knob, knobs, !fromStore);
+		if (!effect || !knob)
+		{
+			if (std::find(kept.begin(), kept.end(), link) == kept.end()) { kept.push_back(link); }
+			return;
+		}
+		auto* controller = effect->controller();
+		auto* connection = knob->controllerConnection();
+		if (connection && connection->getController() == controller)
+		{
+			made.insert({knob, controller});
+			return;
+		}
+		if (fromStore)
+		{
+			const auto type = connection ? connection->getController()->type() : Controller::ControllerType::Dummy;
+			const auto otherController = type == Controller::ControllerType::Midi
+				|| type == Controller::ControllerType::Lfo || linkedBefore.contains(knob);
+			if (knob->isAutomated() || otherController) { return; }
+		}
+		if (connection)
+		{
+			delete connection;
+			knob->setControllerConnection(nullptr);
+		}
+		knob->setControllerConnection(new ControllerConnection(controller));
+		made.insert({knob, controller});
+	};
+	for (const auto& link : before) { relink(link, false); }
+	for (const auto& link : store->links) { relink(link, true); }
+	store->links = kept;
+
+	for (auto* knob : knobList)
+	{
+		auto* connection = knob->controllerConnection();
+		if (!connection) { continue; }
+		auto* controller = connection->getController();
+		const auto type = controller->type();
+		if ((type == Controller::ControllerType::Peak || type == Controller::ControllerType::Dummy)
+			&& !made.contains({knob, controller}))
+		{
+			unlinkController(knob, connection);
+		}
+	}
+}
+
 QString transportState(const Song* song)
 {
 	if (song->isPaused()) { return "paused"; }
@@ -1432,6 +1842,8 @@ struct Context
 	std::function<void(Track*)> trackViewRemover;
 	//! Empty without a GUI
 	ControlApi::MixerViewHooks mixerHooks;
+	//! The links that undo, redo and remove_effect cut
+	ControllerLinkStore* links = nullptr;
 
 	//! True if the mixer window connects the solo knobs to Mixer::toggledSolo()
 	bool soloIsConnected() const { return static_cast<bool>(mixerHooks.refresh); }
@@ -2566,6 +2978,16 @@ QJsonObject setParam(const QJsonObject& raw, const Context& context)
 	const auto addressing = Addressing{context.gen};
 	const auto resolver = Resolver{context.gen, addressing};
 	const auto ref = resolveKnob(addressing, resolver, "knob", params.string("knob"));
+	// The knob follows its controller and not its own value, so a new value has no effect
+	if (auto* connection = controllingConnection(ref.knob))
+	{
+		const auto controller = controllerObject(addressing, connection->getController());
+		const auto message = controller["kind"] == "peak"
+			? QString("A Peak Controller controls this knob. Change the \"Base value\" and the \"Modulation amount\" "
+				"of the effect, or unlink the knob with set_controller_targets.")
+			: QString("A controller controls this knob, so a new value has no effect. Remove the controller first.");
+		raiseParam("knob", message, {{"reason", "controlled"}, {"controller", controller}});
+	}
 	// The "Mixer channel" knob of a track also takes the path or the handle of a channel
 	const auto input = params.value("value");
 	const auto value = dynamic_cast<MixerChannelLcdModel*>(ref.knob) && input.isString()
@@ -2794,6 +3216,10 @@ QJsonObject effectEntry(const Addressing& addressing, const Owner& owner)
 		entry["enabled"] = effect->isEnabled();
 		entry["wet_dry"] = cleanFloat(effect->wetLevel());
 	}
+	if (auto* peak = asPeak(effect))
+	{
+		entry["targets"] = controllerTargets(addressing, peak->controller());
+	}
 	return entry;
 }
 
@@ -2856,6 +3282,8 @@ QJsonObject addEffect(const QJsonObject& raw, const Context& context)
 }
 
 //! Removes an effect. One undo step on the chain brings it back with its settings.
+//! For a Peak Controller, targets gives the links that the removal cut. An undo
+//! over the socket makes them again.
 QJsonObject removeEffect(const QJsonObject& raw, const Context& context)
 {
 	const auto params = Params(raw, {"effect"});
@@ -2865,6 +3293,13 @@ QJsonObject removeEffect(const QJsonObject& raw, const Context& context)
 
 	auto removed = addressing.ref(owner);
 	removed["name"] = owner.effect->displayName();
+	// The removal of a Peak Controller cuts its links. Keep them, so that an undo can make them again.
+	auto targets = QJsonArray{};
+	if (auto* peak = asPeak(owner.effect))
+	{
+		targets = controllerTargets(addressing, peak->controller());
+		for (const auto& link : peakLinks(allKnobs(), peak)) { context.links->links.push_back(link); }
+	}
 
 	chain->addJournalCheckPoint();
 	{
@@ -2876,7 +3311,7 @@ QJsonObject removeEffect(const QJsonObject& raw, const Context& context)
 		delete owner.effect;
 	}
 	Engine::getSong()->setModified();
-	return {{"removed", removed}};
+	return {{"removed", removed}, {"targets", targets}};
 }
 
 //! Moves an effect in its chain. One undo step, and none if the position is the same.
@@ -3339,11 +3774,12 @@ QJsonArray automationTargets(const Addressing& addressing, const AutomationClip*
 	for (const auto& object : clip->objects())
 	{
 		if (!object) { continue; }
-		const auto ref = findKnob(addressing, object);
-		auto entry = QJsonObject{{"name", object->fullDisplayName()}};
-		entry["handle"] = ref ? QJsonValue{addressing.handle("knob", object)} : QJsonValue{};
-		entry["path"] = ref ? QJsonValue{ref->path} : QJsonValue{};
-		if (ref) { addKnobData(entry, object); }
+		auto entry = targetEntry(addressing, object);
+		// A client sees here when a controller also controls the knob
+		if (auto* connection = controllingConnection(object))
+		{
+			entry["controller"] = controllerObject(addressing, connection->getController());
+		}
 		list.append(entry);
 	}
 	return list;
@@ -3641,6 +4077,33 @@ QJsonObject setAutomation(const QJsonObject& raw, const Context& context)
 		{"progression", progressionName(clip->progressionType())}, {"tension", cleanFloat(clip->getTension())}};
 }
 
+//! The knobs of a list param (add or remove). Each entry is a knob address.
+//! An error gives the index of the entry.
+std::vector<AutomatableModel*> knobList(const Addressing& addressing, const Resolver& resolver, const Params& params,
+	const QString& param)
+{
+	auto out = std::vector<AutomatableModel*>{};
+	const auto list = params.has(param) ? params.array(param) : QJsonArray{};
+	for (auto i = 0; i < list.size(); ++i)
+	{
+		if (!list[i].isString())
+		{
+			raiseParam(param, QString("%1[%2]: an entry must be a knob handle or path.").arg(param).arg(i),
+				{{"reason", "bad_value"}, {"index", i}});
+		}
+		try
+		{
+			out.push_back(resolveKnob(addressing, resolver, param, list[i].toString()).knob);
+		}
+		catch (ControlException& e)
+		{
+			e.error.data["index"] = i;
+			throw;
+		}
+	}
+	return out;
+}
+
 //! True if an automation clip can control both knobs with the same points
 bool sameRange(const AutomatableModel* a, const AutomatableModel* b)
 {
@@ -3685,31 +4148,8 @@ QJsonObject setAutomationTargets(const QJsonObject& raw, const Context& context)
 		raise(ControlError::InvalidParams, "Give at least one of 'add' and 'remove'.", {{"reason", "no_params"}});
 	}
 
-	// Each entry of a list is a knob address. An error gives the index of the entry.
-	const auto resolveKnobList = [&](const QString& param) {
-		auto out = std::vector<AutomatableModel*>{};
-		const auto list = params.has(param) ? params.array(param) : QJsonArray{};
-		for (auto i = 0; i < list.size(); ++i)
-		{
-			if (!list[i].isString())
-			{
-				raiseParam(param, QString("%1[%2]: an entry must be a knob handle or path.").arg(param).arg(i),
-					{{"reason", "bad_value"}, {"index", i}});
-			}
-			try
-			{
-				out.push_back(resolveKnob(addressing, resolver, param, list[i].toString()).knob);
-			}
-			catch (ControlException& e)
-			{
-				e.error.data["index"] = i;
-				throw;
-			}
-		}
-		return out;
-	};
-	const auto removes = resolveKnobList("remove");
-	const auto adds = resolveKnobList("add");
+	const auto removes = knobList(addressing, resolver, params, "remove");
+	const auto adds = knobList(addressing, resolver, params, "add");
 
 	auto linked = std::vector<AutomatableModel*>{};
 	for (const auto& object : clip->objects())
@@ -3804,6 +4244,176 @@ QJsonObject setAutomationTargets(const QJsonObject& raw, const Context& context)
 	result["linked"] = static_cast<int>(links.size());
 	result["unlinked"] = static_cast<int>(unlinks.size());
 	return result;
+}
+
+//! True if a link from a Peak Controller effect to a knob makes a loop: the
+//! knob is one of the effect, or the effect of the knob controls the source
+//! through other Peak Controllers. Controller::hasModel does not see this, because
+//! the knobs belong to the effect and not to its controller.
+bool makesLoop(PeakControllerEffect* source, const AutomatableModel* knob, const std::vector<AutomatableModel*>& knobs)
+{
+	auto todo = std::vector<PeakControllerEffect*>{peakHolding(knob)};
+	auto seen = QSet<PeakControllerEffect*>{};
+	while (!todo.empty())
+	{
+		auto* effect = todo.back();
+		todo.pop_back();
+		if (!effect || seen.contains(effect)) { continue; }
+		if (effect == source) { return true; }
+		seen.insert(effect);
+		for (auto* other : knobs)
+		{
+			auto* connection = other->controllerConnection();
+			if (connection && connection->getController() == effect->controller()) { todo.push_back(peakHolding(other)); }
+		}
+	}
+	return false;
+}
+
+//! Links knobs to a Peak Controller effect and unlinks them. Removes happen
+//! before adds, and an error changes nothing. No undo step, the same as in the GUI.
+//! Only number knobs. A knob with automation is refused, also with replace. A
+//! knob with another controller needs replace: a MIDI link is lost then.
+//! An undo or a redo over the socket keeps the links (see restoreLinks).
+//! Known limits:
+//! - Undo in the GUI still cuts the links, or links a knob to the wrong controller.
+//! - If the channel of the effect is muted in the middle of a sound, the effect
+//!   stops and the knob can stay at its last value until the unmute.
+//! - A knob that an undo makes again, from a state before the link, is found by
+//!   its place. If the undo also adds or removes an effect of the same plugin
+//!   before it in the chain, the link can go to the wrong effect or be lost.
+QJsonObject setControllerTargets(const QJsonObject& raw, const Context& context)
+{
+	const auto params = Params(raw, {"controller", "add", "remove", "replace"});
+	const auto addressing = Addressing{context.gen};
+	const auto resolver = Resolver{context.gen, addressing};
+	const auto owner = resolver.effect("controller", params.string("controller"));
+	auto* peak = asPeak(owner.effect);
+	if (!peak)
+	{
+		raiseParam("controller", "This effect is not a Peak Controller. Only a Peak Controller effect can control knobs.",
+			{{"reason", "not_a_controller"}});
+	}
+	if (!params.has("add") && !params.has("remove"))
+	{
+		raise(ControlError::InvalidParams, "Give at least one of 'add' and 'remove'.", {{"reason", "no_params"}});
+	}
+	auto replace = false;
+	if (params.has("replace"))
+	{
+		if (!params.value("replace").isBool())
+		{
+			raiseParam("replace", "Param 'replace' must be true or false.", {{"reason", "bad_value"}});
+		}
+		replace = params.value("replace").toBool();
+	}
+	auto* controller = peak->controller();
+	const auto removes = knobList(addressing, resolver, params, "remove");
+	const auto adds = knobList(addressing, resolver, params, "add");
+	const auto contains = [](const std::vector<AutomatableModel*>& list, const AutomatableModel* knob) {
+		return std::find(list.begin(), list.end(), knob) != list.end();
+	};
+	const auto isLinkedHere = [controller](const AutomatableModel* knob) {
+		return knob->controllerConnection() && knob->controllerConnection()->getController() == controller;
+	};
+	const auto entryError = [](const QString& param, std::size_t i, const QString& message, const QString& reason,
+		QJsonObject data = {}) {
+		data["reason"] = reason;
+		data["index"] = static_cast<int>(i);
+		raiseParam(param, QString("%1[%2]: %3").arg(param).arg(i).arg(message), data);
+	};
+
+	auto unlinks = std::vector<AutomatableModel*>{};
+	for (auto i = std::size_t{0}; i < removes.size(); ++i)
+	{
+		if (!isLinkedHere(removes[i]))
+		{
+			entryError("remove", i, "this knob is not linked to the controller.", "target_not_found");
+		}
+		if (!contains(unlinks, removes[i])) { unlinks.push_back(removes[i]); }
+	}
+
+	const auto knobs = allKnobs();
+	auto links = std::vector<AutomatableModel*>{};
+	// The knobs that have another controller now, with its connection
+	auto replaced = std::vector<std::pair<AutomatableModel*, ControllerConnection*>>{};
+	for (auto i = std::size_t{0}; i < adds.size(); ++i)
+	{
+		auto* knob = adds[i];
+		if (contains(unlinks, knob)) { entryError("add", i, "this knob is also in 'remove'.", "conflicting_params"); }
+		// A knob that is already linked is no change
+		if (isLinkedHere(knob) || contains(links, knob)) { continue; }
+		if (dynamic_cast<BoolModel*>(knob) || dynamic_cast<ComboBoxModel*>(knob)
+			|| dynamic_cast<MixerChannelLcdModel*>(knob))
+		{
+			entryError("add", i, "a controller can control only number knobs, not a switch, a choice list or "
+				"\"Mixer channel\".", "unsupported_knob");
+		}
+		if (knob->isAutomated())
+		{
+			auto clips = QJsonArray{};
+			for (auto* clip : AutomationClip::clipsForModel(knob))
+			{
+				if (clip->getTrack() && isShown(clip->getTrack())) { clips.append(clipRefWithSpan(addressing, clip)); }
+			}
+			entryError("add", i, "an automation clip controls this knob. Remove the knob from the clip with "
+				"set_automation_targets first.", "already_automated", {{"clips", clips}});
+		}
+		if (makesLoop(peak, knob, knobs))
+		{
+			entryError("add", i, "this link makes a loop: the knob changes the controller itself.", "controller_loop");
+		}
+		if (auto* connection = controllingConnection(knob))
+		{
+			const auto other = controllerObject(addressing, connection->getController());
+			if (!replace)
+			{
+				entryError("add", i, "another controller controls this knob. Set 'replace' to true to take it over.",
+					"already_controlled", {{"controller", other}});
+			}
+			replaced.emplace_back(knob, connection);
+		}
+		links.push_back(knob);
+	}
+
+	// Read the old controllers before the connections are deleted
+	auto replacedList = QJsonArray{};
+	for (const auto& [knob, connection] : replaced)
+	{
+		auto entry = targetEntry(addressing, knob);
+		entry["controller"] = controllerObject(addressing, connection->getController());
+		replacedList.append(entry);
+	}
+
+	if (!unlinks.empty() || !links.empty())
+	{
+		{
+			// The audio thread reads the connection of a knob with no lock
+			const auto guard = Engine::audioEngine()->requestChangesGuard();
+			for (auto* knob : unlinks) { unlinkController(knob, knob->controllerConnection()); }
+			// Two linked knobs can have the same connection
+			auto deleted = QSet<ControllerConnection*>{};
+			for (const auto& [knob, connection] : replaced)
+			{
+				if (!deleted.contains(connection)) { delete connection; }
+				deleted.insert(connection);
+			}
+			for (auto* knob : links)
+			{
+				if (knob->controllerConnection()) { knob->setControllerConnection(nullptr); }
+				knob->setControllerConnection(new ControllerConnection(controller));
+			}
+		}
+		Engine::getSong()->setModified();
+	}
+
+	return {
+		{"controller", addressing.ref(owner)},
+		{"targets", controllerTargets(addressing, controller)},
+		{"linked", static_cast<int>(links.size())},
+		{"unlinked", static_cast<int>(unlinks.size())},
+		{"replaced", replacedList},
+	};
 }
 
 QJsonObject setTempo(const QJsonObject& raw, const Context&)
@@ -3915,8 +4525,10 @@ QJsonObject undo(const QJsonObject& raw, const Context& context)
 	// EffectChain::loadSettings changes the list of effects with no guard
 	const auto guard = Engine::audioEngine()->requestChangesGuard();
 	const auto solo = muteAndSolo();
+	const auto links = peakLinks(allKnobs());
 	journal->undo();
 	relinkAutomation();
+	restoreLinks(links, context.links);
 	updateSoloAfterUndo(solo, context);
 	return {};
 }
@@ -3931,8 +4543,10 @@ QJsonObject redo(const QJsonObject& raw, const Context& context)
 	}
 	const auto guard = Engine::audioEngine()->requestChangesGuard();
 	const auto solo = muteAndSolo();
+	const auto links = peakLinks(allKnobs());
 	journal->redo();
 	relinkAutomation();
+	restoreLinks(links, context.links);
 	updateSoloAfterUndo(solo, context);
 	return {};
 }
@@ -4325,6 +4939,7 @@ const std::map<QString, Method>& methodTable()
 		{"get_automation", getAutomation},
 		{"set_automation", setAutomation},
 		{"set_automation_targets", setAutomationTargets},
+		{"set_controller_targets", setControllerTargets},
 		{"set_tempo", setTempo},
 		{"transport", transport},
 		{"set_loop", setLoop},
@@ -4339,6 +4954,7 @@ const std::map<QString, Method>& methodTable()
 
 ControlApi::ControlApi(QObject* parent)
 	: QObject{parent}
+	, m_links{std::make_shared<ControllerLinkStore>()}
 {
 	newGen();
 	connect(Engine::getSong(), &Song::projectCleared, this, &ControlApi::newGen);
@@ -4364,7 +4980,7 @@ ControlApi::Reply ControlApi::call(const QString& method, const QJsonObject& par
 
 	try
 	{
-		reply.result = it->second(params, Context{m_gen, m_trackViewRemover, m_mixerViewHooks});
+		reply.result = it->second(params, Context{m_gen, m_trackViewRemover, m_mixerViewHooks, m_links.get()});
 		reply.ok = true;
 	}
 	catch (const ControlException& e)
@@ -4381,6 +4997,8 @@ ControlApi::Reply ControlApi::call(const QString& method, const QJsonObject& par
 
 void ControlApi::newGen()
 {
+	// The links of the old project are no longer valid
+	if (m_links) { m_links->links.clear(); }
 	m_gen = QString::number(QRandomGenerator::global()->generate(), 16).rightJustified(8, '0');
 }
 
