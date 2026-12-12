@@ -69,19 +69,19 @@ void MidiPortMenu::activatedPort( QAction * _item )
 	// Each change of a device choice is one undo step
 	if( m_mode == MidiPort::Mode::Input )
 	{
-		if( port->isReadablePortChosen( device ) != subscribe )
+		if (port->isReadablePortChosen(device) != subscribe)
 		{
 			port->addJournalCheckPoint();
 		}
-		port->subscribeReadablePort( device, subscribe );
+		port->subscribeReadablePort(device, subscribe);
 	}
 	else if( m_mode == MidiPort::Mode::Output )
 	{
-		if( port->writablePorts().value( device ) != subscribe )
+		if (port->writablePorts().value(device) != subscribe)
 		{
 			port->addJournalCheckPoint();
 		}
-		port->subscribeWritablePort( device, subscribe );
+		port->subscribeWritablePort(device, subscribe);
 	}
 }
 
@@ -94,23 +94,23 @@ void MidiPortMenu::updateMenu()
 	const MidiPort::Map & map = ( m_mode == MidiPort::Mode::Input ) ?
 				mp->readablePorts() : mp->writablePorts();
 	QStringList names;
-	for( const QAction * a : actions() )
+	for (const QAction* a : actions())
 	{
 		names << a->text();
 	}
 	// A click in the menu comes here too, and other receivers of triggered() then
 	// still use the item. So keep the items if the devices are the same.
-	if( names != map.keys() )
+	if (names != map.keys())
 	{
 		clear();
-		for( const auto& name : map.keys() )
+		for (const auto& name : map.keys())
 		{
-			addAction( name )->setCheckable( true );
+			addAction(name)->setCheckable(true);
 		}
 	}
-	for( QAction * a : actions() )
+	for (QAction* a : actions())
 	{
-		a->setChecked( map.value( a->text() ) );
+		a->setChecked(map.value(a->text()));
 	}
 }
 

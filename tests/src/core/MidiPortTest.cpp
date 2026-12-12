@@ -20,11 +20,12 @@
  *
  */
 
+#include <limits>
+
 #include <QDomDocument>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QtTest>
-#include <limits>
 
 #include "AudioEngine.h"
 #include "ConfigManager.h"

@@ -909,7 +909,7 @@ MidiClient * AudioEngine::tryMidiClients()
     printf( "trying midi apple...\n" );
     if( client_name == MidiApple::name() || client_name == "" )
     {
-        MidiApple * mapple = new MidiApple{*this};
+        MidiApple* mapple = new MidiApple{*this};
         m_midiClientName = MidiApple::name();
         printf( "Returning midi apple\n" );
         return mapple;

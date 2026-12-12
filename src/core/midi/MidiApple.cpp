@@ -44,14 +44,10 @@ namespace lmms
 
 const unsigned int SYSEX_LENGTH=1024;
 
-MidiApple::MidiApple(AudioEngine& audioEngine) :
-	MidiClient(),
-	m_audioEngine(audioEngine),
-	m_callbackGate(new CallbackGate), // never deleted, see CallbackGate
-	m_inputDevices(),
-	m_outputDevices(),
-	m_inputSubs(),
-	m_outputSubs()
+MidiApple::MidiApple(AudioEngine& audioEngine)
+	: MidiClient()
+	, m_audioEngine{audioEngine}
+	, m_callbackGate{new CallbackGate} // never deleted, see CallbackGate
 {
 	openDevices();
 	startCallbacks();

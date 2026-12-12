@@ -141,16 +141,16 @@ public:
 
 	//! Adds or removes the choice of an input device. If the device is also the automatic
 	//! one, the connection stays until the automatic assignment ends.
-	void chooseReadablePort( const QString& port, bool choose );
+	void chooseReadablePort(const QString& port, bool choose);
 
 	//! Gives the input devices that are choices. readablePorts() also has the automatic one.
 	QStringList chosenReadablePorts() const;
 
-	bool isReadablePortChosen( const QString& port ) const;
+	bool isReadablePortChosen(const QString& port) const;
 
 	//! Connects @p port until removeAutomaticAssignment(). A raw driver has no devices:
 	//! there this turns on "Receive MIDI-events" and ignores @p port.
-	void assignAutomatically( const QString& port );
+	void assignAutomatically(const QString& port);
 
 	//! Removes only what assignAutomatically() added
 	void removeAutomaticAssignment();
@@ -198,8 +198,8 @@ private slots:
 
 
 private:
-	void loadReadable( const QDomElement& thisElement );
-	void connectReadablePort( const QString& port, bool connect );
+	void loadReadable(const QDomElement& thisElement);
+	void connectReadablePort(const QString& port, bool connect);
 	void clearAutomaticAssignment();
 	void endHeldNotes();
 	void setSongModified();
