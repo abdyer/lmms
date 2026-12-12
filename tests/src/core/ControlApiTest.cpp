@@ -467,14 +467,20 @@ private slots:
 		// "~/lmms/" as the working folder if "~/lmms/projects/" exists. Also,
 		// ConfigManager writes "~/.lmmsrc.xml" when Engine::destroy() deletes it.
 		QVERIFY(m_home.isValid());
+		// On Windows, Qt does not read HOME and LMMS does not use the Documents folder
+		// in the same way, so the tests use the normal folders there.
+#ifndef Q_OS_WIN
 		QVERIFY(QDir(m_home.path()).mkpath("lmms/projects"));
 		qputenv("HOME", m_home.path().toLocal8Bit());
+#endif
 
 		// Turn MIDI auto-assign off, so that the settings of the user do not change the tests
 		ConfigManager::inst()->setValue("midi", "midiautoassign", "none");
+#ifndef Q_OS_WIN
 		QVERIFY2(ConfigManager::inst()->workingDir().startsWith(QDir(m_home.path()).canonicalPath())
 			|| ConfigManager::inst()->workingDir().startsWith(m_home.path()),
 			qPrintable("The working folder is not in the test home: " + ConfigManager::inst()->workingDir()));
+#endif
 		// The note handles must exist before a live MIDI note arrives, as in main.cpp
 		NotePlayHandleManager::init();
 		Engine::init(true);
@@ -483,6 +489,8 @@ private slots:
 
 	void cleanupTestCase()
 	{
+		// If initTestCase() stopped before Engine::init(), there is no engine to destroy
+		if (!m_api) { return; }
 		delete m_api;
 		Engine::destroy();
 	}
@@ -1022,7 +1030,7 @@ private slots:
 
 				const auto reply = m_api->call("list_params", {{"target", path}});
 				QVERIFY2(reply.ok, qPrintable(path + ": " + reply.error.message));
-				const auto resolved = reply.result["knobs"][0].toObject();
+				const auto resolved = reply.result["knobs"].toArray()[0].toObject();
 				QVERIFY2(resolved["handle"] == knob["handle"], qPrintable("Path resolves to another knob: " + path));
 				QCOMPARE(resolved["path"].toString(), path);
 				const auto name = knob["name"].toString();
@@ -3721,14 +3729,14 @@ private slots:
 		auto* track = addInstrumentTrack("Bass");
 		if (!hasTripleOscillator(track)) { QSKIP("TripleOscillator cannot load in this test executable"); }
 		const auto pitch = QString("tracks/\"Bass\"/knobs/\"Pitch\"");
-		auto knob = ok("list_params", {{"target", pitch}})["knobs"][0].toObject();
+		auto knob = ok("list_params", {{"target", pitch}})["knobs"].toArray()[0].toObject();
 		QCOMPARE(knob["unit"].toString(), QString("cents"));
 		QCOMPARE(knob["max"].toDouble(), 100.0);
 		QVERIFY(knob["description"].toString().contains("\"Pitch range\""));
 
 		const auto range = ok("set_param", {{"knob", "tracks/\"Bass\"/knobs/\"Pitch range\""}, {"value", 12}});
 		QCOMPARE(range["unit"].toString(), QString("semitones"));
-		knob = ok("list_params", {{"target", pitch}})["knobs"][0].toObject();
+		knob = ok("list_params", {{"target", pitch}})["knobs"].toArray()[0].toObject();
 		QCOMPARE(knob["unit"].toString(), QString("cents"));
 		QCOMPARE(knob["min"].toDouble(), -1200.0);
 		QCOMPARE(knob["max"].toDouble(), 1200.0);
@@ -3760,12 +3768,12 @@ private slots:
 		QCOMPARE(period["time_ms"].toDouble(), 2000.0);
 		QVERIFY(period["description"].toString().contains("period"));
 		ok("set_param", {{"knob", volume + "\"LFO frequency x 100\""}, {"value", true}});
-		period = ok("list_params", {{"target", volume + "\"LFO frequency\""}})["knobs"][0].toObject();
+		period = ok("list_params", {{"target", volume + "\"LFO frequency\""}})["knobs"].toArray()[0].toObject();
 		QCOMPARE(period["time_ms"].toDouble(), 20.0);
 
 		// A tempo-sync knob whose value is in ms gives its unit and no time_ms
 		const auto arpTime = ok("list_params", {{"target", "tracks/\"Bass\"/knobs/\"Arpeggio\"/\"Arpeggio time\""}})
-			["knobs"][0].toObject();
+			["knobs"].toArray()[0].toObject();
 		QCOMPARE(arpTime["unit"].toString(), QString("ms"));
 		QVERIFY(!arpTime.contains("time_ms"));
 	}
@@ -3774,22 +3782,22 @@ private slots:
 	{
 		addInstrumentTrack("Bass");
 		const auto shape = ok("list_params", {{"target",
-			"tracks/\"Bass\"/knobs/\"Envelopes/LFOs\"/\"Volume\"/\"LFO wave shape\""}})["knobs"][0].toObject();
+			"tracks/\"Bass\"/knobs/\"Envelopes/LFOs\"/\"Volume\"/\"LFO wave shape\""}})["knobs"].toArray()[0].toObject();
 		QCOMPARE(shape["type"].toString(), QString("int"));
 		QCOMPARE(shape["max"].toInt(), 5);
 		QCOMPARE(shape["options"].toArray().size(), 6);
-		QCOMPARE(shape["options"][0].toString(), QString("sine"));
+		QCOMPARE(shape["options"].toArray()[0].toString(), QString("sine"));
 	}
 
 	void setParamTakesTheNameOfANumber()
 	{
 		auto* track = addPluginTrack("lb302");
 		if (!track) { QSKIP("LB302 did not load"); }
-		const auto waveform = QString("%1/knobs/\"LB302\"/\"Waveform\"").arg(ok("list_tracks")["tracks"][0]["path"].toString());
-		auto knob = ok("list_params", {{"target", waveform}})["knobs"][0].toObject();
+		const auto waveform = QString("%1/knobs/\"LB302\"/\"Waveform\"").arg(ok("list_tracks")["tracks"].toArray()[0].toObject()["path"].toString());
+		auto knob = ok("list_params", {{"target", waveform}})["knobs"].toArray()[0].toObject();
 		QCOMPARE(knob["type"].toString(), QString("int"));
 		QCOMPARE(knob["options"].toArray().size(), knob["max"].toInt() + 1);
-		QCOMPARE(knob["options"][0].toString(), QString("saw"));
+		QCOMPARE(knob["options"].toArray()[0].toString(), QString("saw"));
 
 		knob = ok("set_param", {{"knob", waveform}, {"value", "SINE"}});
 		QCOMPARE(knob["value"].toInt(), 5);
@@ -3800,7 +3808,7 @@ private slots:
 		QCOMPARE(error.code, int{ControlError::InvalidParams});
 		QCOMPARE(error.data["reason"].toString(), QString("unknown_option"));
 		QCOMPARE(error.data["options"].toArray(), knob["options"].toArray());
-		QCOMPARE(ok("list_params", {{"target", waveform}})["knobs"][0]["value"].toInt(), 2);
+		QCOMPARE(ok("list_params", {{"target", waveform}})["knobs"].toArray()[0].toObject()["value"].toInt(), 2);
 
 		// A knob with no names takes no name
 		const auto noNames = fail("set_param", {{"knob", "tracks/0/knobs/\"Volume\""}, {"value", "loud"}});
@@ -3811,7 +3819,7 @@ private slots:
 	{
 		auto* track = addPluginTrack("lb302");
 		if (!track) { QSKIP("LB302 did not load"); }
-		const auto path = ok("list_tracks")["tracks"][0]["path"].toString();
+		const auto path = ok("list_tracks")["tracks"].toArray()[0].toObject()["path"].toString();
 		const auto envelopes = path + "/knobs/\"Envelopes/LFOs\"";
 
 		const auto groups = ok("list_params", {{"target", path}})["groups"].toArray();
@@ -3907,7 +3915,7 @@ private slots:
 		addAutomationClip(addAutomationTrack("Auto"), 0);
 		const auto result = ok("set_automation_targets", {{"clip", "tracks/1/clips/0"},
 			{"add", QJsonArray{"tracks/\"Bass\"/knobs/\"Envelopes/LFOs\"/\"Volume\"/\"Env attack\""}}});
-		const auto target = result["targets"][0].toObject();
+		const auto target = result["targets"].toArray()[0].toObject();
 		QCOMPARE(target["time_ms"].toDouble(), 0.0);
 		QCOMPARE(target["description"].toString(), QString("Time = 5 s x value^2."));
 		addAutomationClip(Engine::getSong()->tracks()[1], 192);
@@ -3955,7 +3963,7 @@ private slots:
 		addAutomationClip(addAutomationTrack("Auto"), 0);
 		const auto path = QString("tracks/\"Bass\"/knobs/\"Arpeggio\"/\"Arpeggio enabled\"");
 		const auto result = ok("set_automation_targets", {{"clip", "tracks/1/clips/0"}, {"add", QJsonArray{path}}});
-		const auto target = result["targets"][0].toObject();
+		const auto target = result["targets"].toArray()[0].toObject();
 		QVERIFY(target["handle"].isString());
 		QCOMPARE(target["path"].toString(), path);
 		const auto targets = ok("get_automation", {{"clip", "tracks/1/clips/0"}})["targets"].toArray();
@@ -3972,7 +3980,7 @@ private slots:
 		for (auto* model : track->instrument()->findChildren<BoolModel*>())
 		{
 			if (!model->displayName().isEmpty()) { continue; }
-			for (auto* sibling : model->parent()->findChildren<AutomatableModel*>(Qt::FindDirectChildrenOnly))
+			for (auto* sibling : model->parent()->findChildren<AutomatableModel*>(QString{}, Qt::FindDirectChildrenOnly))
 			{
 				const auto match = QRegularExpression("^Osc (\\d) volume$").match(sibling->displayName());
 				if (match.hasMatch()) { switches[match.captured(1).toInt()] = model; }
@@ -3984,7 +3992,7 @@ private slots:
 		for (auto n = 1; n <= 3; ++n)
 		{
 			const auto path = QString("tracks/\"Bass\"/knobs/\"TripleOscillator\"/\"Osc %1 wavetable enabled\"").arg(n);
-			const auto listed = ok("list_params", {{"target", path}})["knobs"][0].toObject();
+			const auto listed = ok("list_params", {{"target", path}})["knobs"].toArray()[0].toObject();
 			QCOMPARE(listed["path"].toString(), path);
 			QVERIFY(listed["description"].toString().contains("aliasing"));
 
@@ -4018,12 +4026,12 @@ private slots:
 		auto* copy = addInstrumentTrack("Copy");
 		copy->restoreState(doc.documentElement().firstChildElement());
 		QVERIFY(copy->isArpeggioEnabled());
-		const auto copyPath = ok("list_tracks")["tracks"][1]["path"].toString();
+		const auto copyPath = ok("list_tracks")["tracks"].toArray()[1].toObject()["path"].toString();
 		const auto oscillator = copyPath + "/knobs/\"TripleOscillator\"/\"Osc %1 wavetable enabled\"";
 		auto values = QList<bool>{};
 		for (auto n = 1; n <= 3; ++n)
 		{
-			values << ok("list_params", {{"target", oscillator.arg(n)}})["knobs"][0]["value"].toBool();
+			values << ok("list_params", {{"target", oscillator.arg(n)}})["knobs"].toArray()[0].toObject()["value"].toBool();
 		}
 		QCOMPARE(values, (QList<bool>{true, false, true}));
 	}
