@@ -27,6 +27,7 @@
 #define PEAK_CONTROLLER_EFFECT_H
 
 #include "Effect.h"
+#include "EffectChain.h"
 #include "PeakControllerEffectControls.h"
 
 namespace lmms
@@ -67,6 +68,18 @@ public:
 	FloatModel * decayModel()
 	{
 		return &( m_peakControls.m_decayModel );
+	}
+
+	FloatModel* baseModel()
+	{
+		return &m_peakControls.m_baseModel;
+	}
+
+	//! True while the effect measures its input. It does not while it sleeps
+	//! before its first sound, while it is bypassed, or while its chain is off.
+	bool isMeasuring() const
+	{
+		return isProcessingAudio() && (!effectChain() || effectChain()->enabledModel()->value());
 	}
 
 	int m_effectId;

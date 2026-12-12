@@ -27,6 +27,8 @@
 
 
 #include <QDomElement>
+#include <algorithm>
+
 #include <QMessageBox>
 
 #include "AudioEngine.h"
@@ -77,46 +79,52 @@ PeakController::~PeakController()
 
 void PeakController::updateValueBuffer()
 {
+	// Mark the buffer as up to date first. A knob of the effect that is linked to
+	// this controller asks for its value while this function reads the knob.
+	m_bufferLastUpdated = s_periods;
+
+	if( m_peakEffect == nullptr )
+	{
+		m_valueBuffer.fill( 0 );
+		return;
+	}
+
 	if( m_coeffNeedsUpdate )
 	{
+		m_coeffNeedsUpdate = false;
 		const float ratio = 44100.0f / Engine::audioEngine()->outputSampleRate();
 		m_attackCoeff = 1.0f - powf( 2.0f, -0.3f * ( 1.0f - m_peakEffect->attackModel()->value() ) * ratio );
 		m_decayCoeff = 1.0f -  powf( 2.0f, -0.3f * ( 1.0f - m_peakEffect->decayModel()->value()  ) * ratio );
-		m_coeffNeedsUpdate = false;
 	}
 
-	if( m_peakEffect )
+	// While the effect does not measure, its last sample is old (or 0 before the
+	// first sound). Use "Base value" then, so that a linked knob is not silent.
+	const float targetSample = m_peakEffect->isMeasuring()
+		? m_peakEffect->lastSample()
+		: std::clamp(m_peakEffect->baseModel()->value(), 0.0f, 1.0f);
+	if( m_currentSample != targetSample )
 	{
-		float targetSample = m_peakEffect->lastSample();
-		if( m_currentSample != targetSample )
-		{
-			const f_cnt_t frames = Engine::audioEngine()->framesPerPeriod();
-			float * values = m_valueBuffer.values();
+		const f_cnt_t frames = Engine::audioEngine()->framesPerPeriod();
+		float * values = m_valueBuffer.values();
 
-			for( f_cnt_t f = 0; f < frames; ++f )
-			{
-				const float diff = ( targetSample - m_currentSample );
-				if( m_currentSample < targetSample ) // going up...
-				{
-					m_currentSample += diff * m_attackCoeff;
-				}
-				else if( m_currentSample > targetSample ) // going down
-				{
-					m_currentSample += diff * m_decayCoeff;
-				}
-				values[f] = m_currentSample;
-			}
-		}
-		else
+		for( f_cnt_t f = 0; f < frames; ++f )
 		{
-			m_valueBuffer.fill( m_currentSample );
+			const float diff = ( targetSample - m_currentSample );
+			if( m_currentSample < targetSample ) // going up...
+			{
+				m_currentSample += diff * m_attackCoeff;
+			}
+			else if( m_currentSample > targetSample ) // going down
+			{
+				m_currentSample += diff * m_decayCoeff;
+			}
+			values[f] = m_currentSample;
 		}
 	}
 	else
 	{
-		m_valueBuffer.fill( 0 );
+		m_valueBuffer.fill( m_currentSample );
 	}
-	m_bufferLastUpdated = s_periods;
 }
 
 

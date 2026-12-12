@@ -104,10 +104,11 @@ void AutomatableModel::saveSettings( QDomDocument& doc, QDomElement& element, co
 {
 	bool mustQuote = mustQuoteName(name);
 
-	if( isAutomated() || m_scaleType != ScaleType::Linear )
+	if( isAutomated() || m_scaleType != ScaleType::Linear || m_controllerConnection )
 	{
 		// automation needs tuple of data (name, id, value)
 		// scale type also needs an extra value
+		// a model with a controller keeps its id, so that its link can be found after an undo
 		// => it must be appended as a node
 
 		QDomElement me = doc.createElement( mustQuote ? QString("automatablemodel") : name );

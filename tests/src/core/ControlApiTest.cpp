@@ -34,11 +34,17 @@
 #include <QTranslator>
 #include <QtTest>
 
+#include "AudioBuffer.h"
+#include "AudioEngine.h"
 #include "AutomatableModel.h"
 #include "AutomationClip.h"
 #include "ConfigManager.h"
 #include "ControlApi.h"
 #include "ControlKnobTable.h"
+#include "Controller.h"
+#include "ControllerConnection.h"
+#include "LfoController.h"
+#include "MidiController.h"
 #include "DataFile.h"
 #include "DummyEffect.h"
 #include "Effect.h"
@@ -54,6 +60,7 @@
 #include "PathUtil.h"
 #include "PatternStore.h"
 #include "PatternTrack.h"
+#include "plugins/PeakControllerEffect/PeakControllerEffect.h"
 #include "ProjectJournal.h"
 #include "SampleClip.h"
 #include "SampleTrack.h"
@@ -379,6 +386,76 @@ private:
 			QVERIFY2(found.contains(&entry), qPrintable(QString("No knob for the entry %1 \"%2\" %3")
 				.arg(plugin, entry.text, entry.socketName ? entry.socketName : "")));
 		}
+	}
+
+	//! A Peak Controller effect and the controller that the song got for it
+	struct Peak
+	{
+		Effect* effect = nullptr;
+		Controller* controller = nullptr;
+		QString handle;
+	};
+
+	//! Adds a Peak Controller effect to a chain through the API
+	Peak addPeak(const QString& target)
+	{
+		const auto entry = addEffect(target, "peakcontrollereffect");
+		const auto handle = entry["handle"].toString();
+		auto* effect = dynamic_cast<Effect*>(
+			Engine::projectJournal()->journallingObject(handle.section(':', 2).toUInt()));
+		// A new Peak Controller effect adds its controller at the end of the list
+		auto* controller = Engine::getSong()->controllers().back();
+		[&] { QVERIFY(effect && controller->type() == Controller::ControllerType::Peak); }();
+		return {effect, controller, handle};
+	}
+
+	//! A knob of an effect, by its display name
+	static AutomatableModel* effectKnob(Effect* effect, const QString& name)
+	{
+		for (auto* knob : effect->findChildren<AutomatableModel*>())
+		{
+			if (knob->displayName() == name) { return knob; }
+		}
+		return nullptr;
+	}
+
+	//! Sends periods of a constant level through an effect, as the audio thread does
+	static void feed(Effect* effect, float level, int periods = 1)
+	{
+		const auto frames = Engine::audioEngine()->framesPerPeriod();
+		for (auto p = 0; p < periods; ++p)
+		{
+			auto buffer = AudioBuffer{frames};
+			buffer.allocateInterleavedBuffer();
+			auto interleaved = buffer.interleavedBuffer().asSampleFrames();
+			for (auto f = std::size_t{0}; f < frames; ++f) { interleaved[f] = SampleFrame{level, level}; }
+			auto planar = buffer.groupBuffers(0);
+			for (auto c = 0; c < 2; ++c)
+			{
+				for (auto f = std::size_t{0}; f < frames; ++f) { planar.buffer(c)[f] = level; }
+				buffer.assumeNonSilent(c);
+			}
+			effect->processAudioBuffer(buffer);
+			Controller::triggerFrameCounter();
+		}
+	}
+
+	//! The value of a knob after some periods with no new input to the controllers
+	static float settledValue(AutomatableModel* knob)
+	{
+		auto value = 0.f;
+		for (auto p = 0; p < 4; ++p)
+		{
+			Controller::triggerFrameCounter();
+			value = knob->value<float>();
+		}
+		return value;
+	}
+
+	//! Links a knob to a controller as the GUI does
+	static void linkInLmms(AutomatableModel* knob, Controller* controller)
+	{
+		knob->setControllerConnection(new ControllerConnection(controller));
 	}
 
 private slots:
@@ -4434,16 +4511,553 @@ private slots:
 		QCOMPARE(ok("get_automation", {{"clip", "tracks/\"Auto\"/clips/0"}})["targets"].toArray().size(), 1);
 	}
 
-	void methodsListAllFortyThreeMethods()
+	// ---------------------------------------------------------------------
+	// Peak Controller links
+	// ---------------------------------------------------------------------
+
+	//! Before the first sound the effect sleeps. The knob must have the value
+	//! that "Base value" gives, not the minimum.
+	void peakGivesBaseValueBeforeTheFirstSound()
+	{
+		if (!hasEffects()) { QSKIP("The effects cannot load in this test executable"); }
+		chainTargets();
+		auto* bass = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks().front());
+		const auto peak = addPeak("mixer/\"Drums\"");
+		auto* volume = bass->volumeModel();
+		linkInLmms(volume, peak.controller);
+		// "Base value" 0.5 is the middle of 0 to 200
+		QCOMPARE(settledValue(volume), 100.f);
+
+		effectKnob(peak.effect, "Base value")->setValue(0.25f);
+		QCOMPARE(settledValue(volume), 50.f);
+	}
+
+	//! A loud input with a negative amount pulls the knob down. Silence and a
+	//! bypass give "Base value" again.
+	void peakDucksAndComesBack()
+	{
+		if (!hasEffects()) { QSKIP("The effects cannot load in this test executable"); }
+		chainTargets();
+		auto* bass = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks().front());
+		const auto peak = addPeak("mixer/\"Drums\"");
+		effectKnob(peak.effect, "Modulation amount")->setValue(-1.f);
+		auto* volume = bass->volumeModel();
+		linkInLmms(volume, peak.controller);
+
+		feed(peak.effect, 0.4f, 4);
+		const auto ducked = settledValue(volume);
+		QVERIFY2(ducked < 30.f, qPrintable(QString::number(ducked)));
+
+		feed(peak.effect, 0.f, 4);
+		QCOMPARE(settledValue(volume), 100.f);
+
+		feed(peak.effect, 0.4f, 4);
+		QVERIFY(settledValue(volume) < 30.f);
+		effectKnob(peak.effect, "Effect enabled")->setValue(false);
+		QCOMPARE(settledValue(volume), 100.f);
+
+		// The switch of the chain off: the effect does not run
+		effectKnob(peak.effect, "Effect enabled")->setValue(true);
+		feed(peak.effect, 0.4f, 4);
+		QVERIFY(settledValue(volume) < 30.f);
+		Engine::mixer()->mixerChannel(1)->m_fxChain.enabledModel()->setValue(false);
+		QCOMPARE(settledValue(volume), 100.f);
+	}
+
+	//! "Attack" is read while the controller makes its value. A link from the
+	//! controller to its own "Attack" must not make an endless recursion.
+	void peakLinkedToItsOwnKnobsDoesNotRecurse()
+	{
+		if (!hasEffects()) { QSKIP("The effects cannot load in this test executable"); }
+		chainTargets();
+		const auto peak = addPeak("mixer/\"Drums\"");
+		auto* attack = effectKnob(peak.effect, "Attack");
+		auto* base = effectKnob(peak.effect, "Base value");
+		linkInLmms(attack, peak.controller);
+		linkInLmms(base, peak.controller);
+		Controller::triggerFrameCounter();
+		feed(peak.effect, 0.4f, 2);
+		settledValue(attack);
+		settledValue(base);
+	}
+
+	//! Links and unlinks knobs of a track, an effect, a mixer channel and a send.
+	//! After an unlink, each knob has the value that it had before the link.
+	void setControllerTargetsLinksAndUnlinks()
+	{
+		if (!hasEffects()) { QSKIP("The effects cannot load in this test executable"); }
+		chainTargets();
+		Engine::mixer()->createChannel();
+		Engine::mixer()->mixerChannel(2)->m_name = "Hall";
+		ok("add_send", {{"from", "mixer/\"Drums\""}, {"to", "mixer/\"Hall\""}, {"amount", 0.7}});
+		auto* bass = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks().front());
+		const auto peak = addPeak("mixer/\"Drums\"");
+		const auto amp = addEffect("tracks/\"Bass\"", "amplifier");
+		ok("set_param", {{"knob", "tracks/\"Bass\"/knobs/\"Volume\""}, {"value", 80}});
+		ok("set_param", {{"knob", "mixer/\"Hall\"/knobs/\"Volume\""}, {"value", 1.5}});
+		const auto targets = QStringList{"tracks/\"Bass\"/knobs/\"Volume\"",
+			amp["path"].toString() + "/knobs/\"Volume\"", "mixer/\"Hall\"/knobs/\"Volume\"",
+			"mixer/\"Drums\"/sends/\"Hall\""};
+		const auto before = std::vector<double>{80, 100, 1.5, 0.7};
+		auto add = QJsonArray{};
+		for (const auto& target : targets) { add.append(target); }
+
+		const auto steps = Engine::projectJournal()->canUndo();
+		QTemporaryDir dir;
+		ok("save_project", {{"path", dir.filePath("song.mmp")}});
+		QVERIFY(!Engine::getSong()->isModified());
+		auto result = ok("set_controller_targets", {{"controller", "mixer/\"Drums\"/effects/\"Peak Controller\""},
+			{"add", add}});
+		QCOMPARE(result["controller"].toObject()["handle"].toString(), peak.handle);
+		QCOMPARE(result["controller"].toObject()["path"].toString(),
+			QString("mixer/\"Drums\"/effects/\"Peak Controller\""));
+		QCOMPARE(result["linked"].toInt(), 4);
+		QCOMPARE(result["unlinked"].toInt(), 0);
+		QCOMPARE(result["replaced"].toArray().size(), 0);
+		QCOMPARE(result["targets"].toArray().size(), 4);
+		auto paths = QStringList{};
+		for (const auto& target : result["targets"].toArray()) { paths << target.toObject()["path"].toString(); }
+		paths.sort();
+		auto sorted = targets;
+		sorted.sort();
+		// The targets are in the order of their paths
+		QCOMPARE(paths, sorted);
+		QVERIFY(Engine::getSong()->isModified());
+		// No undo step
+		QCOMPARE(Engine::projectJournal()->canUndo(), steps);
+
+		// The knob shows its controller, and the effect shows its targets
+		const auto knob = ok("list_params", {{"target", targets[0]}})["knobs"].toArray()[0].toObject();
+		QVERIFY(knob["controlled"].toBool());
+		const auto controller = knob["controller"].toObject();
+		QCOMPARE(controller["kind"].toString(), QString("peak"));
+		QCOMPARE(controller["name"].toString(), QString("Peak Controller"));
+		QCOMPARE(controller["handle"].toString(), peak.handle);
+		QCOMPARE(controller["path"].toString(), QString("mixer/\"Drums\"/effects/\"Peak Controller\""));
+		const auto entry = ok("list_effects", {{"target", "mixer/\"Drums\""}})["effects"].toArray()[0].toObject();
+		QCOMPARE(entry["targets"].toArray().size(), 4);
+		// A target has the knob data, as a target of an automation clip has
+		const auto last = entry["targets"].toArray()[3].toObject();
+		QCOMPARE(last["path"].toString(), targets[0]);
+		QCOMPARE(last["unit"], knob["unit"]);
+		QCOMPARE(last["name"].toString(), bass->volumeModel()->fullDisplayName());
+		// Other effects have no targets
+		QVERIFY(!ok("list_effects", {{"target", "tracks/\"Bass\""}})["effects"].toArray()[0].toObject()
+			.contains("targets"));
+
+		// A knob that is already linked is no change
+		result = ok("set_controller_targets", {{"controller", peak.handle}, {"add", QJsonArray{targets[0]}}});
+		QCOMPARE(result["linked"].toInt(), 0);
+
+		result = ok("set_controller_targets", {{"controller", peak.handle}, {"remove", add}});
+		QCOMPARE(result["unlinked"].toInt(), 4);
+		QCOMPARE(result["targets"].toArray().size(), 0);
+		for (auto i = 0; i < targets.size(); ++i)
+		{
+			const auto knob = ok("list_params", {{"target", targets[i]}})["knobs"].toArray()[0].toObject();
+			QVERIFY(!knob["controlled"].toBool());
+			QVERIFY(!knob.contains("controller"));
+			QCOMPARE(knob["value"].toDouble(), before[i]);
+		}
+	}
+
+	//! The paths of the knobs that a Peak Controller controls
+	QStringList peakTargets(const QString& peak)
+	{
+		auto paths = QStringList{};
+		const auto entries = ok("list_effects", {{"target", peak.section("/effects/", 0, 0)}})["effects"].toArray();
+		for (const auto& entry : entries)
+		{
+			if (entry.toObject()["handle"].toString() != peak && entry.toObject()["path"].toString() != peak) { continue; }
+			for (const auto& target : entry.toObject()["targets"].toArray())
+			{
+				paths << target.toObject()["path"].toString();
+			}
+		}
+		return paths;
+	}
+
+	void setControllerTargetsErrors()
+	{
+		if (!hasEffects()) { QSKIP("The effects cannot load in this test executable"); }
+		chainTargets();
+		const auto peak = addPeak("mixer/\"Drums\"");
+		const auto amp = addEffect("tracks/\"Bass\"", "amplifier");
+		const auto other = addPeak("tracks/\"Bass\"");
+		const auto peakPath = QString("mixer/\"Drums\"/effects/\"Peak Controller\"");
+		const auto otherPath = QString("tracks/\"Bass\"/effects/\"Peak Controller\"");
+		const auto volume = QString("tracks/\"Bass\"/knobs/\"Volume\"");
+		const auto panning = QString("tracks/\"Bass\"/knobs/\"Panning\"");
+		const auto reason = [](const ControlError& error) { return error.data["reason"].toString(); };
+
+		auto error = fail("set_controller_targets", {{"controller", amp["path"]}, {"add", QJsonArray{volume}}});
+		QCOMPARE(error.code, int(ControlError::InvalidParams));
+		QCOMPARE(reason(error), QString("not_a_controller"));
+		error = fail("set_controller_targets", {{"controller", "tracks/\"Bass\""}, {"add", QJsonArray{volume}}});
+		QCOMPARE(reason(error), QString("wrong_object"));
+		QCOMPARE(reason(fail("set_controller_targets", {{"controller", peakPath}})), QString("no_params"));
+		error = fail("set_controller_targets", {{"controller", peakPath}, {"add", QJsonArray{volume}}, {"replace", 1}});
+		QCOMPARE(reason(error), QString("bad_value"));
+
+		error = fail("set_controller_targets", {{"controller", peakPath}, {"remove", QJsonArray{volume}}});
+		QCOMPARE(reason(error), QString("target_not_found"));
+		QCOMPARE(error.data["index"].toInt(), 0);
+		ok("set_controller_targets", {{"controller", peakPath}, {"add", QJsonArray{volume}}});
+		error = fail("set_controller_targets", {{"controller", peakPath}, {"add", QJsonArray{volume}},
+			{"remove", QJsonArray{volume}}});
+		QCOMPARE(reason(error), QString("conflicting_params"));
+		QCOMPARE(error.data["param"].toString(), QString("add"));
+
+		// Switches, choice lists and "Mixer channel"
+		for (const auto& knob : {QString("tracks/\"Bass\"/knobs/\"Mute\""), QString("mixer/\"Drums\"/knobs/\"Mute\""),
+			QString("tracks/\"Bass\"/knobs/\"Mixer channel\""), amp["path"].toString() + "/knobs/\"Effect enabled\""})
+		{
+			error = fail("set_controller_targets", {{"controller", peakPath}, {"add", QJsonArray{panning, knob}}});
+			QVERIFY2(reason(error) == "unsupported_knob", qPrintable(knob));
+			QCOMPARE(error.data["index"].toInt(), 1);
+		}
+
+		// Loops: a knob of the effect itself, and a loop through another Peak Controller
+		error = fail("set_controller_targets", {{"controller", peakPath},
+			{"add", QJsonArray{peakPath + "/knobs/\"Attack\""}}});
+		QCOMPARE(reason(error), QString("controller_loop"));
+		ok("set_controller_targets", {{"controller", peakPath}, {"add", QJsonArray{otherPath + "/knobs/\"Base value\""}}});
+		error = fail("set_controller_targets", {{"controller", otherPath},
+			{"add", QJsonArray{peakPath + "/knobs/\"Modulation amount\""}}});
+		QCOMPARE(reason(error), QString("controller_loop"));
+		// Not a loop: the other effect controls a knob that does not change the first one
+		ok("set_controller_targets", {{"controller", otherPath}, {"add", QJsonArray{amp["path"].toString() + "/knobs/\"Volume\""}}});
+
+		// Another Peak Controller
+		error = fail("set_controller_targets", {{"controller", otherPath}, {"add", QJsonArray{panning, volume}}});
+		QCOMPARE(reason(error), QString("already_controlled"));
+		QCOMPARE(error.data["index"].toInt(), 1);
+		QCOMPARE(error.data["controller"].toObject()["kind"].toString(), QString("peak"));
+		QCOMPARE(error.data["controller"].toObject()["path"].toString(), peakPath);
+
+		// Automation, also with replace
+		addAutomationTrack("Auto");
+		const auto clip = ok("add_automation_clip", {{"track", "tracks/\"Auto\""}, {"start", 0}});
+		ok("set_automation_targets", {{"clip", clip["handle"]}, {"add", QJsonArray{panning}}});
+		error = fail("set_controller_targets", {{"controller", peakPath}, {"add", QJsonArray{panning}}, {"replace", true}});
+		QCOMPARE(reason(error), QString("already_automated"));
+		QCOMPARE(error.data["clips"].toArray()[0].toObject()["handle"].toString(), clip["handle"].toString());
+		// set_automation_targets shows the controller of a knob
+		const auto volumeClip = ok("add_automation_clip", {{"track", "tracks/\"Auto\""}, {"start", 768}});
+		ok("set_automation_targets", {{"clip", volumeClip["handle"]}, {"add", QJsonArray{volume}}});
+		const auto targets = ok("get_automation", {{"clip", volumeClip["handle"]}})["targets"].toArray();
+		auto controlled = 0;
+		for (const auto& target : targets)
+		{
+			if (target.toObject().contains("controller"))
+			{
+				++controlled;
+				QCOMPARE(target.toObject()["controller"].toObject()["path"].toString(), peakPath);
+			}
+		}
+		QCOMPARE(controlled, 1);
+
+		// An error in one entry changes nothing
+		QCOMPARE(peakTargets(peakPath).size(), 2);
+		error = fail("set_controller_targets", {{"controller", peakPath},
+			{"remove", QJsonArray{volume}}, {"add", QJsonArray{"tracks/\"Bass\"/knobs/\"Pitch\"", "tracks/\"Bass\"/knobs/\"Mute\""}}});
+		QCOMPARE(reason(error), QString("unsupported_knob"));
+		QCOMPARE(peakTargets(peakPath).size(), 2);
+		QVERIFY(peakTargets(peakPath).contains(volume));
+	}
+
+	//! A knob with a MIDI or an LFO controller needs replace. The replace takes it over.
+	void setControllerTargetsReplacesMidiAndLfo()
+	{
+		if (!hasEffects()) { QSKIP("The effects cannot load in this test executable"); }
+		chainTargets();
+		auto* bass = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks().front());
+		addPeak("mixer/\"Drums\"");
+		const auto peakPath = QString("mixer/\"Drums\"/effects/\"Peak Controller\"");
+		const auto volume = QString("tracks/\"Bass\"/knobs/\"Volume\"");
+		const auto panning = QString("tracks/\"Bass\"/knobs/\"Panning\"");
+
+		// A MIDI connection owns its controller
+		auto* midi = Controller::create(Controller::ControllerType::Midi, Engine::getSong());
+		bass->volumeModel()->setControllerConnection(new ControllerConnection(midi));
+		auto* lfo = Controller::create(Controller::ControllerType::Lfo, Engine::getSong());
+		Engine::getSong()->addController(lfo);
+		bass->panningModel()->setControllerConnection(new ControllerConnection(lfo));
+
+		// set_param on a controlled knob is an error, for each kind of controller
+		for (const auto& knob : {volume, panning})
+		{
+			const auto error = fail("set_param", {{"knob", knob}, {"value", 10}});
+			QCOMPARE(error.data["reason"].toString(), QString("controlled"));
+		}
+
+		auto error = fail("set_controller_targets", {{"controller", peakPath}, {"add", QJsonArray{volume}}});
+		QCOMPARE(error.data["reason"].toString(), QString("already_controlled"));
+		QCOMPARE(error.data["controller"].toObject()["kind"].toString(), QString("midi"));
+		QVERIFY(!error.data["controller"].toObject().contains("handle"));
+		error = fail("set_controller_targets", {{"controller", peakPath}, {"add", QJsonArray{panning}}});
+		QCOMPARE(error.data["controller"].toObject()["kind"].toString(), QString("lfo"));
+		QCOMPARE(error.data["controller"].toObject()["name"].toString(), lfo->name());
+
+		const auto result = ok("set_controller_targets", {{"controller", peakPath}, {"add", QJsonArray{volume, panning}},
+			{"replace", true}});
+		QCOMPARE(result["linked"].toInt(), 2);
+		const auto replaced = result["replaced"].toArray();
+		QCOMPARE(replaced.size(), 2);
+		QCOMPARE(replaced[0].toObject()["path"].toString(), volume);
+		QCOMPARE(replaced[0].toObject()["controller"].toObject()["kind"].toString(), QString("midi"));
+		QCOMPARE(replaced[1].toObject()["controller"].toObject()["kind"].toString(), QString("lfo"));
+		QCOMPARE(peakTargets(peakPath), (QStringList{panning, volume}));
+		// The LFO controller stays in the song, with no link
+		QVERIFY(std::find(Engine::getSong()->controllers().begin(), Engine::getSong()->controllers().end(), lfo)
+			!= Engine::getSong()->controllers().end());
+		QCOMPARE(lfo->connectionCount(), 0);
+
+		// set_param names the knobs of the Peak Controller
+		error = fail("set_param", {{"knob", volume}, {"value", 10}});
+		QCOMPARE(error.data["reason"].toString(), QString("controlled"));
+		QCOMPARE(error.data["controller"].toObject()["path"].toString(), peakPath);
+		QVERIFY(error.message.contains("Base value"));
+		QVERIFY(error.message.contains("Modulation amount"));
+	}
+
+	//! The path of the Peak Controller that controls a knob, or an empty text
+	QString controllerPath(const QString& knob)
+	{
+		const auto knobs = ok("list_params", {{"target", knob}})["knobs"].toArray();
+		return knobs[0].toObject()["controller"].toObject()["path"].toString();
+	}
+
+	//! Links stay after the undo and the redo of an edit on another effect in the
+	//! chain of the Peak Controller. The undo makes the whole chain again.
+	void peakLinksStayAfterUndoOfAnotherEffect()
+	{
+		if (!hasEffects()) { QSKIP("The effects cannot load in this test executable"); }
+		chainTargets();
+		auto* bass = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks().front());
+		addPeak("mixer/\"Drums\"");
+		const auto peakPath = QString("mixer/\"Drums\"/effects/\"Peak Controller\"");
+		const auto volume = QString("tracks/\"Bass\"/knobs/\"Volume\"");
+		ok("set_controller_targets", {{"controller", peakPath}, {"add", QJsonArray{volume}}});
+		Engine::projectJournal()->clearJournal();
+
+		addEffect("mixer/\"Drums\"", "amplifier");
+		ok("undo");
+		QCOMPARE(effectNames("mixer/\"Drums\""), QStringList{"Peak Controller"});
+		QCOMPARE(controllerPath(volume), peakPath);
+		QCOMPARE(peakTargets(peakPath), QStringList{volume});
+		QCOMPARE(settledValue(bass->volumeModel()), 100.f);
+		ok("redo");
+		QCOMPARE(effectNames("mixer/\"Drums\"").size(), 2);
+		QCOMPARE(controllerPath(volume), peakPath);
+		QCOMPARE(Engine::getSong()->controllers().size(), std::size_t{1});
+	}
+
+	//! remove_effect gives the links that it cut. An undo brings them back, a redo cuts them again.
+	void peakLinksComeBackAfterUndoOfRemoval()
+	{
+		if (!hasEffects()) { QSKIP("The effects cannot load in this test executable"); }
+		chainTargets();
+		auto* bass = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks().front());
+		addPeak("mixer/\"Drums\"");
+		const auto peakPath = QString("mixer/\"Drums\"/effects/\"Peak Controller\"");
+		const auto volume = QString("tracks/\"Bass\"/knobs/\"Volume\"");
+		const auto panning = QString("tracks/\"Bass\"/knobs/\"Panning\"");
+		ok("set_param", {{"knob", volume}, {"value", 70}});
+		ok("set_controller_targets", {{"controller", peakPath}, {"add", QJsonArray{volume, panning}}});
+		Engine::projectJournal()->clearJournal();
+
+		const auto removed = ok("remove_effect", {{"effect", peakPath}});
+		auto paths = QStringList{};
+		for (const auto& target : removed["targets"].toArray()) { paths << target.toObject()["path"].toString(); }
+		QCOMPARE(paths, (QStringList{panning, volume}));
+		QCOMPARE(controllerPath(volume), QString{});
+		QCOMPARE(bass->volumeModel()->value(), 70.f);
+
+		ok("undo");
+		QCOMPARE(controllerPath(volume), peakPath);
+		QCOMPARE(controllerPath(panning), peakPath);
+		ok("redo");
+		QCOMPARE(controllerPath(volume), QString{});
+		QCOMPARE(bass->volumeModel()->value(), 70.f);
+		ok("undo");
+		QCOMPARE(peakTargets(peakPath), (QStringList{panning, volume}));
+	}
+
+	//! The undo of an edit of the target knob from before the link keeps the link
+	void peakLinkStaysAfterUndoOfOlderKnobEdit()
+	{
+		if (!hasEffects()) { QSKIP("The effects cannot load in this test executable"); }
+		chainTargets();
+		auto* bass = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks().front());
+		addPeak("mixer/\"Drums\"");
+		const auto peakPath = QString("mixer/\"Drums\"/effects/\"Peak Controller\"");
+		const auto volume = QString("tracks/\"Bass\"/knobs/\"Volume\"");
+		const auto attack = QString("tracks/\"Bass\"/knobs/\"TripleOscillator\"/\"Osc 1 volume\"");
+		Engine::projectJournal()->clearJournal();
+		ok("set_param", {{"knob", volume}, {"value", 70}});
+		ok("rename_track", {{"track", "tracks/\"Bass\""}, {"name", "Bass 2"}});
+		const auto renamed = QString("tracks/\"Bass 2\"/knobs/\"Volume\"");
+		const auto osc = QString("tracks/\"Bass 2\"/knobs/\"TripleOscillator\"/\"Osc 1 volume\"");
+		ok("set_controller_targets", {{"controller", peakPath}, {"add", QJsonArray{renamed, osc}}});
+
+		// The undo of the rename loads the whole track again, also its instrument
+		ok("undo");
+		QCOMPARE(controllerPath(volume), peakPath);
+		if (hasTripleOscillator(bass)) { QCOMPARE(controllerPath(attack), peakPath); }
+		ok("undo");
+		QCOMPARE(controllerPath(volume), peakPath);
+		// The knob has its old value again, and gets it after an unlink
+		ok("set_controller_targets", {{"controller", peakPath}, {"remove", QJsonArray{volume}}});
+		QCOMPARE(bass->volumeModel()->value(), 100.f);
+		ok("set_controller_targets", {{"controller", peakPath}, {"add", QJsonArray{volume}}});
+		ok("redo");
+		ok("redo");
+		QCOMPARE(controllerPath(renamed), peakPath);
+		QCOMPARE(peakTargets(peakPath).size(), hasTripleOscillator(bass) ? 2 : 1);
+	}
+
+	//! LMMS saves a link as a place in the list of controllers. An undo that makes
+	//! a Peak Controller again puts it at the end of the list. An older step of
+	//! another track must not link its knobs to the wrong controller.
+	void peakLinksStayWithTwoControllers()
+	{
+		if (!hasEffects()) { QSKIP("The effects cannot load in this test executable"); }
+		chainTargets();
+		Engine::mixer()->createChannel();
+		Engine::mixer()->mixerChannel(2)->m_name = "Hall";
+		addPeak("mixer/\"Drums\"");
+		addPeak("mixer/\"Hall\"");
+		const auto drumsPeak = QString("mixer/\"Drums\"/effects/\"Peak Controller\"");
+		const auto hallPeak = QString("mixer/\"Hall\"/effects/\"Peak Controller\"");
+		ok("set_controller_targets", {{"controller", hallPeak}, {"add", QJsonArray{"tracks/\"Bass\"/knobs/\"Volume\""}}});
+		ok("set_controller_targets", {{"controller", drumsPeak}, {"add", QJsonArray{"tracks/\"Bass\"/knobs/\"Panning\""}}});
+		Engine::projectJournal()->clearJournal();
+
+		// A step of the track with the links, then a step that makes the first Peak Controller again
+		ok("rename_track", {{"track", "tracks/\"Bass\""}, {"name", "Sub"}});
+		addEffect("mixer/\"Drums\"", "amplifier");
+		ok("undo");
+		ok("undo");
+		QCOMPARE(controllerPath("tracks/\"Bass\"/knobs/\"Volume\""), hallPeak);
+		QCOMPARE(controllerPath("tracks/\"Bass\"/knobs/\"Panning\""), drumsPeak);
+		ok("redo");
+		ok("redo");
+		QCOMPARE(controllerPath("tracks/\"Sub\"/knobs/\"Volume\""), hallPeak);
+		QCOMPARE(controllerPath("tracks/\"Sub\"/knobs/\"Panning\""), drumsPeak);
+		// No knob holds a link to the dummy controller
+		for (const auto& knob : allKnobs("tracks/\"Sub\""))
+		{
+			const auto entry = knob.toObject();
+			QVERIFY2(!entry["controlled"].toBool() || entry["controller"].toObject()["kind"] == "peak",
+				qPrintable(entry["path"].toString()));
+		}
+	}
+
+	//! A Peak Controller and its target in the same chain. The undo makes both again.
+	void peakLinkStaysInItsOwnChain()
+	{
+		if (!hasEffects()) { QSKIP("The effects cannot load in this test executable"); }
+		chainTargets();
+		addPeak("tracks/\"Bass\"");
+		const auto amp = addEffect("tracks/\"Bass\"", "amplifier");
+		const auto peakPath = QString("tracks/\"Bass\"/effects/\"Peak Controller\"");
+		const auto ampVolume = amp["path"].toString() + "/knobs/\"Volume\"";
+		ok("set_controller_targets", {{"controller", peakPath}, {"add", QJsonArray{ampVolume}}});
+		Engine::projectJournal()->clearJournal();
+
+		addEffect("tracks/\"Bass\"", "amplifier");
+		ok("undo");
+		QCOMPARE(controllerPath(ampVolume), peakPath);
+		ok("redo");
+		QCOMPARE(controllerPath("tracks/\"Bass\"/effects/1/knobs/\"Volume\""), peakPath);
+		QCOMPARE(controllerPath("tracks/\"Bass\"/effects/2/knobs/\"Volume\""), QString{});
+	}
+
+	//! The link and all values stay after a save and a load
+	void peakLinkStaysAfterSaveAndLoad()
+	{
+		if (!hasEffects()) { QSKIP("The effects cannot load in this test executable"); }
+		newProjectWithNoFile();
+		chainTargets();
+		Engine::mixer()->createChannel();
+		Engine::mixer()->mixerChannel(2)->m_name = "Hall";
+		addPeak("mixer/\"Drums\"");
+		addPeak("mixer/\"Hall\"");
+		const auto drumsPeak = QString("mixer/\"Drums\"/effects/\"Peak Controller\"");
+		const auto hallPeak = QString("mixer/\"Hall\"/effects/\"Peak Controller\"");
+		ok("set_param", {{"knob", hallPeak + "/knobs/\"Base value\""}, {"value", 0.25}});
+		ok("set_param", {{"knob", hallPeak + "/knobs/\"Modulation amount\""}, {"value", -0.5}});
+		ok("set_param", {{"knob", "tracks/\"Bass\"/knobs/\"Volume\""}, {"value", 70}});
+		ok("set_controller_targets", {{"controller", hallPeak}, {"add", QJsonArray{"tracks/\"Bass\"/knobs/\"Volume\""}}});
+		ok("set_controller_targets", {{"controller", drumsPeak}, {"add", QJsonArray{"mixer/\"Hall\"/knobs/\"Volume\""}}});
+		QTemporaryDir dir;
+		const auto file = dir.filePath("duck.mmp");
+		ok("save_project", {{"path", file}});
+
+		Engine::getSong()->createNewProject();
+		Engine::getSong()->loadProject(file);
+		QCOMPARE(controllerPath("tracks/\"Bass\"/knobs/\"Volume\""), hallPeak);
+		QCOMPARE(controllerPath("mixer/\"Hall\"/knobs/\"Volume\""), drumsPeak);
+		const auto base = ok("list_params", {{"target", hallPeak + "/knobs/\"Base value\""}})["knobs"].toArray();
+		QCOMPARE(base[0].toObject()["value"].toDouble(), 0.25);
+		auto* bass = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks().front());
+		// The own value of the knob, and the value from the controller
+		ok("set_controller_targets", {{"controller", hallPeak}, {"remove", QJsonArray{"tracks/\"Bass\"/knobs/\"Volume\""}}});
+		QCOMPARE(bass->volumeModel()->value(), 70.f);
+		ok("set_controller_targets", {{"controller", hallPeak}, {"add", QJsonArray{"tracks/\"Bass\"/knobs/\"Volume\""}}});
+		QCOMPARE(settledValue(bass->volumeModel()), 50.f);
+	}
+
+	//! A cloned track with a Peak Controller gets its own effectId
+	void clonedPeakGetsItsOwnId()
+	{
+		if (!hasEffects()) { QSKIP("The effects cannot load in this test executable"); }
+		chainTargets();
+		const auto peak = addPeak("tracks/\"Bass\"");
+		auto* clone = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks().front()->clone());
+		auto* copy = clone->audioBusHandle()->effects()->effects().front();
+		QCOMPARE(QString(copy->descriptor()->name), QString("peakcontrollereffect"));
+		QVERIFY(static_cast<PeakControllerEffect*>(copy)->m_effectId
+			!= static_cast<PeakControllerEffect*>(peak.effect)->m_effectId);
+	}
+
+	//! remove_send and remove_mixer_channel delete the knobs. The links go with
+	//! them, and a later undo does not bring them back.
+	void peakLinkGoesWithRemovedSendAndChannel()
+	{
+		if (!hasEffects()) { QSKIP("The effects cannot load in this test executable"); }
+		chainTargets();
+		Engine::mixer()->createChannel();
+		Engine::mixer()->mixerChannel(2)->m_name = "Hall";
+		ok("add_send", {{"from", "mixer/\"Drums\""}, {"to", "mixer/\"Hall\""}, {"amount", 0.7}});
+		addPeak("tracks/\"Bass\"");
+		const auto peakPath = QString("tracks/\"Bass\"/effects/\"Peak Controller\"");
+		ok("set_controller_targets", {{"controller", peakPath},
+			{"add", QJsonArray{"mixer/\"Drums\"/sends/\"Hall\"", "mixer/\"Hall\"/knobs/\"Volume\""}}});
+		QCOMPARE(peakTargets(peakPath).size(), 2);
+
+		ok("remove_send", {{"from", "mixer/\"Drums\""}, {"to", "mixer/\"Hall\""}});
+		QCOMPARE(peakTargets(peakPath), QStringList{"mixer/\"Hall\"/knobs/\"Volume\""});
+		ok("remove_mixer_channel", {{"channel", "mixer/\"Hall\""}});
+		QCOMPARE(peakTargets(peakPath), QStringList{});
+
+		addEffect("tracks/\"Bass\"", "amplifier");
+		ok("undo");
+		ok("redo");
+		QCOMPARE(peakTargets(peakPath), QStringList{});
+	}
+
+	void methodsListAllFortyFourMethods()
 	{
 		const auto methods = ControlApi::methods();
-		QCOMPARE(methods.size(), 43);
+		QCOMPARE(methods.size(), 44);
 		for (const auto* name : {"set_tempo", "transport", "set_loop", "undo", "redo", "save_project", "load_file",
 			"find_files", "add_pattern_track", "add_pattern_clip", "list_patterns", "set_steps",
 			"add_automation_track", "add_automation_clip", "get_automation", "set_automation",
 			"set_automation_targets", "find_effects", "list_effects", "add_effect", "remove_effect", "move_effect",
 			"list_mixer_channels", "add_mixer_channel", "rename_mixer_channel", "move_mixer_channel",
-			"remove_mixer_channel", "add_send", "remove_send"})
+			"remove_mixer_channel", "add_send", "remove_send", "set_controller_targets"})
 		{
 			QVERIFY2(methods.contains(name), name);
 		}
