@@ -382,6 +382,28 @@ private slots:
 		QCOMPARE(m_midi->outputsOf(port), QStringList{OutB});
 	}
 
+	//! Some devices, such as the first APC Key 25, ignore note-off messages.
+	//! A note-on with velocity 0 has the same meaning, and all devices obey it.
+	void noteOffGoesOutAsNoteOnWithVelocityZero()
+	{
+		auto* port = addTrack("Pad")->midiPort();
+		port->subscribeWritablePort(OutA, true);
+		port->setFixedOutputVelocity(3);
+		port->setFixedOutputNote(5);
+
+		port->processOutEvent(noteOn(36), TimePos{});
+		port->processOutEvent(noteOff(36), TimePos{});
+
+		const auto sent = m_midi->sent();
+		QCOMPARE(sent.size(), std::size_t{2});
+		QCOMPARE(sent[0].event.type(), MidiNoteOn);
+		QCOMPARE(sent[0].event.velocity(), 3);
+		QCOMPARE(sent[1].device, OutA);
+		QCOMPARE(sent[1].event.type(), MidiNoteOn);
+		QCOMPARE(sent[1].event.key(), 5);
+		QCOMPARE(sent[1].event.velocity(), 0);
+	}
+
 	void commaInADeviceNameSurvivesSaveAndLoad()
 	{
 		const auto comma = QString("Acme, Inc:In");

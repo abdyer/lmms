@@ -217,6 +217,14 @@ void MidiPort::processOutEvent( const MidiEvent& event, const TimePos& time )
 			outEvent.setKey( fixedOutputNote() );
 		}
 
+		// Send a note-off as a note-on with velocity 0. MIDI gives both the same meaning, but some
+		// devices ignore a note-off. For example, a pad light of the first APC Key 25 stays on.
+		if (outEvent.type() == MidiNoteOff)
+		{
+			outEvent.setType(MidiNoteOn);
+			outEvent.setVelocity(0);
+		}
+
 		m_midiClient->processOutEvent( outEvent, time, this );
 	}
 }
