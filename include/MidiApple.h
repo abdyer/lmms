@@ -119,6 +119,9 @@ public:
 
 
 private:// slots:
+	//! Stops the callbacks, then takes the audio guard. Do not call it while you hold
+	//! the audio guard: the callback can wait for the guard, and the stop then waits for
+	//! the callback.
 	void updateDeviceList();
 
 

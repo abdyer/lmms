@@ -98,8 +98,8 @@ void MidiPortMenu::updateMenu()
 	{
 		names << a->text();
 	}
-	// A click in the menu comes here too, and other receivers of triggered() then
-	// still use the item. So keep the items if the devices are the same.
+	// A click in the menu also calls this function. After that, other receivers of
+	// triggered() use the item. Thus do not delete the items if the devices are the same.
 	if (names != map.keys())
 	{
 		clear();

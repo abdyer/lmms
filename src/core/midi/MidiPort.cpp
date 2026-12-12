@@ -136,7 +136,7 @@ MidiPort::MidiPort( const QString& name,
 
 MidiPort::~MidiPort()
 {
-	// the event processor owns this port, so it is also being destroyed
+	// The event processor owns this port. Thus the destructor of the processor runs now too.
 	m_isBeingDestroyed = true;
 
 	// unsubscribe ports
