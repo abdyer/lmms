@@ -4991,6 +4991,139 @@ private slots:
 		QVERIFY(error.message.contains("Modulation amount"));
 	}
 
+	//! Acts as if a MIDI device sent a control change. The channel starts at 1.
+	void sendCc(const QString& device, int channel, int cc, int value)
+	{
+		m_midi->receive(device, MidiEvent(MidiControlChange, static_cast<int8_t>(channel - 1),
+			static_cast<int16_t>(cc), static_cast<int16_t>(value)));
+	}
+
+	static QString reason(const ControlError& error) { return error.data["reason"].toString(); }
+
+	//! The "controller" object that list_params gives for a knob, or an empty object
+	QJsonObject knobController(const QString& knob)
+	{
+		const auto knobs = ok("list_params", {{"target", knob}})["knobs"].toArray();
+		return knobs[0].toObject()["controller"].toObject();
+	}
+
+	void setMidiControllerLinksAKnob()
+	{
+		useFakeMidi();
+		const auto track = addMidiTrack("Bass");
+		auto* bass = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks().front());
+		const auto volume = track + "/knobs/\"Volume\"";
+		const auto apc = QString("APC Key 25:APC Key 25");
+		ok("set_param", {{"knob", volume}, {"value", 50}});
+
+		const auto result = ok("set_midi_controller", {{"knob", volume}, {"cc", 48}, {"channel", 1},
+			{"device", apc}});
+		QCOMPARE(result["knob"].toObject()["path"].toString(), QString("tracks/\"Bass\"/knobs/\"Volume\""));
+		const auto controller = result["controller"].toObject();
+		QCOMPARE(controller["kind"].toString(), QString("midi"));
+		QCOMPARE(controller["name"].toString(), QString("MIDI ch1 ctrl48"));
+		QCOMPARE(controller["cc"].toInt(), 48);
+		QCOMPARE(controller["channel"].toInt(), 1);
+		QCOMPARE(strings(controller["inputs"]), QStringList{apc});
+		QVERIFY(result["replaced"].isNull());
+		QCOMPARE(knobController(volume), controller);
+
+		// The knob keeps its value until the hardware knob moves
+		QCOMPARE(settledValue(bass->volumeModel()), 50.f);
+		sendCc(apc, 1, 48, 127);
+		QCOMPARE(settledValue(bass->volumeModel()), bass->volumeModel()->maxValue());
+		// Another CC, another channel and another device do nothing
+		sendCc(apc, 1, 49, 0);
+		sendCc(apc, 2, 48, 0);
+		sendCc("IAC Driver:Bus 1", 1, 48, 0);
+		QCOMPARE(settledValue(bass->volumeModel()), bass->volumeModel()->maxValue());
+		sendCc(apc, 1, 48, 0);
+		QCOMPARE(settledValue(bass->volumeModel()), bass->volumeModel()->minValue());
+
+		QCOMPARE(reason(fail("set_param", {{"knob", volume}, {"value", 10}})), QString("controlled"));
+
+		// The link is in the saved file, so LMMS makes it again on load
+		const auto file = QDir(QDir::tempPath()).filePath("lmms-set-midi-controller-test.mmp");
+		ok("save_project", {{"path", file}, {"overwrite", true}});
+		QFile in(file);
+		QVERIFY(in.open(QIODevice::ReadOnly));
+		const auto text = QString::fromUtf8(in.readAll());
+		in.close();
+		QFile::remove(file);
+		QVERIFY(text.contains("inputcontroller=\"48\""));
+		QVERIFY(text.contains("inports=\"APC Key 25:APC Key 25\""));
+	}
+
+	void setMidiControllerWithNoDeviceListensToAllInputs()
+	{
+		useFakeMidi();
+		const auto track = addMidiTrack("Bass");
+		auto* bass = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks().front());
+		const auto panning = track + "/knobs/\"Panning\"";
+
+		const auto controller = ok("set_midi_controller", {{"knob", panning}, {"cc", 20}})["controller"].toObject();
+		// Channel 0 is all channels
+		QCOMPARE(controller["channel"].toInt(), 0);
+		QCOMPARE(strings(controller["inputs"]).size(), 3);
+		sendCc("Synth, Port 1", 9, 20, 127);
+		QCOMPARE(settledValue(bass->panningModel()), bass->panningModel()->maxValue());
+	}
+
+	void setMidiControllerReplacesAndRemoves()
+	{
+		useFakeMidi();
+		const auto track = addMidiTrack("Bass");
+		auto* bass = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks().front());
+		const auto volume = track + "/knobs/\"Volume\"";
+		const auto apc = QString("APC Key 25:APC Key 25");
+		ok("set_midi_controller", {{"knob", volume}, {"cc", 48}, {"channel", 1}, {"device", apc}});
+
+		// A knob with a controller needs replace, also for a new MIDI link
+		auto error = fail("set_midi_controller", {{"knob", volume}, {"cc", 49}, {"channel", 1}, {"device", apc}});
+		QCOMPARE(error.data["reason"].toString(), QString("already_controlled"));
+		QCOMPARE(error.data["controller"].toObject()["cc"].toInt(), 48);
+		QCOMPARE(knobController(volume)["cc"].toInt(), 48);
+
+		const auto result = ok("set_midi_controller", {{"knob", volume}, {"cc", 49}, {"channel", 1},
+			{"device", apc}, {"replace", true}});
+		QCOMPARE(result["replaced"].toObject()["cc"].toInt(), 48);
+		QCOMPARE(result["controller"].toObject()["cc"].toInt(), 49);
+		sendCc(apc, 1, 48, 127);
+		QVERIFY(settledValue(bass->volumeModel()) < bass->volumeModel()->maxValue());
+		sendCc(apc, 1, 49, 127);
+		QCOMPARE(settledValue(bass->volumeModel()), bass->volumeModel()->maxValue());
+
+		// A null cc removes the link
+		const auto removed = ok("set_midi_controller", {{"knob", volume}, {"cc", QJsonValue::Null}});
+		QVERIFY(removed["controller"].isNull());
+		QCOMPARE(removed["replaced"].toObject()["cc"].toInt(), 49);
+		QVERIFY(knobController(volume).isEmpty());
+		ok("set_param", {{"knob", volume}, {"value", 30}});
+		QCOMPARE(reason(fail("set_midi_controller", {{"knob", volume}, {"cc", QJsonValue::Null}})),
+			QString("not_midi_controlled"));
+	}
+
+	void setMidiControllerErrors()
+	{
+		useFakeMidi();
+		const auto track = addMidiTrack("Bass");
+		const auto volume = track + "/knobs/\"Volume\"";
+		const auto check = [&](const QJsonObject& params, const QString& expected) {
+			QCOMPARE(reason(fail("set_midi_controller", params)), expected);
+			QVERIFY(knobController(volume).isEmpty());
+		};
+		check({{"knob", volume}, {"cc", 128}}, "out_of_range");
+		check({{"knob", volume}, {"cc", -1}}, "out_of_range");
+		check({{"knob", volume}, {"cc", 1.5}}, "not_whole");
+		check({{"knob", volume}, {"cc", "48"}}, "bad_value");
+		check({{"knob", volume}, {"cc", 48}, {"channel", 17}}, "out_of_range");
+		check({{"knob", volume}, {"cc", 48}, {"device", "No such device"}}, "unknown_midi_device");
+		check({{"knob", volume}, {"cc", 48}, {"replace", 1}}, "bad_value");
+		check({{"knob", volume}, {"cc", QJsonValue::Null}, {"channel", 1}}, "conflicting_params");
+		check({{"knob", track + "/knobs/\"Mixer channel\""}, {"cc", 48}}, "unsupported_knob");
+		QVERIFY(fail("set_midi_controller", {{"knob", volume}}).message.contains("'cc'"));
+	}
+
 	//! The path of the Peak Controller that controls a knob, or an empty text
 	QString controllerPath(const QString& knob)
 	{
@@ -5646,17 +5779,17 @@ private slots:
 		QCOMPARE(error.data, (QJsonObject{{"reason", "wrong_track_type"}, {"param", "track"}, {"type", "pattern"}}));
 	}
 
-	void methodsListAllFortySixMethods()
+	void methodsListAllFortySevenMethods()
 	{
 		const auto methods = ControlApi::methods();
-		QCOMPARE(methods.size(), 46);
+		QCOMPARE(methods.size(), 47);
 		for (const auto* name : {"set_tempo", "transport", "set_loop", "undo", "redo", "save_project", "load_file",
 			"find_files", "add_pattern_track", "add_pattern_clip", "list_patterns", "set_steps",
 			"add_automation_track", "add_automation_clip", "get_automation", "set_automation",
 			"set_automation_targets", "find_effects", "list_effects", "add_effect", "remove_effect", "move_effect",
 			"list_mixer_channels", "add_mixer_channel", "rename_mixer_channel", "move_mixer_channel",
 			"remove_mixer_channel", "add_send", "remove_send", "set_controller_targets", "list_midi_devices",
-			"set_midi_devices"})
+			"set_midi_devices", "set_midi_controller"})
 		{
 			QVERIFY2(methods.contains(name), name);
 		}

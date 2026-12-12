@@ -68,6 +68,13 @@ public:
 	// Used by controllerConnectionDialog to copy
 	void subscribeReadablePorts( const MidiPort::Map & _map );
 
+	//! The port that receives the control changes
+	MidiPort& midiPort() { return m_midiPort; }
+	const MidiPort& midiPort() const { return m_midiPort; }
+
+	//! Sets the value from 0 to 1 that the controller gives until the next control change
+	void setLastValue(float value);
+
 
 public slots:
 	gui::ControllerDialog* createDialog( QWidget * _parent ) override;

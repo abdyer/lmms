@@ -68,6 +68,7 @@
 #include "LadspaControl.h"
 #include "MidiClient.h"
 #include "MidiClip.h"
+#include "MidiController.h"
 #include "MidiPort.h"
 #include "Mixer.h"
 #include "MixerChannelLcdModel.h"
@@ -1422,6 +1423,18 @@ QJsonObject controllerObject(const Addressing& addressing, Controller* controlle
 		out["path"] = owner ? QJsonValue{addressing.path(owner)} : QJsonValue{};
 	}
 	else { out["name"] = controller->name(); }
+	if (const auto* midi = dynamic_cast<const MidiController*>(controller))
+	{
+		const auto& port = midi->midiPort();
+		out["cc"] = port.inputController();
+		out["channel"] = port.inputChannel();
+		auto inputs = QStringList{};
+		for (auto it = port.readablePorts().begin(); it != port.readablePorts().end(); ++it)
+		{
+			if (it.value()) { inputs << it.key(); }
+		}
+		out["inputs"] = QJsonArray::fromStringList(inputs);
+	}
 	return out;
 }
 
@@ -4447,6 +4460,121 @@ QJsonObject setControllerTargets(const QJsonObject& raw, const Context& context)
 	};
 }
 
+void checkDeviceNames(const QStringList& names, const QStringList& devices, const QString& param);
+
+//! Links a knob to a MIDI control change (CC), as "Connect to controller" in the
+//! GUI does, or removes the MIDI link of a knob with a null "cc". The knob keeps
+//! its value until the first control change comes. No undo step, the same as in
+//! the GUI. Known limit: an undo or a redo of an edit that loads the knob from an
+//! older state can remove the link or make an old one again.
+QJsonObject setMidiController(const QJsonObject& raw, const Context& context)
+{
+	const auto params = Params(raw, {"knob", "cc", "channel", "device", "replace"});
+	const auto addressing = Addressing{context.gen};
+	const auto resolver = Resolver{context.gen, addressing};
+	const auto ref = resolveKnob(addressing, resolver, "knob", params.string("knob"));
+	auto* knob = ref.knob;
+	const auto remove = params.value("cc").isNull();
+	const auto cc = remove ? 0 : params.integerInRange("cc", 0, 127);
+	auto replace = false;
+	if (params.has("replace"))
+	{
+		if (!params.value("replace").isBool())
+		{
+			raiseParam("replace", "Param 'replace' must be true or false.", {{"reason", "bad_value"}});
+		}
+		replace = params.value("replace").toBool();
+	}
+
+	if (remove)
+	{
+		for (const auto* name : {"channel", "device", "replace"})
+		{
+			if (params.has(name))
+			{
+				raiseParam(name, QString("Param '%1' is not used when 'cc' is null.").arg(name),
+					{{"reason", "conflicting_params"}});
+			}
+		}
+		auto* connection = knob->controllerConnection();
+		if (!connection || connection->getController()->type() != Controller::ControllerType::Midi)
+		{
+			raiseParam("knob", "This knob has no MIDI link.", {{"reason", "not_midi_controlled"}});
+		}
+		const auto old = controllerObject(addressing, connection->getController());
+		{
+			// The audio thread reads the connection of a knob with no lock
+			const auto guard = Engine::audioEngine()->requestChangesGuard();
+			unlinkController(knob, connection);
+		}
+		Engine::getSong()->setModified();
+		return {{"knob", targetEntry(addressing, knob)}, {"controller", QJsonValue::Null}, {"replaced", old}};
+	}
+
+	const auto channel = params.has("channel") ? params.integerInRange("channel", 0, 16) : 0;
+	auto* client = Engine::audioEngine()->midiClient();
+	auto devices = QStringList{};
+	if (params.has("device"))
+	{
+		if (client->isRaw())
+		{
+			raiseParam("device", QString("The MIDI driver '%1' has no device list. Leave out 'device': the link "
+				"then receives from all MIDI inputs.").arg(Engine::audioEngine()->midiClientName()),
+				{{"reason", "no_device_list"}});
+		}
+		devices << params.string("device");
+		checkDeviceNames(devices, client->readablePorts(), "device");
+	}
+	else if (!client->isRaw()) { devices = client->readablePorts(); }
+
+	if (dynamic_cast<MixerChannelLcdModel*>(knob))
+	{
+		raiseParam("knob", "A MIDI link cannot control \"Mixer channel\".", {{"reason", "unsupported_knob"}});
+	}
+	if (knob->isAutomated())
+	{
+		raiseParam("knob", "An automation clip controls this knob. Remove the knob from the clip with "
+			"set_automation_targets first.", {{"reason", "already_automated"}});
+	}
+	auto* replaced = controllingConnection(knob);
+	auto replacedObject = QJsonValue{QJsonValue::Null};
+	if (replaced)
+	{
+		const auto other = controllerObject(addressing, replaced->getController());
+		if (!replace)
+		{
+			raiseParam("knob", "Another controller controls this knob. Set 'replace' to true to take it over.",
+				{{"reason", "already_controlled"}, {"controller", other}});
+		}
+		replacedObject = other;
+	}
+
+	// Read the value before the old controller goes: the new link starts there
+	const auto start = knob->normValue(knob->value<float>());
+	auto* midi = new MidiController(Engine::getSong());
+	midi->midiPort().setInputChannel(channel);
+	midi->midiPort().setInputController(cc);
+	midi->updateName();
+	midi->setLastValue(std::clamp(start, 0.f, 1.f));
+	{
+		// The audio thread reads the connection of a knob with no lock, and the
+		// render thread reads the port subscriptions
+		const auto guard = Engine::audioEngine()->requestChangesGuard();
+		for (const auto& device : devices) { midi->midiPort().subscribeReadablePort(device, true); }
+		if (replaced) { delete replaced; }
+		if (knob->controllerConnection()) { knob->setControllerConnection(nullptr); }
+		knob->setControllerConnection(new ControllerConnection(midi));
+	}
+	emit knob->dataChanged();
+	Engine::getSong()->setModified();
+
+	return {
+		{"knob", targetEntry(addressing, knob)},
+		{"controller", controllerObject(addressing, midi)},
+		{"replaced", replacedObject},
+	};
+}
+
 QJsonObject setTempo(const QJsonObject& raw, const Context&)
 {
 	const auto params = Params(raw, {"bpm"});
@@ -4640,7 +4768,7 @@ void checkDeviceNames(const QStringList& names, const QStringList& devices, cons
 	for (auto i = 0; i < names.size(); ++i)
 	{
 		if (devices.contains(names[i])) { continue; }
-		const auto direction = param == "inputs" ? "input" : "output";
+		const auto direction = param == "outputs" ? "output" : "input";
 		raiseParam(param, QString("There is no MIDI %1 device named '%2'.").arg(direction, names[i]),
 			{{"reason", "unknown_midi_device"}, {"index", i}, {"name", names[i]},
 				{"valid", QJsonArray::fromStringList(uniqueNames(devices))}});
@@ -5096,6 +5224,7 @@ const std::map<QString, Method>& methodTable()
 		{"set_automation", setAutomation},
 		{"set_automation_targets", setAutomationTargets},
 		{"set_controller_targets", setControllerTargets},
+		{"set_midi_controller", setMidiController},
 		{"set_tempo", setTempo},
 		{"transport", transport},
 		{"set_loop", setLoop},

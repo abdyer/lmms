@@ -98,6 +98,16 @@ void MidiController::processInEvent(const MidiEvent& event, const TimePos& time,
 
 
 
+void MidiController::setLastValue(float value)
+{
+	m_previousValue = value;
+	m_lastValue = value;
+	emit valueChanged();
+}
+
+
+
+
 void MidiController::subscribeReadablePorts( const MidiPort::Map & _map )
 {
 	for( MidiPort::Map::ConstIterator it = _map.constBegin();
