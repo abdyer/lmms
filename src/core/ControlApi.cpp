@@ -1729,8 +1729,10 @@ std::vector<ControllerLink> peakLinks(const std::vector<AutomatableModel*>& knob
 }
 
 //! Makes the links of before again after an undo or a redo, and the links in
-//! the store whose effect and knob are there again. A link from the store is
-//! not made if the knob has automation or another controller now. Removes the
+//! the store whose effect and knob are there again. No link is made on a knob
+//! that has automation now: the link of before goes into the store, so that a
+//! redo can make it again. A link from the store is also not made if the knob
+//! has another controller now. Removes the
 //! Peak Controller links that the undo or redo loaded from an older state: LMMS
 //! saves a link as a place in the list of controllers, which can be wrong now.
 void restoreLinks(const std::vector<ControllerLink>& before, ControllerLinkStore* store)
@@ -1750,9 +1752,18 @@ void restoreLinks(const std::vector<ControllerLink>& before, ControllerLinkStore
 	const auto relink = [&](const ControllerLink& link, bool fromStore) {
 		auto* effect = livePeak(link.effectId);
 		auto* knob = findByKey(link.knob, knobs, !fromStore);
+		const auto keep = [&] {
+			if (std::find(kept.begin(), kept.end(), link) == kept.end()) { kept.push_back(link); }
+		};
 		if (!effect || !knob)
 		{
-			if (std::find(kept.begin(), kept.end(), link) == kept.end()) { kept.push_back(link); }
+			keep();
+			return;
+		}
+		// A knob cannot have automation and a Peak Controller. The loop at the end cuts the link.
+		if (knob->isAutomated())
+		{
+			if (!fromStore) { keep(); }
 			return;
 		}
 		auto* controller = effect->controller();
@@ -1767,7 +1778,7 @@ void restoreLinks(const std::vector<ControllerLink>& before, ControllerLinkStore
 			const auto type = connection ? connection->getController()->type() : Controller::ControllerType::Dummy;
 			const auto otherController = type == Controller::ControllerType::Midi
 				|| type == Controller::ControllerType::Lfo || linkedBefore.contains(knob);
-			if (knob->isAutomated() || otherController) { return; }
+			if (otherController) { return; }
 		}
 		if (connection)
 		{
@@ -4249,7 +4260,8 @@ QJsonObject setAutomationTargets(const QJsonObject& raw, const Context& context)
 //! True if a link from a Peak Controller effect to a knob makes a loop: the
 //! knob is one of the effect, or the effect of the knob controls the source
 //! through other Peak Controllers. Controller::hasModel does not see this, because
-//! the knobs belong to the effect and not to its controller.
+//! the knobs belong to the effect and not to its controller. A knob that is
+//! linked to a controlled knob counts as controlled, as in set_param.
 bool makesLoop(PeakControllerEffect* source, const AutomatableModel* knob, const std::vector<AutomatableModel*>& knobs)
 {
 	auto todo = std::vector<PeakControllerEffect*>{peakHolding(knob)};
@@ -4263,7 +4275,7 @@ bool makesLoop(PeakControllerEffect* source, const AutomatableModel* knob, const
 		seen.insert(effect);
 		for (auto* other : knobs)
 		{
-			auto* connection = other->controllerConnection();
+			auto* connection = controllingConnection(other);
 			if (connection && connection->getController() == effect->controller()) { todo.push_back(peakHolding(other)); }
 		}
 	}
@@ -4294,10 +4306,6 @@ QJsonObject setControllerTargets(const QJsonObject& raw, const Context& context)
 		raiseParam("controller", "This effect is not a Peak Controller. Only a Peak Controller effect can control knobs.",
 			{{"reason", "not_a_controller"}});
 	}
-	if (!params.has("add") && !params.has("remove"))
-	{
-		raise(ControlError::InvalidParams, "Give at least one of 'add' and 'remove'.", {{"reason", "no_params"}});
-	}
 	auto replace = false;
 	if (params.has("replace"))
 	{
@@ -4310,6 +4318,11 @@ QJsonObject setControllerTargets(const QJsonObject& raw, const Context& context)
 	auto* controller = peak->controller();
 	const auto removes = knobList(addressing, resolver, params, "remove");
 	const auto adds = knobList(addressing, resolver, params, "add");
+	// Empty lists are the same as no lists
+	if (adds.empty() && removes.empty())
+	{
+		raise(ControlError::InvalidParams, "Give at least one knob in 'add' or 'remove'.", {{"reason", "no_params"}});
+	}
 	const auto contains = [](const std::vector<AutomatableModel*>& list, const AutomatableModel* knob) {
 		return std::find(list.begin(), list.end(), knob) != list.end();
 	};
@@ -4522,8 +4535,6 @@ QJsonObject undo(const QJsonObject& raw, const Context& context)
 	{
 		raise(ControlError::NotAllowed, "There is nothing to undo.", {{"reason", "nothing_to_undo"}});
 	}
-	// EffectChain::loadSettings changes the list of effects with no guard
-	const auto guard = Engine::audioEngine()->requestChangesGuard();
 	const auto solo = muteAndSolo();
 	const auto links = peakLinks(allKnobs());
 	journal->undo();
@@ -4541,7 +4552,6 @@ QJsonObject redo(const QJsonObject& raw, const Context& context)
 	{
 		raise(ControlError::NotAllowed, "There is nothing to redo.", {{"reason", "nothing_to_redo"}});
 	}
-	const auto guard = Engine::audioEngine()->requestChangesGuard();
 	const auto solo = muteAndSolo();
 	const auto links = peakLinks(allKnobs());
 	journal->redo();

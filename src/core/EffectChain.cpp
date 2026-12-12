@@ -84,8 +84,6 @@ void EffectChain::loadSettings( const QDomElement & _this )
 {
 	clear();
 
-	// TODO This method should probably also lock the audio engine
-
 	m_enabledModel.loadSettings( _this, "enabled" );
 
 	const int plugin_cnt = _this.attribute( "numofeffects" ).toInt();
@@ -113,7 +111,12 @@ void EffectChain::loadSettings( const QDomElement & _this )
 				e = new DummyEffect( parentModel(), effectData );
 			}
 
-			m_effects.push_back( e );
+			// The audio thread reads the list. Only the change of the list holds the
+			// lock, so that the audio does not stop while a plugin loads.
+			{
+				const auto guard = Engine::audioEngine()->requestChangesGuard();
+				m_effects.push_back(e);
+			}
 			++fx_loaded;
 		}
 		node = node.nextSibling();

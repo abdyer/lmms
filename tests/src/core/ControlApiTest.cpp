@@ -3525,6 +3525,20 @@ private slots:
 				QCOMPARE(static_cast<int>(paths.size()), static_cast<int>(knobs.size()));
 				const auto mono = plugin != "delay";
 				QCOMPARE(!findByName(knobs, "Link channels").isEmpty(), mono);
+				// The right copy of a mono effect is a group, and summary mode gives its count
+				auto right = QJsonObject{};
+				for (const auto& group : ok("list_params", {{"target", effect["path"]}})["groups"].toArray())
+				{
+					if (group.toObject()["name"].toString() == "Right channel") { right = group.toObject(); }
+				}
+				QCOMPARE(!right.isEmpty(), mono);
+				if (mono)
+				{
+					QCOMPARE(right["path"].toString(), effect["path"].toString() + "/knobs/\"Right channel\"");
+					const auto below = ok("list_params", {{"target", right["path"]}})["knobs"].toArray();
+					QVERIFY(!below.isEmpty());
+					QCOMPARE(right["count"].toInt(), below.size());
+				}
 				if (mono)
 				{
 					ok("set_param", {{"knob", findByName(knobs, "Link channels")["handle"]}, {"value", false}});
@@ -4611,7 +4625,8 @@ private slots:
 		auto add = QJsonArray{};
 		for (const auto& target : targets) { add.append(target); }
 
-		const auto steps = Engine::projectJournal()->canUndo();
+		// Start from an empty journal, so that a new step shows
+		Engine::projectJournal()->clearJournal();
 		QTemporaryDir dir;
 		ok("save_project", {{"path", dir.filePath("song.mmp")}});
 		QVERIFY(!Engine::getSong()->isModified());
@@ -4633,7 +4648,7 @@ private slots:
 		QCOMPARE(paths, sorted);
 		QVERIFY(Engine::getSong()->isModified());
 		// No undo step
-		QCOMPARE(Engine::projectJournal()->canUndo(), steps);
+		QVERIFY(!Engine::projectJournal()->canUndo());
 
 		// The knob shows its controller, and the effect shows its targets
 		const auto knob = ok("list_params", {{"target", targets[0]}})["knobs"].toArray()[0].toObject();
@@ -4705,6 +4720,10 @@ private slots:
 		error = fail("set_controller_targets", {{"controller", "tracks/\"Bass\""}, {"add", QJsonArray{volume}}});
 		QCOMPARE(reason(error), QString("wrong_object"));
 		QCOMPARE(reason(fail("set_controller_targets", {{"controller", peakPath}})), QString("no_params"));
+		QCOMPARE(reason(fail("set_controller_targets", {{"controller", peakPath}, {"add", QJsonArray{}}})),
+			QString("no_params"));
+		QCOMPARE(reason(fail("set_controller_targets", {{"controller", peakPath}, {"add", QJsonArray{}},
+			{"remove", QJsonArray{}}})), QString("no_params"));
 		error = fail("set_controller_targets", {{"controller", peakPath}, {"add", QJsonArray{volume}}, {"replace", 1}});
 		QCOMPARE(reason(error), QString("bad_value"));
 
@@ -4735,6 +4754,25 @@ private slots:
 			{"add", QJsonArray{peakPath + "/knobs/\"Modulation amount\""}}});
 		QCOMPARE(reason(error), QString("controller_loop"));
 		// Not a loop: the other effect controls a knob that does not change the first one
+		ok("set_controller_targets", {{"controller", otherPath}, {"add", QJsonArray{amp["path"].toString() + "/knobs/\"Volume\""}}});
+		ok("set_controller_targets", {{"controller", otherPath},
+			{"remove", QJsonArray{amp["path"].toString() + "/knobs/\"Volume\""}}});
+		ok("set_controller_targets", {{"controller", peakPath}, {"remove", QJsonArray{otherPath + "/knobs/\"Base value\""}}});
+
+		// A loop through a linked copy: the first effect controls a knob that is
+		// linked to a knob of the other effect
+		auto* ampVolume = effectKnob(dynamic_cast<Effect*>(Engine::projectJournal()->journallingObject(
+			amp["handle"].toString().section(':', 2).toUInt())), "Volume");
+		auto* otherBase = effectKnob(other.effect, "Base value");
+		QVERIFY(ampVolume && otherBase);
+		otherBase->linkToModel(ampVolume);
+		ok("set_controller_targets", {{"controller", peakPath}, {"add", QJsonArray{amp["path"].toString() + "/knobs/\"Volume\""}}});
+		error = fail("set_controller_targets", {{"controller", otherPath},
+			{"add", QJsonArray{peakPath + "/knobs/\"Modulation amount\""}}});
+		QCOMPARE(reason(error), QString("controller_loop"));
+		otherBase->unlink();
+		ok("set_controller_targets", {{"controller", peakPath}, {"remove", QJsonArray{amp["path"].toString() + "/knobs/\"Volume\""}}});
+		ok("set_controller_targets", {{"controller", peakPath}, {"add", QJsonArray{otherPath + "/knobs/\"Base value\""}}});
 		ok("set_controller_targets", {{"controller", otherPath}, {"add", QJsonArray{amp["path"].toString() + "/knobs/\"Volume\""}}});
 
 		// Another Peak Controller
@@ -4773,6 +4811,33 @@ private slots:
 		QCOMPARE(reason(error), QString("unsupported_knob"));
 		QCOMPARE(peakTargets(peakPath).size(), 2);
 		QVERIFY(peakTargets(peakPath).contains(volume));
+	}
+
+	//! An undo that brings back automation on a linked knob cuts the link, because a
+	//! knob cannot have automation and a Peak Controller. A redo makes the link again.
+	void undoThatBringsBackAutomationCutsLink()
+	{
+		if (!hasEffects()) { QSKIP("The effects cannot load in this test executable"); }
+		chainTargets();
+		auto* bass = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks().front());
+		const auto peak = addPeak("mixer/\"Drums\"");
+		const auto volume = QString("tracks/\"Bass\"/knobs/\"Volume\"");
+		addAutomationTrack("Auto");
+		const auto clip = ok("add_automation_clip", {{"track", "tracks/\"Auto\""}, {"start", 0}});
+		ok("set_automation_targets", {{"clip", clip["handle"]}, {"add", QJsonArray{volume}}});
+		ok("remove_clip", {{"clip", clip["handle"]}});
+		QVERIFY(!bass->volumeModel()->isAutomated());
+		ok("set_controller_targets", {{"controller", peak.handle}, {"add", QJsonArray{volume}}});
+
+		ok("undo");
+		QVERIFY(bass->volumeModel()->isAutomated());
+		QVERIFY(!bass->volumeModel()->controllerConnection());
+		QVERIFY(peakTargets("mixer/\"Drums\"/effects/\"Peak Controller\"").isEmpty());
+
+		ok("redo");
+		QVERIFY(!bass->volumeModel()->isAutomated());
+		QVERIFY(bass->volumeModel()->controllerConnection());
+		QCOMPARE(bass->volumeModel()->controllerConnection()->getController(), peak.controller);
 	}
 
 	//! A knob with a MIDI or an LFO controller needs replace. The replace takes it over.

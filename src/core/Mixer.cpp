@@ -261,17 +261,13 @@ Mixer::~Mixer()
 
 int Mixer::createChannel()
 {
-	// The audio thread reads the channel list, and push_back can move it
-	Engine::audioEngine()->requestChangeInModel();
-
 	const int index = m_mixerChannels.size();
-	// create new channel
-	m_mixerChannels.push_back( new MixerChannel( index, this ) );
-
-	// reset channel state
-	clearChannel( index );
-
-	Engine::audioEngine()->doneChangeInModel();
+	{
+		// The audio thread reads the channel list, and push_back can move it
+		const auto guard = Engine::audioEngine()->requestChangesGuard();
+		m_mixerChannels.push_back(new MixerChannel(index, this));
+		clearChannel(index);
+	}
 
 	// if there is a soloed channel, mute the new track
 	if (m_lastSoloed != -1 && m_mixerChannels[m_lastSoloed]->m_soloModel.value())
