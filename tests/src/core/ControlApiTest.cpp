@@ -982,6 +982,7 @@ private slots:
 	{
 		// One track for each instrument plugin, and one of each other track kind
 		auto skipped = QStringList{};
+		auto loaded = QStringList{};
 		for (const auto& plugin : ok("list_plugins")["plugins"].toArray())
 		{
 			const auto name = plugin.toObject()["name"].toString();
@@ -992,7 +993,7 @@ private slots:
 			if (name.startsWith("carla")) { skipped << name; continue; }
 #endif
 			const auto reply = m_api->call("add_instrument_track", {{"plugin", name}});
-			if (!reply.ok) { skipped << name; }
+			if (reply.ok) { loaded << name; } else { skipped << name; }
 		}
 		if (!skipped.isEmpty()) { qWarning() << "These plugins did not load and are skipped:" << skipped; }
 		Track::create(Track::Type::Sample, Engine::getSong());
@@ -1040,11 +1041,11 @@ private slots:
 		}
 		qInfo() << "Checked" << total << "knob paths";
 		// The switches that had no parent before. Each instrument track has an
-		// arpeggio switch.
-		QVERIFY(switches.contains("Arpeggio enabled"));
+		// arpeggio switch. If no instrument plugin loaded, there is no instrument track.
+		if (!loaded.isEmpty()) { QVERIFY(switches.contains("Arpeggio enabled")); }
 		for (const auto* name : {"Osc 1 wavetable enabled", "Osc 2 wavetable enabled", "Osc 3 wavetable enabled"})
 		{
-			if (!skipped.contains("tripleoscillator")) { QCOMPARE(switches.count(name), 1); }
+			if (loaded.contains("tripleoscillator")) { QCOMPARE(switches.count(name), 1); }
 		}
 	}
 
