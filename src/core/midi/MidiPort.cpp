@@ -26,6 +26,8 @@
 #include <QDomElement>
 
 #include "MidiPort.h"
+#include "AudioEngine.h"
+#include "Engine.h"
 #include "MidiClient.h"
 #include "MidiDummy.h"
 #include "MidiEventProcessor.h"
@@ -289,6 +291,9 @@ void MidiPort::loadSettings( const QDomElement& thisElement )
 	m_fixedOutputNoteModel.loadSettings( thisElement, "fixedoutputnote" );
 	m_outputProgramModel.loadSettings( thisElement, "outputprogram" );
 	m_baseVelocityModel.loadSettings( thisElement, "basevelocity" );
+
+	// An undo also comes here. The render thread reads the output connections.
+	const auto guard = Engine::audioEngine()->requestChangesGuard();
 	loadReadable( thisElement );
 	m_writableModel.loadSettings( thisElement, "writable" );
 
