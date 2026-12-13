@@ -168,9 +168,33 @@ void AutomatableModel::saveSettings( QDomDocument& doc, QDomElement& element, co
 		if(mustQuote)
 			element.setAttribute( "nodename", name );
 		m_controllerConnection->saveSettings( doc, element );
+		// The range of the link goes in attributes, never in a child element: the
+		// load code reads the first child of a link element as a controller.
+		// Old builds ignore the attributes. A link over the full range saves as before.
+		if (m_controllerConnection->hasRange())
+		{
+			element.setAttribute("range_min", m_controllerConnection->rangeMin().value_or(m_minValue));
+			element.setAttribute("range_max", m_controllerConnection->rangeMax().value_or(m_maxValue));
+		}
 
 		controllerElement.appendChild( element );
 	}
+}
+
+
+
+
+void AutomatableModel::loadLinkRange(const QDomElement& link)
+{
+	// A range never makes a load fail: a missing end is the limit, a value
+	// outside the limits is clamped, and equal ends are accepted
+	const auto readEnd = [&](const QString& attribute, float limit) -> std::optional<float> {
+		if (!link.hasAttribute(attribute)) { return std::nullopt; }
+		const float value = std::clamp(LocaleHelper::toFloat(link.attribute(attribute)), m_minValue, m_maxValue);
+		if (value == limit) { return std::nullopt; }
+		return value;
+	};
+	m_controllerConnection->setRange(readEnd("range_min", m_minValue), readEnd("range_max", m_maxValue));
 }
 
 
@@ -220,6 +244,7 @@ void AutomatableModel::loadSettings( const QDomElement& element, const QString& 
 		{
 			setControllerConnection(new ControllerConnection(nullptr));
 			m_controllerConnection->loadSettings( thisConnection.toElement() );
+			loadLinkRange(thisConnection.toElement());
 			//m_controllerConnection->setTargetName( displayName() );
 		}
 	}
@@ -516,26 +541,37 @@ float AutomatableModel::controllerValue( int frameOffset ) const
 {
 	assert(m_controllerConnection != nullptr);
 
-	float v = 0;
-	switch (m_scaleType)
-	{
-		case ScaleType::Linear:
-			v = minValue<float>() + ( range() * controllerConnection()->currentValue( frameOffset ) );
-			break;
-		case ScaleType::Logarithmic:
-			v = logToLinearScale(
-				controllerConnection()->currentValue( frameOffset ));
-			break;
-		default:
-			qFatal("AutomatableModel::controllerValue(int)"
-				"lacks implementation for a scale type");
-			break;
-	}
+	const float v = linkValue(controllerConnection()->currentValue(frameOffset), controllerConnection());
 	if (approximatelyEqual(m_step, 1) && m_hasStrictStepSize)
 	{
 		return std::round(v);
 	}
 	return v;
+}
+
+float AutomatableModel::linkValue(float controllerValue, const ControllerConnection* connection) const
+{
+	switch (m_scaleType)
+	{
+		case ScaleType::Linear:
+		{
+			// With no range, this is minValue + range * controllerValue
+			const float low = connection->rangeMin().value_or(minValue<float>());
+			const float high = connection->rangeMax().value_or(maxValue<float>());
+			return low + (high - low) * controllerValue;
+		}
+		case ScaleType::Logarithmic:
+		{
+			// Move in a straight line between the normalized (log) positions of the ends
+			const float low = connection->rangeMin() ? normValue(*connection->rangeMin()) : 0.f;
+			const float high = connection->rangeMax() ? normValue(*connection->rangeMax()) : 1.f;
+			return logToLinearScale(low + (high - low) * controllerValue);
+		}
+		default:
+			qFatal("AutomatableModel::linkValue()"
+				"lacks implementation for a scale type");
+			return 0;
+	}
 }
 
 ValueBuffer * AutomatableModel::valueBuffer()
@@ -563,24 +599,9 @@ ValueBuffer * AutomatableModel::valueBuffer()
 		{
 			float * values = vb->values();
 			float * nvalues = m_valueBuffer.values();
-			switch( m_scaleType )
+			for( int i = 0; i < m_valueBuffer.length(); i++ )
 			{
-			case ScaleType::Linear:
-				for( int i = 0; i < m_valueBuffer.length(); i++ )
-				{
-					nvalues[i] = minValue<float>() + ( range() * values[i] );
-				}
-				break;
-			case ScaleType::Logarithmic:
-				for( int i = 0; i < m_valueBuffer.length(); i++ )
-				{
-					nvalues[i] = logToLinearScale( values[i] );
-				}
-				break;
-			default:
-				qFatal("AutomatableModel::valueBuffer() "
-					"lacks implementation for a scale type");
-				break;
+				nvalues[i] = linkValue(values[i], m_controllerConnection);
 			}
 			m_lastUpdatedPeriod = s_periodCounter;
 			m_hasSampleExactData = true;

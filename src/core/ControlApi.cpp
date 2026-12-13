@@ -138,6 +138,9 @@ struct ControllerLink
 	//! The journal ID of the LFO controller, or 0 for a link from a Peak Controller effect
 	jo_id_t lfoId = 0;
 	KnobKey knob;
+	//! The range of the link (see ControllerConnection). Not part of the identity of the link.
+	std::optional<float> rangeMin;
+	std::optional<float> rangeMax;
 
 	bool operator==(const ControllerLink& other) const
 	{
@@ -1465,6 +1468,41 @@ ControllerConnection* controllingConnection(AutomatableModel* knob)
 	return nullptr;
 }
 
+//! A value of a knob in its JSON form: a whole number for switches, choice lists
+//! and whole-number knobs
+QJsonValue knobNumber(const AutomatableModel* knob, float value)
+{
+	if (dynamic_cast<const IntModel*>(knob) || dynamic_cast<const BoolModel*>(knob))
+	{
+		return static_cast<int>(std::lround(value));
+	}
+	return cleanFloat(value);
+}
+
+//! The knob values at controller 0 and at controller 1 of a link
+std::pair<float, float> linkEnds(const AutomatableModel* knob, const ControllerConnection* connection)
+{
+	return {connection->rangeMin().value_or(knob->minValue<float>()),
+		connection->rangeMax().value_or(knob->maxValue<float>())};
+}
+
+//! The "link_range" of a controlled knob in list_params. A choice list also gives the option names.
+QJsonObject linkRangeObject(const AutomatableModel* knob, const ControllerConnection* connection)
+{
+	const auto [min, max] = linkEnds(knob, connection);
+	auto range = QJsonObject{{"min", knobNumber(knob, min)}, {"max", knobNumber(knob, max)}};
+	if (const auto* combo = dynamic_cast<const ComboBoxModel*>(knob))
+	{
+		const auto option = [combo](float value) {
+			const auto index = static_cast<int>(std::lround(value));
+			return index >= 0 && index < combo->size() ? QJsonValue{combo->itemText(index)} : QJsonValue{};
+		};
+		range["min_option"] = option(min);
+		range["max_option"] = option(max);
+	}
+	return range;
+}
+
 //! The Peak Controller effect that has a controller, or nullptr
 PeakControllerEffect* peakEffectOf(const Controller* controller)
 {
@@ -1687,7 +1725,11 @@ QJsonObject knobEntry(const Addressing& addressing, const KnobRef& ref)
 	entry["automated"] = knob->isAutomated();
 	auto* connection = controllingConnection(knob);
 	entry["controlled"] = connection != nullptr;
-	if (connection) { entry["controller"] = controllerObject(addressing, connection->getController()); }
+	if (connection)
+	{
+		entry["controller"] = controllerObject(addressing, connection->getController());
+		entry["link_range"] = linkRangeObject(knob, connection);
+	}
 	addKnobData(entry, knob);
 	addSyncFields(entry, knob);
 	return entry;
@@ -1800,6 +1842,16 @@ QJsonObject targetEntry(const Addressing& addressing, AutomatableModel* knob)
 	return entry;
 }
 
+//! A knob that a controller controls, with the range of its link
+QJsonObject linkTargetEntry(const Addressing& addressing, AutomatableModel* knob, const ControllerConnection* connection)
+{
+	auto entry = targetEntry(addressing, knob);
+	const auto [min, max] = linkEnds(knob, connection);
+	entry["min"] = knobNumber(knob, min);
+	entry["max"] = knobNumber(knob, max);
+	return entry;
+}
+
 //! The knobs that a controller controls, in the order of their paths
 QJsonArray controllerTargets(const Addressing& addressing, const Controller* controller)
 {
@@ -1807,7 +1859,10 @@ QJsonArray controllerTargets(const Addressing& addressing, const Controller* con
 	for (auto* knob : allKnobs())
 	{
 		auto* connection = knob->controllerConnection();
-		if (connection && connection->getController() == controller) { entries.push_back(targetEntry(addressing, knob)); }
+		if (connection && connection->getController() == controller)
+		{
+			entries.push_back(linkTargetEntry(addressing, knob, connection));
+		}
 	}
 	std::stable_sort(entries.begin(), entries.end(), [](const QJsonObject& a, const QJsonObject& b) {
 		return a["path"].toString() < b["path"].toString();
@@ -1985,11 +2040,61 @@ std::vector<ControllerLink> controllerLinks(const std::vector<AutomatableModel*>
 		if (const auto key = knobKey(knob))
 		{
 			link.knob = *key;
+			link.rangeMin = connection->rangeMin();
+			link.rangeMax = connection->rangeMax();
 			out.push_back(link);
 		}
 	}
 	return out;
 }
+
+//! The ranges of the MIDI links. An undo or a redo can load a knob again from a
+//! state before a range change, because a range change makes no undo step.
+struct MidiLinkRanges
+{
+	struct Entry
+	{
+		KnobKey knob;
+		int cc = 0;
+		int channel = 0;
+		std::optional<float> min;
+		std::optional<float> max;
+	};
+	std::vector<Entry> entries;
+
+	MidiLinkRanges()
+	{
+		for (auto* knob : allKnobs())
+		{
+			auto* connection = knob->controllerConnection();
+			if (!connection || connection->getController()->type() != Controller::ControllerType::Midi) { continue; }
+			const auto key = knobKey(knob);
+			if (!key) { continue; }
+			auto& port = static_cast<MidiController*>(connection->getController())->midiPort();
+			entries.push_back({*key, port.inputController(), port.inputChannel(), connection->rangeMin(),
+				connection->rangeMax()});
+		}
+	}
+
+	//! Sets the ranges again on the knobs that have the same MIDI link now
+	void restore() const
+	{
+		const auto knobList = allKnobs();
+		const auto knobs = QSet<AutomatableModel*>(knobList.begin(), knobList.end());
+		const auto guard = Engine::audioEngine()->requestChangesGuard();
+		for (const auto& entry : entries)
+		{
+			auto* knob = findByKey(entry.knob, knobs, true);
+			auto* connection = knob ? knob->controllerConnection() : nullptr;
+			if (!connection || connection->getController()->type() != Controller::ControllerType::Midi) { continue; }
+			auto& port = static_cast<MidiController*>(connection->getController())->midiPort();
+			if (port.inputController() == entry.cc && port.inputChannel() == entry.channel)
+			{
+				connection->setRange(entry.min, entry.max);
+			}
+		}
+	}
+};
 
 //! The connections of the knobs that have a Peak Controller or an LFO controller
 //! of the rack. An undo or a redo can load a knob again: then LMMS gives the knob
@@ -2073,6 +2178,8 @@ void restoreLinks(const std::vector<ControllerLink>& before, ControllerLinkStore
 		auto* connection = knob->controllerConnection();
 		if (connection && connection->getController() == controller)
 		{
+			// The knob can come from a state before a range change, which makes no undo step
+			connection->setRange(link.rangeMin, link.rangeMax);
 			made.insert({knob, controller});
 			return;
 		}
@@ -2087,7 +2194,9 @@ void restoreLinks(const std::vector<ControllerLink>& before, ControllerLinkStore
 			delete connection;
 			knob->setControllerConnection(nullptr);
 		}
-		knob->setControllerConnection(new ControllerConnection(controller));
+		auto* newConnection = new ControllerConnection(controller);
+		newConnection->setRange(link.rangeMin, link.rangeMax);
+		knob->setControllerConnection(newConnection);
 		made.insert({knob, controller});
 	};
 	for (const auto& link : before) { relink(link, false); }
@@ -3258,15 +3367,15 @@ QJsonObject setNotes(const QJsonObject& raw, const Context& context)
 		{"note_count", static_cast<int>(clip->notes().size())}};
 }
 
-[[noreturn]] void outOfRange(float min, float max)
+[[noreturn]] void outOfRange(float min, float max, const QString& param = "value")
 {
-	raiseParam("value", QString("The value must be from %1 to %2.").arg(min).arg(max),
+	raiseParam(param, QString("The value must be from %1 to %2.").arg(min).arg(max),
 		{{"reason", "out_of_range"}, {"min", cleanFloat(min)}, {"max", cleanFloat(max)}});
 }
 
 //! Checks a set_param value against the type and range of a knob and gives
-//! the value to set. It does not clamp.
-float knobValue(AutomatableModel* knob, const QJsonValue& value)
+//! the value to set. It does not clamp. param is the name in the errors.
+float knobValue(AutomatableModel* knob, const QJsonValue& value, const QString& param = "value")
 {
 	if (auto* combo = dynamic_cast<ComboBoxModel*>(knob))
 	{
@@ -3278,16 +3387,16 @@ float knobValue(AutomatableModel* knob, const QJsonValue& value)
 			{
 				if (combo->itemText(i).compare(value.toString(), Qt::CaseInsensitive) == 0) { return i; }
 			}
-			raiseParam("value", QString("'%1' is not an option of this knob.").arg(value.toString()),
+			raiseParam(param, QString("'%1' is not an option of this knob.").arg(value.toString()),
 				{{"reason", "unknown_option"}, {"options", options}});
 		}
 		auto index = 0;
 		if (!Params::toWhole(value, index))
 		{
-			raiseParam("value", "The value must be an option index or an option label.",
+			raiseParam(param, "The value must be an option index or an option label.",
 				{{"reason", "bad_value"}, {"options", options}});
 		}
-		if (index < 0 || index >= combo->size()) { outOfRange(0, combo->size() - 1); }
+		if (index < 0 || index >= combo->size()) { outOfRange(0, combo->size() - 1, param); }
 		return index;
 	}
 	if (dynamic_cast<BoolModel*>(knob))
@@ -3296,7 +3405,7 @@ float knobValue(AutomatableModel* knob, const QJsonValue& value)
 		auto number = 0;
 		if (!Params::toWhole(value, number) || (number != 0 && number != 1))
 		{
-			raiseParam("value", "The value must be true, false, 0 or 1.", {{"reason", "bad_value"}});
+			raiseParam(param, "The value must be true, false, 0 or 1.", {{"reason", "bad_value"}});
 		}
 		return number;
 	}
@@ -3308,21 +3417,85 @@ float knobValue(AutomatableModel* knob, const QJsonValue& value)
 		{
 			if (names[i].compare(value.toString(), Qt::CaseInsensitive) == 0) { return knob->minValue<float>() + i; }
 		}
-		raiseParam("value", QString("'%1' is not an option of this knob.").arg(value.toString()),
+		raiseParam(param, QString("'%1' is not an option of this knob.").arg(value.toString()),
 			{{"reason", "unknown_option"}, {"options", QJsonArray::fromStringList(names)}});
 	}
-	if (!value.isDouble()) { raiseParam("value", "The value must be a number.", {{"reason", "bad_value"}}); }
+	if (!value.isDouble()) { raiseParam(param, "The value must be a number.", {{"reason", "bad_value"}}); }
 	const auto number = value.toDouble();
 	if (dynamic_cast<IntModel*>(knob) && number != std::floor(number))
 	{
-		raiseParam("value", "The value must be a whole number.", {{"reason", "not_whole"}});
+		raiseParam(param, "The value must be a whole number.", {{"reason", "not_whole"}});
 	}
 	const auto min = knob->minValue<float>();
 	// A value with no name is refused, for example "User-defined" of an LFO waveform
 	const auto max = names.isEmpty() ? knob->maxValue<float>()
 		: std::min(knob->maxValue<float>(), min + static_cast<float>(names.size() - 1));
-	if (number < min || number > max) { outOfRange(min, max); }
+	if (number < min || number > max) { outOfRange(min, max, param); }
 	return static_cast<float>(number);
+}
+
+//! The range of a link, as the socket sets it. An empty end is the limit of the knob.
+struct LinkRange
+{
+	std::optional<float> min;
+	std::optional<float> max;
+};
+
+LinkRange linkRangeOf(const ControllerConnection* connection)
+{
+	return connection ? LinkRange{connection->rangeMin(), connection->rangeMax()} : LinkRange{};
+}
+
+//! Reads one end of a link range: a value of the knob on its step, or null for its limit
+std::optional<float> rangeEnd(AutomatableModel* knob, const QJsonValue& value, bool isMin, const QString& param)
+{
+	if (value.isNull()) { return std::nullopt; }
+	const auto number = knobValue(knob, value, param);
+	const auto low = knob->minValue<float>();
+	const auto high = knob->maxValue<float>();
+	const auto step = knob->step<float>();
+	if (step > 0 && number != high)
+	{
+		// A float step such as 0.001 is not exact, so permit a small error
+		const auto steps = std::round((static_cast<double>(number) - low) / step);
+		const auto error = std::abs(number - (low + steps * step));
+		if (error > std::max(step * 1e-3, std::abs(number) * 1e-6))
+		{
+			raiseParam(param, QString("The value must be on the step of the knob (%1).").arg(step),
+				{{"reason", "off_step"}, {"step", cleanFloat(step)}});
+		}
+	}
+	// The limit of the knob is the same as no end
+	if (number == (isMin ? low : high)) { return std::nullopt; }
+	return number;
+}
+
+//! Reads "min" and "max" of a link from an object. A missing end keeps its old
+//! value. The two ends must not be the same.
+LinkRange readLinkRange(AutomatableModel* knob, const QJsonObject& object, LinkRange range)
+{
+	if (object.contains("min")) { range.min = rangeEnd(knob, object["min"], true, "min"); }
+	if (object.contains("max")) { range.max = rangeEnd(knob, object["max"], false, "max"); }
+	const auto low = range.min.value_or(knob->minValue<float>());
+	const auto high = range.max.value_or(knob->maxValue<float>());
+	if (low == high)
+	{
+		raiseParam(object.contains("max") ? "max" : "min", "The range is empty: 'min' and 'max' are the same.",
+			{{"reason", "empty_range"}, {"min", knobNumber(knob, low)}, {"max", knobNumber(knob, high)}});
+	}
+	return range;
+}
+
+//! The controller value (0 to 1) that gives a knob value through a link range,
+//! clamped. The inverse of AutomatableModel::linkValue.
+float controllerPosition(const AutomatableModel* knob, float value, const LinkRange& range)
+{
+	const auto low = range.min.value_or(knob->minValue<float>());
+	const auto high = range.max.value_or(knob->maxValue<float>());
+	const auto position = knob->isScaleLogarithmic()
+		? (knob->normValue(value) - knob->normValue(low)) / (knob->normValue(high) - knob->normValue(low))
+		: (value - low) / (high - low);
+	return std::clamp(position, 0.f, 1.f);
 }
 
 //! The mute and the solo of each mixer channel
@@ -4650,6 +4823,76 @@ std::vector<AutomatableModel*> knobList(const Addressing& addressing, const Reso
 	return out;
 }
 
+//! An entry of "add" in set_controller_targets: a knob, and the range of its link if the entry gives one
+struct LinkEntry
+{
+	AutomatableModel* knob = nullptr;
+	//! The entry as an object with "min" and/or "max", or an empty object
+	QJsonObject range;
+};
+
+//! Reads the "add" list of set_controller_targets. An entry is a knob handle or
+//! path, or an object {"knob", "min", "max"}.
+std::vector<LinkEntry> linkEntryList(const Addressing& addressing, const Resolver& resolver, const Params& params)
+{
+	auto out = std::vector<LinkEntry>{};
+	const auto list = params.has("add") ? params.array("add") : QJsonArray{};
+	for (auto i = 0; i < list.size(); ++i)
+	{
+		auto knob = QJsonValue{list[i]};
+		auto range = QJsonObject{};
+		if (list[i].isObject())
+		{
+			const auto object = list[i].toObject();
+			for (auto it = object.begin(); it != object.end(); ++it)
+			{
+				if (it.key() != "knob" && it.key() != "min" && it.key() != "max")
+				{
+					raiseParam("add", QString("add[%1]: '%2' is not a field of an entry. The fields are 'knob', "
+						"'min' and 'max'.").arg(i).arg(it.key()), {{"reason", "unknown_field"}, {"index", i},
+						{"field", it.key()}});
+				}
+			}
+			knob = object["knob"];
+			if (object.contains("min")) { range["min"] = object["min"]; }
+			if (object.contains("max")) { range["max"] = object["max"]; }
+		}
+		if (!knob.isString())
+		{
+			raiseParam("add", QString("add[%1]: an entry must be a knob handle or path, or an object with 'knob', "
+				"'min' and 'max'.").arg(i), {{"reason", "bad_value"}, {"index", i}});
+		}
+		try
+		{
+			out.push_back({resolveKnob(addressing, resolver, "add", knob.toString()).knob, range});
+		}
+		catch (ControlException& e)
+		{
+			e.error.data["index"] = i;
+			throw;
+		}
+	}
+	return out;
+}
+
+//! Reads the range of an "add" entry. The errors name "add", the index and the field.
+LinkRange entryLinkRange(AutomatableModel* knob, const QJsonObject& range, const LinkRange& old, std::size_t i)
+{
+	try
+	{
+		return readLinkRange(knob, range, old);
+	}
+	catch (ControlException& e)
+	{
+		const auto field = e.error.data["param"].toString();
+		e.error.data["field"] = field;
+		e.error.data["param"] = "add";
+		e.error.data["index"] = static_cast<int>(i);
+		e.error.message = QString("add[%1].%2: %3").arg(i).arg(field).arg(e.error.message);
+		throw;
+	}
+}
+
 //! True if an automation clip can control both knobs with the same points
 bool sameRange(const AutomatableModel* a, const AutomatableModel* b)
 {
@@ -4835,6 +5078,9 @@ bool makesLoop(const Controller* source, const AutomatableModel* knob, const std
 //! undo step, the same as in the GUI.
 //! Only number knobs. A knob with automation is refused, also with replace. A
 //! knob with another controller needs replace: a MIDI link is lost then.
+//! An "add" entry can be an object {"knob", "min", "max"} with the range of the
+//! link. On a knob that is linked already, such an entry changes only the range
+//! ("ranged" counts these knobs), and a plain knob keeps its range.
 //! An undo or a redo over the socket keeps the links (see restoreLinks).
 //! Known limits:
 //! - Undo in the GUI still cuts the links, or links a knob to the wrong controller.
@@ -4876,7 +5122,7 @@ QJsonObject setControllerTargets(const QJsonObject& raw, const Context& context)
 		replace = params.value("replace").toBool();
 	}
 	const auto removes = knobList(addressing, resolver, params, "remove");
-	const auto adds = knobList(addressing, resolver, params, "add");
+	const auto adds = linkEntryList(addressing, resolver, params);
 	// Empty lists are the same as no lists
 	if (adds.empty() && removes.empty())
 	{
@@ -4907,14 +5153,29 @@ QJsonObject setControllerTargets(const QJsonObject& raw, const Context& context)
 
 	const auto knobs = allKnobs();
 	auto links = std::vector<AutomatableModel*>{};
+	auto linkRanges = std::vector<LinkRange>{};
+	// The knobs that are linked already and get a new range
+	auto ranged = std::vector<std::pair<AutomatableModel*, LinkRange>>{};
 	// The knobs that have another controller now, with its connection
 	auto replaced = std::vector<std::pair<AutomatableModel*, ControllerConnection*>>{};
 	for (auto i = std::size_t{0}; i < adds.size(); ++i)
 	{
-		auto* knob = adds[i];
+		auto* knob = adds[i].knob;
+		const auto& rangeEntry = adds[i].range;
 		if (contains(unlinks, knob)) { entryError("add", i, "this knob is also in 'remove'.", "conflicting_params"); }
-		// A knob that is already linked is no change
-		if (isLinkedHere(knob) || contains(links, knob)) { continue; }
+		if (contains(links, knob)) { continue; }
+		// A knob that is already linked keeps its link. An entry with a range changes only the range.
+		if (isLinkedHere(knob))
+		{
+			if (rangeEntry.isEmpty()) { continue; }
+			const auto old = linkRangeOf(knob->controllerConnection());
+			const auto range = entryLinkRange(knob, rangeEntry, old, i);
+			if (range.min == old.min && range.max == old.max) { continue; }
+			auto it = std::find_if(ranged.begin(), ranged.end(), [knob](const auto& r) { return r.first == knob; });
+			if (it != ranged.end()) { it->second = range; }
+			else { ranged.emplace_back(knob, range); }
+			continue;
+		}
 		if (dynamic_cast<BoolModel*>(knob) || dynamic_cast<ComboBoxModel*>(knob)
 			|| dynamic_cast<MixerChannelLcdModel*>(knob))
 		{
@@ -4945,18 +5206,28 @@ QJsonObject setControllerTargets(const QJsonObject& raw, const Context& context)
 			}
 			replaced.emplace_back(knob, connection);
 		}
+		linkRanges.push_back(rangeEntry.isEmpty() ? LinkRange{} : entryLinkRange(knob, rangeEntry, {}, i));
 		links.push_back(knob);
 	}
 
-	// Read the old controllers before the connections are deleted
+	// Read the old controllers and ranges before the connections are deleted
 	auto replacedList = QJsonArray{};
 	for (const auto& [knob, connection] : replaced)
 	{
-		auto entry = targetEntry(addressing, knob);
+		auto entry = linkTargetEntry(addressing, knob, connection);
 		entry["controller"] = controllerObject(addressing, connection->getController());
 		replacedList.append(entry);
 	}
 
+	if (!ranged.empty())
+	{
+		{
+			const auto guard = Engine::audioEngine()->requestChangesGuard();
+			for (const auto& [knob, range] : ranged) { knob->controllerConnection()->setRange(range.min, range.max); }
+		}
+		for (const auto& [knob, range] : ranged) { emit knob->dataChanged(); }
+		Engine::getSong()->setModified();
+	}
 	if (!unlinks.empty() || !links.empty())
 	{
 		{
@@ -4970,10 +5241,13 @@ QJsonObject setControllerTargets(const QJsonObject& raw, const Context& context)
 				if (!deleted.contains(connection)) { delete connection; }
 				deleted.insert(connection);
 			}
-			for (auto* knob : links)
+			for (auto i = std::size_t{0}; i < links.size(); ++i)
 			{
+				auto* knob = links[i];
 				if (knob->controllerConnection()) { knob->setControllerConnection(nullptr); }
-				knob->setControllerConnection(new ControllerConnection(controller));
+				auto* connection = new ControllerConnection(controller);
+				connection->setRange(linkRanges[i].min, linkRanges[i].max);
+				knob->setControllerConnection(connection);
 			}
 		}
 		Engine::getSong()->setModified();
@@ -4984,6 +5258,7 @@ QJsonObject setControllerTargets(const QJsonObject& raw, const Context& context)
 		{"targets", controllerTargets(addressing, controller)},
 		{"linked", static_cast<int>(links.size())},
 		{"unlinked", static_cast<int>(unlinks.size())},
+		{"ranged", static_cast<int>(ranged.size())},
 		{"replaced", replacedList},
 	};
 }
@@ -4995,9 +5270,11 @@ void checkDeviceNames(const QStringList& names, const QStringList& devices, cons
 //! its value until the first control change comes. No undo step, the same as in
 //! the GUI. Known limit: an undo or a redo of an edit that loads the knob from an
 //! older state can remove the link or make an old one again.
+//! "min" and "max" set the range of the link. A second call with the same CC and
+//! channel on a knob with that link changes only the range.
 QJsonObject setMidiController(const QJsonObject& raw, const Context& context)
 {
-	const auto params = Params(raw, {"knob", "cc", "channel", "device", "replace"});
+	const auto params = Params(raw, {"knob", "cc", "channel", "device", "replace", "min", "max"});
 	const auto addressing = Addressing{context.gen};
 	const auto resolver = Resolver{context.gen, addressing};
 	const auto ref = resolveKnob(addressing, resolver, "knob", params.string("knob"));
@@ -5016,7 +5293,7 @@ QJsonObject setMidiController(const QJsonObject& raw, const Context& context)
 
 	if (remove)
 	{
-		for (const auto* name : {"channel", "device", "replace"})
+		for (const auto* name : {"channel", "device", "replace", "min", "max"})
 		{
 			if (params.has(name))
 			{
@@ -5030,13 +5307,17 @@ QJsonObject setMidiController(const QJsonObject& raw, const Context& context)
 			raiseParam("knob", "This knob has no MIDI link.", {{"reason", "not_midi_controlled"}});
 		}
 		const auto old = controllerObject(addressing, connection->getController());
+		const auto oldRange = linkRangeOf(connection);
+		auto oldEntry = old;
 		{
 			// The audio thread reads the connection of a knob with no lock
 			const auto guard = Engine::audioEngine()->requestChangesGuard();
 			unlinkController(knob, connection);
 		}
+		oldEntry["min"] = knobNumber(knob, oldRange.min.value_or(knob->minValue<float>()));
+		oldEntry["max"] = knobNumber(knob, oldRange.max.value_or(knob->maxValue<float>()));
 		Engine::getSong()->setModified();
-		return {{"knob", targetEntry(addressing, knob)}, {"controller", QJsonValue::Null}, {"replaced", old}};
+		return {{"knob", targetEntry(addressing, knob)}, {"controller", QJsonValue::Null}, {"replaced", oldEntry}};
 	}
 
 	const auto channel = params.has("channel") ? params.integerInRange("channel", 0, 16) : 0;
@@ -5064,6 +5345,29 @@ QJsonObject setMidiController(const QJsonObject& raw, const Context& context)
 		raiseParam("knob", "An automation clip controls this knob. Remove the knob from the clip with "
 			"set_automation_targets first.", {{"reason", "already_automated"}});
 	}
+
+	// The same CC and channel again: change only the range of the link
+	if (auto* own = knob->controllerConnection(); own && own->getController()->type() == Controller::ControllerType::Midi)
+	{
+		auto* midi = static_cast<MidiController*>(own->getController());
+		if (midi->midiPort().inputController() == cc && midi->midiPort().inputChannel() == channel)
+		{
+			const auto range = readLinkRange(knob, raw, linkRangeOf(own));
+			{
+				const auto guard = Engine::audioEngine()->requestChangesGuard();
+				own->setRange(range.min, range.max);
+			}
+			emit knob->dataChanged();
+			Engine::getSong()->setModified();
+			return {
+				{"knob", linkTargetEntry(addressing, knob, own)},
+				{"controller", controllerObject(addressing, midi)},
+				{"replaced", QJsonValue::Null},
+			};
+		}
+	}
+	const auto range = readLinkRange(knob, raw, {});
+
 	auto* replaced = controllingConnection(knob);
 	auto replacedObject = QJsonValue{QJsonValue::Null};
 	if (replaced)
@@ -5074,11 +5378,15 @@ QJsonObject setMidiController(const QJsonObject& raw, const Context& context)
 			raiseParam("knob", "Another controller controls this knob. Set 'replace' to true to take it over.",
 				{{"reason", "already_controlled"}, {"controller", other}});
 		}
-		replacedObject = other;
+		auto entry = other;
+		const auto [min, max] = linkEnds(knob, replaced);
+		entry["min"] = knobNumber(knob, min);
+		entry["max"] = knobNumber(knob, max);
+		replacedObject = entry;
 	}
 
 	// Read the value before the old controller goes: the new link starts there
-	const auto start = knob->normValue(knob->value<float>());
+	const auto start = controllerPosition(knob, knob->value<float>(), range);
 	auto* midi = new MidiController(Engine::getSong());
 	midi->midiPort().setInputChannel(channel);
 	midi->midiPort().setInputController(cc);
@@ -5091,13 +5399,15 @@ QJsonObject setMidiController(const QJsonObject& raw, const Context& context)
 		for (const auto& device : devices) { midi->midiPort().subscribeReadablePort(device, true); }
 		if (replaced) { delete replaced; }
 		if (knob->controllerConnection()) { knob->setControllerConnection(nullptr); }
-		knob->setControllerConnection(new ControllerConnection(midi));
+		auto* connection = new ControllerConnection(midi);
+		connection->setRange(range.min, range.max);
+		knob->setControllerConnection(connection);
 	}
 	emit knob->dataChanged();
 	Engine::getSong()->setModified();
 
 	return {
-		{"knob", targetEntry(addressing, knob)},
+		{"knob", linkTargetEntry(addressing, knob, knob->controllerConnection())},
 		{"controller", controllerObject(addressing, midi)},
 		{"replaced", replacedObject},
 	};
@@ -5406,9 +5716,11 @@ QJsonObject undo(const QJsonObject& raw, const Context& context)
 	const auto solo = muteAndSolo();
 	const auto links = controllerLinks(allKnobs());
 	const auto held = HeldConnections{};
+	const auto midiRanges = MidiLinkRanges{};
 	journal->undo();
 	relinkAutomation();
 	restoreLinks(links, context.links);
+	midiRanges.restore();
 	held.deleteLost();
 	updateSoloAfterUndo(solo, context);
 	return {};
@@ -5425,9 +5737,11 @@ QJsonObject redo(const QJsonObject& raw, const Context& context)
 	const auto solo = muteAndSolo();
 	const auto links = controllerLinks(allKnobs());
 	const auto held = HeldConnections{};
+	const auto midiRanges = MidiLinkRanges{};
 	journal->redo();
 	relinkAutomation();
 	restoreLinks(links, context.links);
+	midiRanges.restore();
 	held.deleteLost();
 	updateSoloAfterUndo(solo, context);
 	return {};

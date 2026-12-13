@@ -177,6 +177,10 @@ public:
 
 	float controllerValue( int frameOffset ) const;
 
+	//! The knob value for a controller value (0 to 1) of a link. The link maps 0
+	//! to the low end of its range and 1 to the high end, on the scale of the knob.
+	float linkValue(float controllerValue, const ControllerConnection* connection) const;
+
 	//! @brief Function that returns sample-exact data as a ValueBuffer
 	//! @return pointer to model's valueBuffer when s.ex.data exists, NULL otherwise
 	ValueBuffer * valueBuffer();
@@ -353,6 +357,9 @@ protected:
 
 
 private:
+	//! Reads the range of the link from the attributes of the link element
+	void loadLinkRange(const QDomElement& link);
+
 	// dynamicCast implementation
 	template<class Target>
 	struct DCastVisitor : public ModelVisitor

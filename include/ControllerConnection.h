@@ -35,6 +35,7 @@
 #include "JournallingObject.h"
 #include "ValueBuffer.h"
 
+#include <optional>
 #include <vector>
 
 namespace lmms
@@ -85,6 +86,33 @@ public:
 		return m_targetName;
 	}
 
+	//! The knob value at controller value 0, in the units of the knob.
+	//! Empty means the lower limit of the knob.
+	std::optional<float> rangeMin() const
+	{
+		return m_rangeMin;
+	}
+
+	//! The knob value at controller value 1, in the units of the knob.
+	//! Empty means the upper limit of the knob.
+	std::optional<float> rangeMax() const
+	{
+		return m_rangeMax;
+	}
+
+	//! True if the link does not use the full range of the knob
+	bool hasRange() const
+	{
+		return m_rangeMin.has_value() || m_rangeMax.has_value();
+	}
+
+	//! Sets the range of the link. An empty end is the limit of the knob.
+	void setRange(std::optional<float> min, std::optional<float> max)
+	{
+		m_rangeMin = min;
+		m_rangeMax = max;
+	}
+
 	inline bool isFinalized()
 	{
 		return m_controllerId < 0;
@@ -115,6 +143,9 @@ protected:
 	int m_controllerId;
 	
 	bool m_ownsController;
+
+	std::optional<float> m_rangeMin;
+	std::optional<float> m_rangeMax;
 
 	static ControllerConnectionVector s_connections;
 
