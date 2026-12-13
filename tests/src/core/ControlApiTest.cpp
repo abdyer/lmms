@@ -7445,6 +7445,102 @@ private slots:
 		QCOMPARE(steadyValue(bass->volumeModel()), 100.f);
 	}
 
+	//! A Macro "Filter" at 0.75 that controls the "Bass" volume from 40 to 120,
+	//! with the MIDI input CC 48 on channel 1 of the APC, saved to @p file
+	void saveMacroSong(const QString& file)
+	{
+		useFakeMidi();
+		newProjectWithNoFile();
+		addMidiTrack("Bass");
+		const auto apc = QString("APC Key 25:APC Key 25");
+		ok("add_controller", {{"name", "Filter"}, {"kind", "macro"}, {"knobs", QJsonObject{{"Value", 0.75}}}});
+		ok("set_controller_targets", {{"controller", "controllers/\"Filter\""}, {"add", QJsonArray{
+			QJsonObject{{"knob", "tracks/\"Bass\"/knobs/\"Volume\""}, {"min", 40}, {"max", 120}}}}});
+		ok("set_midi_controller", {{"knob", "controllers/\"Filter\"/knobs/\"Value\""}, {"cc", 48}, {"channel", 1},
+			{"device", apc}});
+		ok("save_project", {{"path", file}});
+	}
+
+	//! The one controller element in the <controllers> section of a saved song
+	static QDomElement savedController(QDomDocument& doc, const QString& file)
+	{
+		QFile in(file);
+		[&] { QVERIFY(in.open(QIODevice::ReadOnly)); }();
+		[&] { QVERIFY(bool(doc.setContent(&in))); }();
+		const auto controllers = doc.elementsByTagName("controllers").at(0).toElement();
+		[&] { QCOMPARE(controllers.childNodes().size(), 1); }();
+		return controllers.firstChildElement();
+	}
+
+	//! A Macro saves as a constant LFO with the marker macro="1" and loads again
+	//! as a Macro with its value, its links, their ranges and its MIDI input
+	void macroStaysAfterSaveAndLoad()
+	{
+		QTemporaryDir dir;
+		const auto file = dir.filePath("macro.mmp");
+		saveMacroSong(file);
+		const auto apc = QString("APC Key 25:APC Key 25");
+
+		auto doc = QDomDocument{};
+		const auto element = savedController(doc, file);
+		QCOMPARE(element.tagName(), QString("lfocontroller"));
+		QCOMPARE(element.attribute("type"), QString("1"));
+		QCOMPARE(element.attribute("macro"), QString("1"));
+		QCOMPARE(element.attribute("name"), QString("Filter"));
+		QCOMPARE(element.attribute("base").toFloat(), 0.75f);
+		QCOMPARE(element.attribute("amount").toFloat(), 0.f);
+		QCOMPARE(element.attribute("midi_cc"), QString("48"));
+		QCOMPARE(element.attribute("midi_channel"), QString("1"));
+		QCOMPARE(element.attribute("midi_inputs"), apc);
+
+		Engine::getSong()->createNewProject();
+		Engine::getSong()->loadProject(file);
+		QCOMPARE(Engine::getSong()->controllers().size(), std::size_t{1});
+		QCOMPARE(Engine::getSong()->controllers()[0]->type(), Controller::ControllerType::Macro);
+		const auto entry = ok("list_controllers")["controllers"].toArray()[0].toObject();
+		QCOMPARE(entry["kind"].toString(), QString("macro"));
+		QCOMPARE(entry["name"].toString(), QString("Filter"));
+		QCOMPARE(entry["knobs"].toObject(), (QJsonObject{{"Value", 0.75}}));
+		QCOMPARE(entry["midi"].toObject(), (QJsonObject{{"cc", 48}, {"channel", 1}, {"inputs", QJsonArray{apc}}}));
+		QCOMPARE(entry["targets"].toArray().size(), 1);
+		QCOMPARE(entry["targets"].toArray()[0].toObject()["min"].toInt(), 40);
+		QCOMPARE(entry["targets"].toArray()[0].toObject()["max"].toInt(), 120);
+		auto* bass = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks().front());
+		QCOMPARE(steadyValue(bass->volumeModel()), 100.f);
+		sendCc(apc, 1, 48, 0);
+		QCOMPARE(steadyValue(bass->volumeModel()), 40.f);
+	}
+
+	//! Old builds and upstream LMMS do not know the marker. With no marker the
+	//! saved form loads as a constant LFO that holds the knobs at the Macro value.
+	void savedMacroLoadsAsPlainLfo()
+	{
+		QTemporaryDir dir;
+		const auto file = dir.filePath("macro.mmp");
+		saveMacroSong(file);
+		auto doc = QDomDocument{};
+		auto element = savedController(doc, file);
+		element.removeAttribute("macro");
+		const auto oldFile = dir.filePath("old.mmp");
+		{
+			QFile out(oldFile);
+			QVERIFY(out.open(QIODevice::WriteOnly));
+			out.write(doc.toByteArray());
+		}
+
+		Engine::getSong()->createNewProject();
+		Engine::getSong()->loadProject(oldFile);
+		QCOMPARE(Engine::getSong()->controllers().size(), std::size_t{1});
+		QCOMPARE(Engine::getSong()->controllers()[0]->type(), Controller::ControllerType::Lfo);
+		const auto entry = ok("list_controllers")["controllers"].toArray()[0].toObject();
+		QCOMPARE(entry["kind"].toString(), QString("lfo"));
+		QCOMPARE(entry["name"].toString(), QString("Filter"));
+		QCOMPARE(entry["knobs"].toObject()["Base value"].toDouble(), 0.75);
+		QCOMPARE(entry["knobs"].toObject()["Oscillator amount"].toDouble(), 0.0);
+		auto* bass = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks().front());
+		QCOMPARE(steadyValue(bass->volumeModel()), 100.f);
+	}
+
 	void methodsListAllFiftyTwoMethods()
 	{
 		const auto methods = ControlApi::methods();
