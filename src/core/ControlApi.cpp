@@ -5287,7 +5287,7 @@ QJsonObject removeController(const QJsonObject& raw, const Context& context)
 	return {{"removed", removed}, {"targets", targets}, {"automation_to_check", automation}};
 }
 
-QJsonObject setTempo(const QJsonObject& raw, const Context&)
+QJsonObject setTempo(const QJsonObject& raw, const Context& context)
 {
 	const auto params = Params(raw, {"bpm"});
 	auto& tempo = Engine::getSong()->tempoModel();
@@ -5303,7 +5303,17 @@ QJsonObject setTempo(const QJsonObject& raw, const Context&)
 
 	// setValue takes one checkpoint, and none if the tempo does not change
 	tempo.setValue(static_cast<float>(bpm));
-	return {{"tempo", tempo.value()}};
+
+	// The synced knobs that the new tempo puts off the beat, by path
+	const auto addressing = Addressing{context.gen};
+	auto offBeat = QJsonArray{};
+	for (auto* knob : allKnobs())
+	{
+		const auto* sync = dynamic_cast<const TempoSyncKnobModel*>(knob);
+		if (!sync || syncOffBeat(sync).isEmpty()) { continue; }
+		if (const auto ref = findKnob(addressing, knob)) { offBeat.append(ref->path); }
+	}
+	return {{"tempo", tempo.value()}, {"off_beat_syncs", offBeat}};
 }
 
 //! Plays, pauses, stops or seeks the Song Editor. Each action is idempotent.

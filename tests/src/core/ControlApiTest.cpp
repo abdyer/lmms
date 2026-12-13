@@ -6788,6 +6788,51 @@ private slots:
 		Engine::getSong()->setTempo(120);
 	}
 
+	void setTempoGivesTheSyncedKnobsOffTheBeat()
+	{
+		addInstrumentTrack("Bass");
+		wobbleKnob("Oscillator speed");
+		const auto arpTime = QString("tracks/\"Bass\"/knobs/\"Arpeggio\"/\"Arpeggio time\"");
+		ok("set_tempo", {{"bpm", 120}});
+		ok("set_param", {{"knob", arpTime}, {"sync", 4}});
+		ok("set_param", {{"knob", WobbleSpeed}, {"sync", 1}});
+
+		// 4 beats at 60 BPM is more than the 2000 ms of the arpeggio time
+		auto result = ok("set_tempo", {{"bpm", 60}});
+		QCOMPARE(result["off_beat_syncs"].toArray(), (QJsonArray{arpTime}));
+		QCOMPARE(listedKnob(WobbleSpeed)["value"].toDouble(), 1.0);
+		result = ok("set_tempo", {{"bpm", 140}});
+		QCOMPARE(result["off_beat_syncs"].toArray(), QJsonArray{});
+
+		// An undo of the tempo calculates the synced values again
+		ok("undo");
+		QCOMPARE(listedKnob(arpTime)["value"].toDouble(), 2000.0);
+		QCOMPARE(listedKnob(WobbleSpeed)["value"].toDouble(), 1.0);
+		ok("set_tempo", {{"bpm", 120}});
+	}
+
+	void everyTempoSyncKnobOfAnEffectCanSync()
+	{
+		if (!hasEffects()) { QSKIP("The effects cannot load in this test executable"); }
+		addInstrumentTrack("Bass");
+		Engine::getSong()->setTempo(120);
+		const auto effect = addEffect("tracks/\"Bass\"", "delay");
+		const auto knobs = allKnobs(effect["path"].toString());
+		auto synced = QStringList{};
+		for (const auto& item : knobs)
+		{
+			const auto knob = item.toObject();
+			if (knob.contains("sync")) { synced << knob["name"].toString(); }
+		}
+		QCOMPARE(synced, (QStringList{"Delay samples", "LFO frequency", "LFO amount"}));
+
+		const auto amount = effect["path"].toString() + "/knobs/\"LFO amount\"";
+		QVERIFY(listedKnob(amount)["description"].toString().contains("Sync sets the depth to a note length."));
+		const auto knob = ok("set_param", {{"knob", amount}, {"sync", 0.0625}});
+		QCOMPARE(knob["sync"].toDouble(), 0.0625);
+		QCOMPARE(knob["value"].toDouble(), 0.0078125);
+	}
+
 	void methodsListAllFiftyTwoMethods()
 	{
 		const auto methods = ControlApi::methods();
