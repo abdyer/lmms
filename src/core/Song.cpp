@@ -28,6 +28,7 @@
 #include <QDebug>
 #include <QFile>
 #include <QMessageBox>
+#include <QScopeGuard>
 
 #include <algorithm>
 #include <cmath>
@@ -1012,11 +1013,16 @@ void Song::createNewProjectFromTemplate( const QString & templ )
 
 
 // load given song
-void Song::loadProject( const QString & fileName )
+void Song::loadProject(const QString& fileName, bool quiet)
 {
 	using gui::getGUI;
 
 	QDomNode node;
+
+	// A load in a load (the new project after a cancel) keeps the quiet flag of the first load
+	const auto wasQuiet = m_quietLoad;
+	m_quietLoad = quiet || wasQuiet;
+	const auto restoreQuiet = qScopeGuard([this, wasQuiet] { m_quietLoad = wasQuiet; });
 
 	m_loadingProject = true;
 
@@ -1025,7 +1031,7 @@ void Song::loadProject( const QString & fileName )
 	m_oldFileName = m_fileName;
 	setProjectFileName(fileName);
 
-	DataFile dataFile( m_fileName );
+	DataFile dataFile(m_fileName, m_quietLoad);
 
 	bool cantLoadProject = false;
 	// if file could not be opened, head-node is null and we create
@@ -1042,7 +1048,7 @@ void Song::loadProject( const QString & fileName )
 		{
 			cantLoadProject = true;
 
-			if (getGUI() != nullptr)
+			if (getGUI() != nullptr && !m_quietLoad)
 			{
 				QMessageBox::critical(nullptr, tr("Aborting project load"),
 					tr("Project file contains local paths to plugins, which could be used to "
@@ -1072,6 +1078,8 @@ void Song::loadProject( const QString & fileName )
 	clearProject();
 
 	clearErrors();
+	// The messages of a quiet read (for example the LADSPA warning)
+	for (const auto& message : dataFile.messages()) { collectError(message); }
 
 	Engine::audioEngine()->requestChangeInModel();
 
@@ -1197,7 +1205,7 @@ void Song::loadProject( const QString & fileName )
 		return;
 	}
 
-	if ( hasErrors())
+	if (hasErrors() && !m_quietLoad)
 	{
 		if ( getGUI() != nullptr )
 		{
@@ -1496,6 +1504,19 @@ void Song::collectError( const QString error )
 bool Song::hasErrors()
 {
 	return !(m_errors.isEmpty());
+}
+
+
+
+QStringList Song::errorList() const
+{
+	auto errors = QStringList{};
+	for (auto it = m_errors.constBegin(); it != m_errors.constEnd(); ++it)
+	{
+		errors << (it.value() > 1 ? it.key() + tr(" (repeated %1 times)").arg(it.value()) : it.key());
+	}
+	errors.sort();
+	return errors;
 }
 
 

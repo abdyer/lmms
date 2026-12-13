@@ -154,16 +154,29 @@ DataFile::DataFile( Type type ) :
 
 
 DataFile::DataFile( const QString & _fileName ) :
+	DataFile(_fileName, false)
+{
+}
+
+
+
+
+DataFile::DataFile(const QString& _fileName, bool quiet) :
 	QDomDocument(),
 	m_fileName(_fileName),
 	m_content(),
 	m_head(),
-	m_fileVersion( UPGRADE_METHODS.size() )
+	m_fileVersion( UPGRADE_METHODS.size() ),
+	m_quiet(quiet)
 {
 	QFile inFile( _fileName );
 	if( !inFile.open( QIODevice::ReadOnly ) )
 	{
-		if (gui::getGUI() != nullptr)
+		if (m_quiet)
+		{
+			m_messages << gui::SongEditor::tr("Could not open file %1").arg(_fileName);
+		}
+		else if (gui::getGUI() != nullptr)
 		{
 			QMessageBox::critical( nullptr,
 				gui::SongEditor::tr( "Could not open file" ),
@@ -2034,8 +2047,9 @@ void DataFile::findProblematicLadspaPlugins()
 
 	if (numberOfProblematicPlugins > 0)
 	{
-		QMessageBox::warning(nullptr, QObject::tr("LADSPA plugins"),
-			QObject::tr("The project contains %1 LADSPA plugin(s) which might have not been restored correctly! Please check the project.").arg(numberOfProblematicPlugins));
+		const auto message = QObject::tr("The project contains %1 LADSPA plugin(s) which might have not been restored correctly! Please check the project.").arg(numberOfProblematicPlugins);
+		if (m_quiet) { m_messages << message; }
+		else { QMessageBox::warning(nullptr, QObject::tr("LADSPA plugins"), message); }
 	}
 }
 
@@ -2118,7 +2132,12 @@ void DataFile::loadData( const QByteArray & _data, const QString & _sourceFile )
 			using gui::SongEditor;
 
 			qWarning() << "at line" << line << "column" << errorMsg;
-			if (gui::getGUI() != nullptr)
+			if (m_quiet)
+			{
+				m_messages << SongEditor::tr("The file %1 seems to contain errors and therefore can't be loaded.")
+					.arg(_sourceFile);
+			}
+			else if (gui::getGUI() != nullptr)
 			{
 				QMessageBox::critical( nullptr,
 					SongEditor::tr( "Error in file" ),

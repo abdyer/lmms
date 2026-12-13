@@ -203,9 +203,18 @@ Plugin * Plugin::instantiate(const QString& pluginName, Model * parent,
 	const PluginFactory::PluginInfo& pi = getPluginFactory()->pluginInfo(pluginName.toUtf8());
 
 	Plugin* inst;
+	// A quiet song load collects the error and shows no message box
+	const auto quiet = Engine::getSong() && Engine::getSong()->isLoadingQuietly();
 	if( pi.isNull() )
 	{
-		if (gui::getGUI() != nullptr)
+		if (quiet)
+		{
+			const auto reason = getPluginFactory()->errorString(pluginName);
+			Engine::getSong()->collectError(reason.isEmpty()
+				? QString("%1: %2").arg(tr("Plugin not found"), pluginName)
+				: QString("%1: %2 (%3)").arg(tr("Plugin not found"), pluginName, reason));
+		}
+		else if (gui::getGUI() != nullptr)
 		{
 			QMessageBox::information( nullptr,
 				tr( "Plugin not found" ),
@@ -227,7 +236,11 @@ Plugin * Plugin::instantiate(const QString& pluginName, Model * parent,
 		}
 		else
 		{
-			if (gui::getGUI() != nullptr)
+			if (quiet)
+			{
+				Engine::getSong()->collectError(QString("%1: %2").arg(tr("Failed to load plugin"), pluginName));
+			}
+			else if (gui::getGUI() != nullptr)
 			{
 				QMessageBox::information( nullptr,
 					tr( "Error while loading plugin" ),

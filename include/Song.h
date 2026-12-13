@@ -29,6 +29,7 @@
 #include <memory>
 
 #include <QString>
+#include <QStringList>
 #include <QHash>  // IWYU pragma: keep
 
 #include "AudioEngine.h"
@@ -101,6 +102,10 @@ public:
 	void collectError( const QString error );
 	bool hasErrors();
 	QString errorSummary();
+	//! The collected errors, one string for each error, in alphabetical order
+	QStringList errorList() const;
+	//! True while a quiet load runs. See loadProject().
+	bool isLoadingQuietly() const { return m_quietLoad; }
 
 	void processNextBuffer();
 
@@ -249,7 +254,11 @@ public:
 	// file management
 	void createNewProject();
 	void createNewProjectFromTemplate( const QString & templ );
-	void loadProject( const QString & filename );
+	//! Loads a song file. With @p quiet, no message box opens: the load
+	//! collects its messages as errors (see errorList()) and does not show the
+	//! error report. The caller must check the file first, because a file that
+	//! does not load leaves the song as it was.
+	void loadProject(const QString& filename, bool quiet = false);
 	bool guiSaveProject();
 	bool guiSaveProjectAs(const QString & filename);
 	bool saveProjectFile(const QString & filename, bool withResources = false);
@@ -432,6 +441,8 @@ private:
 
 	bool m_savingProject;
 	bool m_loadingProject;
+	//! True during a quiet load. See loadProject().
+	bool m_quietLoad = false;
 	bool m_isCancelled;
 
 	SaveOptions m_saveOptions;
