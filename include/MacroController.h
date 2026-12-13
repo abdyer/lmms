@@ -57,10 +57,17 @@ public:
 	int midiCc() const;
 	//! The MIDI channel from 1 to 16, or 0 for all channels
 	int midiChannel() const;
-	//! The input devices of the MIDI input
+	//! The connected input devices of the MIDI input
 	QStringList midiInputs() const;
+	//! The input devices of the MIDI input that are not in the device list now.
+	//! The Macro keeps them, saves them and connects them when they come.
+	//! A missing name that contains a comma shows as two or more names.
+	QStringList missingMidiInputs() const;
 	//! Sets the MIDI input. The audio engine must not run while this changes.
 	void setMidiInput(int cc, int channel, const QStringList& devices);
+	//! Sets the MIDI input with the chosen devices in the saved form: the names with
+	//! commas between them. The audio engine must not run while this changes.
+	void setMidiInput(int cc, int channel, const QString& chosenInputs);
 	//! Removes the MIDI input. The audio engine must not run while this changes.
 	void removeMidiInput();
 
@@ -77,6 +84,10 @@ public:
 public slots:
 	gui::ControllerDialog* createDialog(QWidget* parent) override;
 
+private slots:
+	//! Connects the chosen devices that are in the new device list
+	void connectChosenDevices();
+
 protected:
 	//! Goes from the value of the last period to the value of this period
 	void updateValueBuffer() override;
@@ -84,6 +95,9 @@ protected:
 private:
 	FloatModel m_valueModel;
 	MidiPort m_midiPort;
+	//! All chosen input devices, connected or not, in the saved form: the names
+	//! with commas between them
+	QString m_chosenInputs;
 	float m_lastValue = 0.f;
 };
 
