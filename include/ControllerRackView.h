@@ -67,8 +67,9 @@ public slots:
 	void addController(Controller* controller);
 	void removeController(Controller* controller);
 
-private slots:
-	void addController();
+private:
+	//! Adds a new LFO or Macro from the "Add" menu to the song
+	void addNewController(Controller* controller);
 
 
 private:
