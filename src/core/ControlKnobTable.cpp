@@ -37,6 +37,7 @@
 #include "InstrumentFunctions.h"
 #include "InstrumentSoundShaping.h"
 #include "InstrumentTrack.h"
+#include "LfoController.h"
 #include "TempoSyncKnobModel.h"
 
 namespace lmms
@@ -354,6 +355,18 @@ std::vector<Entry> makeTable()
 
 		{.plugin = "waveshaper", .parent = "WaveShaperControls", .socketName = "Clip input",
 			.description = "Clip the input signal to 0 dB."},
+
+		// --- LFO controllers of the Controller Rack ------------------------------
+		{.plugin = "lfocontroller", .text = "Oscillator speed", .unit = "s",
+			.description = "This is the period of the LFO in seconds, not its frequency. A lower value gives a "
+				"faster LFO. With \"Frequency Multiplier\" 100x the period is value / 100 s, with 1/100x it is "
+				"value x 100 s."},
+		// LMMS also allows 7 ("User-defined") and 8 (no wave). The socket cannot load a
+		// user-defined wave, so it refuses both.
+		{.plugin = "lfocontroller", .text = "Oscillator waveform",
+			.options = {"Sine", "Triangle", "Saw", "Square", "Moog saw", "Exponential", "White noise"}},
+		{.plugin = "lfocontroller", .text = "Frequency Multiplier", .options = {"1x", "100x", "1/100x"},
+			.description = "100x divides the period of \"Oscillator speed\" by 100. 1/100x multiplies it by 100."},
 	};
 }
 
@@ -444,6 +457,13 @@ KnobOwner ownerOf(const AutomatableModel* knob)
 		{
 			owner.track = qobject_cast<const InstrumentTrack*>(track);
 			if (owner.track) { owner.instrument = pluginName(owner.track->instrument()); }
+			owner.known = true;
+			return owner;
+		}
+		// An LFO controller is not a plugin. The table uses the name "lfocontroller" for it.
+		if (qobject_cast<const LfoController*>(o))
+		{
+			owner.plugin = "lfocontroller";
 			owner.known = true;
 			return owner;
 		}

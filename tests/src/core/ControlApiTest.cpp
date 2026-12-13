@@ -342,8 +342,11 @@ private:
 		}
 		plugins.remove("*");
 		plugins.remove("");
+		// An LFO controller is not a plugin. Add one to the rack.
+		plugins.remove("lfocontroller");
 		plugins.insert("tripleoscillator");
 		auto loaded = QSet<QString>{"", "*"};
+		if (m_api->call("add_controller", {{"name", "LFO"}}).ok) { loaded.insert("lfocontroller"); }
 		auto skipped = QStringList{};
 		const auto bass = addInstrumentTrack("Bass");
 		for (const auto& plugin : plugins)
@@ -371,6 +374,10 @@ private:
 				for (auto* model : object->findChildren<AutomatableModel*>()) { models.push_back(model); }
 			}
 		}
+		for (auto* controller : Engine::getSong()->controllers())
+		{
+			for (auto* model : controller->findChildren<AutomatableModel*>()) { models.push_back(model); }
+		}
 
 		auto found = QSet<const ControlKnobTableEntry*>{};
 		for (auto* model : models)
@@ -380,7 +387,10 @@ private:
 			found.insert(entry);
 			if (!entry->options.empty())
 			{
-				const auto values = static_cast<int>(std::lround(model->maxValue<float>() - model->minValue<float>())) + 1;
+				auto values = static_cast<int>(std::lround(model->maxValue<float>() - model->minValue<float>())) + 1;
+				// LMMS gives the LFO waveform the range 0 to 8: 7 is "User-defined" and 8 is no
+				// wave. The table names only 0 to 6, so the socket refuses 7 and 8.
+				if (QString(entry->plugin) == "lfocontroller" && QString(entry->text) == "Oscillator waveform") { values -= 2; }
 				QVERIFY2(values == static_cast<int>(entry->options.size()),
 					qPrintable(QString("%1 has %2 values and %3 names").arg(model->fullDisplayName())
 						.arg(values).arg(entry->options.size())));
@@ -5779,17 +5789,59 @@ private slots:
 		QCOMPARE(error.data, (QJsonObject{{"reason", "wrong_track_type"}, {"param", "track"}, {"type", "pattern"}}));
 	}
 
-	void methodsListAllFortySevenMethods()
+	// -----------------------------------------------------------------------
+	// Controller Rack
+	// -----------------------------------------------------------------------
+
+	//! The six LFO knobs with their default values, as list_controllers gives them
+	static QJsonObject defaultLfoKnobs()
+	{
+		return {
+			{"Base value", 0.5},
+			{"Oscillator speed", 2.0},
+			{"Oscillator amount", 1.0},
+			{"Oscillator phase", 0.0},
+			{"Oscillator waveform", "Sine"},
+			{"Frequency Multiplier", "1x"},
+		};
+	}
+
+	void addAndListController()
+	{
+		const auto added = ok("add_controller", {{"name", "Wobble"}});
+		QCOMPARE(added["name"].toString(), QString("Wobble"));
+		QCOMPARE(added["path"].toString(), QString("controllers/\"Wobble\""));
+		QCOMPARE(added["index"].toInt(), 0);
+		QVERIFY(added["handle"].toString().contains(":controller:"));
+		QCOMPARE(added["knobs"].toObject(), defaultLfoKnobs());
+		QCOMPARE(added["targets"].toArray(), QJsonArray{});
+
+		const auto& controllers = Engine::getSong()->controllers();
+		QCOMPARE(controllers.size(), std::size_t{1});
+		QCOMPARE(controllers[0]->type(), Controller::ControllerType::Lfo);
+		QCOMPARE(controllers[0]->name(), QString("Wobble"));
+		QVERIFY(Engine::getSong()->isModified());
+		// Rack edits cannot be undone and leave no undo steps
+		QVERIFY(!Engine::projectJournal()->canUndo());
+
+		const auto list = ok("list_controllers")["controllers"].toArray();
+		QCOMPARE(list, QJsonArray{added});
+		QCOMPARE(ok("list_controllers", {{"controller", added["handle"]}})["controllers"].toArray(), list);
+		QCOMPARE(ok("list_controllers", {{"controller", "controllers/0"}})["controllers"].toArray(), list);
+	}
+
+	void methodsListAllFiftyOneMethods()
 	{
 		const auto methods = ControlApi::methods();
-		QCOMPARE(methods.size(), 47);
+		QCOMPARE(methods.size(), 51);
 		for (const auto* name : {"set_tempo", "transport", "set_loop", "undo", "redo", "save_project", "load_file",
 			"find_files", "add_pattern_track", "add_pattern_clip", "list_patterns", "set_steps",
 			"add_automation_track", "add_automation_clip", "get_automation", "set_automation",
 			"set_automation_targets", "find_effects", "list_effects", "add_effect", "remove_effect", "move_effect",
 			"list_mixer_channels", "add_mixer_channel", "rename_mixer_channel", "move_mixer_channel",
 			"remove_mixer_channel", "add_send", "remove_send", "set_controller_targets", "list_midi_devices",
-			"set_midi_devices", "set_midi_controller"})
+			"set_midi_devices", "set_midi_controller", "list_controllers", "add_controller", "rename_controller",
+			"remove_controller"})
 		{
 			QVERIFY2(methods.contains(name), name);
 		}

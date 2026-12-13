@@ -56,7 +56,8 @@ enum class ControlKnobTime
 struct ControlKnobTableEntry
 {
 	//! The name of the instrument or effect plugin. Empty for the knobs of a
-	//! track. "*" for a knob of each track and plugin.
+	//! track. "*" for a knob of each track and plugin. "lfocontroller" for a
+	//! knob of an LFO controller.
 	const char* plugin = "";
 	//! The source text of the knob name, before the translation. "%1" is a
 	//! number, so that one entry is for all oscillators. Empty for a knob with
@@ -78,7 +79,8 @@ struct ControlKnobTableEntry
 	bool parentNumber = false;
 	const char* unit = nullptr;
 	const char* description = nullptr;
-	//! The names of the values from the minimum
+	//! The names of the values from the minimum. The control socket refuses a
+	//! value with no name.
 	std::vector<const char*> options = {};
 	bool unused = false;
 	//! The socket does not show the knob, because it is never useful to a client
