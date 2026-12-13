@@ -3193,6 +3193,237 @@ private slots:
 		QCOMPARE(result["max"].toDouble(), static_cast<double>(Engine::getSong()->tempoModel().maxValue()));
 	}
 
+	// -----------------------------------------------------------------------
+	// duplicate_clip
+	// -----------------------------------------------------------------------
+
+	void duplicateMidiClip()
+	{
+		auto* bass = addInstrumentTrack("Bass");
+		auto* source = addMidiClip(bass, 96);
+		source->addNote(Note{TimePos{48}, TimePos{0}, 60}, false);
+		source->setName("Riff");
+		source->setMuted(true);
+		Engine::projectJournal()->clearJournal();
+
+		// With no count and no start: one copy at the end of the source
+		const auto result = ok("duplicate_clip", {{"clip", "tracks/0/clips/0"}});
+		const auto sourceRef = result["source"].toObject();
+		QCOMPARE(sourceRef["path"].toString(), QString("tracks/\"Bass\"/clips/0"));
+		QVERIFY(sourceRef["handle"].toString().startsWith(m_api->gen() + ":clip:"));
+		const auto copies = result["copies"].toArray();
+		QCOMPARE(copies.size(), 1);
+		const auto copy = copies[0].toObject();
+		QCOMPARE(copy["kind"].toString(), QString("midi"));
+		QCOMPARE(copy["start"].toInt(), 96 + 192);
+		QCOMPARE(copy["length"].toInt(), 192);
+		QCOMPARE(copy["index"].toInt(), 1);
+		QCOMPARE(copy["path"].toString(), QString("tracks/\"Bass\"/clips/1"));
+		QCOMPARE(copy["name"].toString(), QString("Riff"));
+		QCOMPARE(copy["muted"].toBool(), true);
+		QCOMPARE(copy["note_count"].toInt(), 1);
+		QCOMPARE(result["overlaps"].toArray().size(), 0);
+		QVERIFY(Engine::getSong()->isModified());
+
+		// The copy is independent of the source
+		QCOMPARE(bass->numOfClips(), 2);
+		auto* copied = dynamic_cast<MidiClip*>(bass->getClip(1));
+		QCOMPARE(copied->instrumentTrack(), bass);
+		source->addNote(Note{TimePos{48}, TimePos{96}, 62}, false);
+		QCOMPARE(copied->notes().size(), std::size_t{1});
+		QCOMPARE(copied->notes()[0]->key(), 60);
+	}
+
+	void duplicateClipOfEveryKind()
+	{
+		auto* bass = addInstrumentTrack("Bass");
+		auto* automation = addAutomationClip(addAutomationTrack("Auto"), 0);
+		automation->addObject(bass->volumeModel());
+		automation->putValue(TimePos{0}, 20.f);
+		automation->putValue(TimePos{96}, 80.f);
+		auto* drums = Track::create(Track::Type::Sample, Engine::getSong());
+		drums->setName("Drums");
+		drums->createClip(TimePos{0});
+		auto* beat = addPatternTrack("Beat");
+		beat->createClip(TimePos{0});
+		addPatternRow("Kick");
+		Engine::projectJournal()->clearJournal();
+
+		for (const auto& [name, kind] : std::vector<std::pair<QString, QString>>{
+			{"Auto", "automation"}, {"Drums", "sample"}, {"Beat", "pattern"}})
+		{
+			const auto result = ok("duplicate_clip", {{"clip", QString("tracks/\"%1\"/clips/0").arg(name)}});
+			const auto copy = result["copies"].toArray()[0].toObject();
+			QCOMPARE(copy["kind"].toString(), kind);
+			QCOMPARE(copy["index"].toInt(), 1);
+			QVERIFY(copy["start"].toInt() > 0);
+		}
+		QCOMPARE(drums->numOfClips(), 2);
+		QCOMPARE(beat->numOfClips(), 2);
+
+		// An automation copy keeps the linked knob and the points
+		auto* copied = dynamic_cast<AutomationClip*>(Engine::getSong()->tracks()[1]->getClip(1));
+		QCOMPARE(copied->objects().size(), std::size_t{1});
+		QCOMPARE(copied->objects()[0].data(), static_cast<AutomatableModel*>(bass->volumeModel()));
+		QCOMPARE(copied->getTimeMap().size(), automation->getTimeMap().size());
+		QCOMPARE(copied->valueAt(TimePos{96}), 80.f);
+
+		// Each call is one undo step
+		Engine::projectJournal()->undo();
+		Engine::projectJournal()->undo();
+		Engine::projectJournal()->undo();
+		QVERIFY(!Engine::projectJournal()->canUndo());
+		QCOMPARE(drums->numOfClips(), 1);
+		QCOMPARE(beat->numOfClips(), 1);
+	}
+
+	void duplicateClipCountAndStart()
+	{
+		auto* bass = addInstrumentTrack("Bass");
+		auto* source = addMidiClip(bass, 0);
+		source->setAutoResize(false);
+		source->changeLength(TimePos{96});
+		Engine::projectJournal()->clearJournal();
+
+		const auto result = ok("duplicate_clip", {{"clip", "tracks/0/clips/0"}, {"count", 3}, {"start", 768}});
+		const auto copies = result["copies"].toArray();
+		QCOMPARE(copies.size(), 3);
+		for (auto i = 0; i < 3; ++i)
+		{
+			const auto copy = copies[i].toObject();
+			QCOMPARE(copy["start"].toInt(), 768 + i * 96);
+			QCOMPARE(copy["length"].toInt(), 96);
+			QCOMPARE(copy["index"].toInt(), i + 1);
+		}
+		QCOMPARE(bass->numOfClips(), 4);
+		for (auto i = 1; i < 4; ++i) { QVERIFY(!bass->getClip(i)->getAutoResize()); }
+
+		// With no start, the copies go after the source
+		const auto after = ok("duplicate_clip", {{"clip", "tracks/0/clips/0"}, {"count", 2}})["copies"].toArray();
+		QCOMPARE(after[0].toObject()["start"].toInt(), 96);
+		QCOMPARE(after[1].toObject()["start"].toInt(), 192);
+	}
+
+	void duplicateClipToAnotherTrack()
+	{
+		auto* bass = addInstrumentTrack("Bass");
+		auto* lead = addInstrumentTrack("Lead");
+		addMidiClip(bass, 0)->addNote(Note{TimePos{48}, TimePos{0}, 60}, false);
+		addMidiClip(lead, 384);
+		Engine::projectJournal()->clearJournal();
+
+		const auto result = ok("duplicate_clip", {{"clip", "tracks/\"Bass\"/clips/0"}, {"track", "tracks/\"Lead\""},
+			{"start", 0}, {"count", 2}});
+		const auto copies = result["copies"].toArray();
+		QCOMPARE(copies[0].toObject()["path"].toString(), QString("tracks/\"Lead\"/clips/0"));
+		QCOMPARE(copies[1].toObject()["path"].toString(), QString("tracks/\"Lead\"/clips/1"));
+		QCOMPARE(copies[0].toObject()["note_count"].toInt(), 1);
+		QCOMPARE(bass->numOfClips(), 1);
+		QCOMPARE(lead->numOfClips(), 3);
+		auto* copied = dynamic_cast<MidiClip*>(lead->getClip(0));
+		QCOMPARE(copied->getTrack(), static_cast<Track*>(lead));
+		QCOMPARE(copied->instrumentTrack(), lead);
+
+		// Overlaps are checked on the target track: 192..384 only touches the clip at 384
+		QCOMPARE(result["overlaps"].toArray().size(), 0);
+
+		// One undo step on the target track
+		Engine::projectJournal()->undo();
+		QVERIFY(!Engine::projectJournal()->canUndo());
+		QCOMPARE(lead->numOfClips(), 1);
+	}
+
+	void duplicateClipListsOverlaps()
+	{
+		auto* bass = addInstrumentTrack("Bass");
+		addMidiClip(bass, 0);
+		addMidiClip(bass, 288);
+		addMidiClip(bass, 576);
+		Engine::projectJournal()->clearJournal();
+
+		// The copy is 192..384. It overlaps the clip at 288 and touches the source.
+		const auto result = ok("duplicate_clip", {{"clip", "tracks/0/clips/0"}});
+		const auto copy = result["copies"].toArray()[0].toObject();
+		const auto overlaps = result["overlaps"].toArray();
+		QCOMPARE(overlaps.size(), 1);
+		const auto overlap = overlaps[0].toObject();
+		QCOMPARE(overlap["copy"].toObject()["handle"].toString(), copy["handle"].toString());
+		QCOMPARE(overlap["copy"].toObject()["path"].toString(), copy["path"].toString());
+		const auto clip = overlap["clip"].toObject();
+		QCOMPARE(clip["start"].toInt(), 288);
+		QCOMPARE(clip["length"].toInt(), 192);
+		QCOMPARE(clip["path"].toString(), QString("tracks/\"Bass\"/clips/2"));
+		QVERIFY(clip["handle"].toString().startsWith(m_api->gen() + ":clip:"));
+
+		// Nothing is removed
+		QCOMPARE(bass->numOfClips(), 4);
+	}
+
+	void duplicateClipIsOneSocketUndo()
+	{
+		auto* bass = addInstrumentTrack("Bass");
+		addMidiClip(bass, 0);
+		Engine::projectJournal()->clearJournal();
+
+		ok("duplicate_clip", {{"clip", "tracks/0/clips/0"}, {"count", 16}});
+		QCOMPARE(bass->numOfClips(), 17);
+		ok("undo");
+		QVERIFY(!Engine::projectJournal()->canUndo());
+		QCOMPARE(bass->numOfClips(), 1);
+		ok("redo");
+		QCOMPARE(bass->numOfClips(), 17);
+		QCOMPARE(bass->getClip(16)->startPosition().getTicks(), 16 * 192);
+	}
+
+	void duplicateClipBadParams()
+	{
+		addMidiClip(addInstrumentTrack("Bass"), 0);
+		addAutomationTrack("Auto");
+		addPatternTrack("Beat");
+		addPatternRow("Kick");
+		Engine::projectJournal()->clearJournal();
+
+		// A target track of another kind
+		for (const auto& track : {"tracks/\"Auto\"", "tracks/\"Beat\""})
+		{
+			const auto error = fail("duplicate_clip", {{"clip", "tracks/0/clips/0"}, {"track", track}});
+			QCOMPARE(error.code, int{ControlError::InvalidParams});
+			QCOMPARE(error.data["reason"].toString(), QString("wrong_track_type"));
+			QCOMPARE(error.data["param"].toString(), QString("track"));
+		}
+
+		// A Pattern Editor row as the target, and a Pattern Editor cell as the source
+		auto error = fail("duplicate_clip", {{"clip", "tracks/0/clips/0"}, {"track", "pattern_editor/0"}});
+		QCOMPARE(error.code, int{ControlError::NotAllowed});
+		QCOMPARE(error.data["reason"].toString(), QString("fixed_clip"));
+		QCOMPARE(error.data["param"].toString(), QString("track"));
+		error = fail("duplicate_clip", {{"clip", "pattern_editor/0/clips/0"}});
+		QCOMPARE(error.code, int{ControlError::NotAllowed});
+		QCOMPARE(error.data["reason"].toString(), QString("fixed_clip"));
+		QCOMPARE(error.data["param"].toString(), QString("clip"));
+
+		for (const auto& [param, value] : std::vector<std::pair<QString, QJsonValue>>{
+			{"count", 0}, {"count", 257}, {"count", 1.5}, {"count", "2"}, {"start", -1}, {"start", 1.5},
+			{"every", 4}})
+		{
+			error = fail("duplicate_clip", {{"clip", "tracks/0/clips/0"}, {param, value}});
+			QCOMPARE(error.code, int{ControlError::InvalidParams});
+			QCOMPARE(error.data["param"].toString(), param);
+		}
+		error = fail("duplicate_clip", {{"clip", "tracks/0"}});
+		QCOMPARE(error.data["reason"].toString(), QString("wrong_object"));
+		error = fail("duplicate_clip", {});
+		QCOMPARE(error.data["param"].toString(), QString("clip"));
+
+		// An error changes nothing
+		QCOMPARE(Engine::getSong()->tracks().front()->numOfClips(), 1);
+		QCOMPARE(Engine::patternStore()->tracks().front()->numOfClips(), 1);
+		QVERIFY(!Engine::projectJournal()->canUndo());
+
+		// count 256 is allowed
+		QCOMPARE(ok("duplicate_clip", {{"clip", "tracks/0/clips/0"}, {"count", 256}})["copies"].toArray().size(), 256);
+	}
+
 	void getAutomationNeedsAnAutomationClip()
 	{
 		addMidiClip(addInstrumentTrack("Bass"), 0);
@@ -6105,10 +6336,10 @@ private slots:
 			{"handle", lfo["handle"]}, {"path", "controllers/\"Wobble\""}, {"name", "Wobble"}}}));
 	}
 
-	void methodsListAllFiftyOneMethods()
+	void methodsListAllFiftyTwoMethods()
 	{
 		const auto methods = ControlApi::methods();
-		QCOMPARE(methods.size(), 51);
+		QCOMPARE(methods.size(), 52);
 		for (const auto* name : {"set_tempo", "transport", "set_loop", "undo", "redo", "save_project", "load_file",
 			"find_files", "add_pattern_track", "add_pattern_clip", "list_patterns", "set_steps",
 			"add_automation_track", "add_automation_clip", "get_automation", "set_automation",
@@ -6116,7 +6347,7 @@ private slots:
 			"list_mixer_channels", "add_mixer_channel", "rename_mixer_channel", "move_mixer_channel",
 			"remove_mixer_channel", "add_send", "remove_send", "set_controller_targets", "list_midi_devices",
 			"set_midi_devices", "set_midi_controller", "list_controllers", "add_controller", "rename_controller",
-			"remove_controller"})
+			"remove_controller", "duplicate_clip"})
 		{
 			QVERIFY2(methods.contains(name), name);
 		}

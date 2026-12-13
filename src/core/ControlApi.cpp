@@ -2540,6 +2540,92 @@ QJsonObject removeClip(const QJsonObject& raw, const Context& context)
 	return {{"removed", removed}};
 }
 
+//! Copies a Song Editor clip of any kind count times, end to end, to its own
+//! track or to another track of the same kind. Each copy is a full copy. The
+//! result lists the clips that a copy overlaps. One undo step removes all the copies.
+QJsonObject duplicateClip(const QJsonObject& raw, const Context& context)
+{
+	const auto params = Params(raw, {"clip", "count", "start", "track"});
+	const auto addressing = Addressing{context.gen};
+	const auto resolver = Resolver(context.gen, addressing);
+	auto* source = resolver.clip("clip", params.string("clip"));
+	if (isPatternCell(source))
+	{
+		fixedClip("clip", "A Pattern Editor clip cannot be copied. Copy the Pattern clip on the Pattern track.");
+	}
+
+	// Check everything first: an error changes nothing
+	auto* track = source->getTrack();
+	if (params.has("track"))
+	{
+		track = resolver.track("track", params.string("track"));
+		if (isPatternRow(track))
+		{
+			fixedClip("track", "A Pattern Editor row has one clip for each pattern. Copy to a Song Editor track.");
+		}
+		// Each clip kind has one track type: MIDI, automation, sample and Pattern
+		if (track->type() != source->getTrack()->type())
+		{
+			raiseParam("track", QString("This track cannot hold a %1 clip.").arg(clipKind(source)),
+				{{"reason", "wrong_track_type"}, {"type", trackType(track)}, {"kind", clipKind(source)}});
+		}
+	}
+	const auto count = params.has("count") ? params.integerInRange("count", 1, 256) : 1;
+	const auto length = static_cast<int>(source->length().getTicks());
+	const auto first = params.has("start")
+		? params.integer("start", 0)
+		: static_cast<int>(source->startPosition().getTicks()) + length;
+
+	// The GUI paste does the same: it makes a clip on the target track and
+	// restores the saved state into it. A clone would keep the track of the
+	// source (the MidiClip copy constructor keeps m_instrumentTrack).
+	auto doc = QDomDocument{};
+	auto root = doc.createElement("root");
+	doc.appendChild(root);
+	const auto state = source->saveState(doc, root);
+
+	// One checkpoint on the target track, as the GUI takes before a paste. The
+	// copies themselves add no undo steps.
+	track->addJournalCheckPoint();
+	auto copies = std::vector<Clip*>{};
+	{
+		const auto paused = pauseJournalling();
+		for (auto i = 0; i < count; ++i)
+		{
+			const auto position = TimePos{first + i * length};
+			auto* copy = track->createClip(position);
+			copy->restoreState(state);
+			// restoreState also sets the start of the source
+			copy->movePosition(position);
+			copies.push_back(copy);
+		}
+	}
+	// An automation copy links to its knobs by their ids
+	AutomationClip::resolveAllIDs();
+	Engine::getSong()->setModified();
+
+	auto copyList = QJsonArray{};
+	auto overlaps = QJsonArray{};
+	const auto clips = timelineClips(track);
+	for (auto* copy : copies)
+	{
+		copyList.append(clipEntry(addressing, copy, clipIndex(copy)));
+		// A clip that only touches the copy is not an overlap
+		for (auto* clip : clips)
+		{
+			if (std::find(copies.begin(), copies.end(), clip) != copies.end()) { continue; }
+			if (clip->startPosition() < copy->endPosition() && copy->startPosition() < clip->endPosition())
+			{
+				auto entry = addressing.ref(clip);
+				entry["start"] = static_cast<int>(clip->startPosition().getTicks());
+				entry["length"] = static_cast<int>(clip->length().getTicks());
+				overlaps.append(QJsonObject{{"copy", addressing.ref(copy)}, {"clip", entry}});
+			}
+		}
+	}
+	return {{"source", addressing.ref(source)}, {"copies", copyList}, {"overlaps", overlaps}};
+}
+
 //! Adds a pattern track to the Song Editor. It is a new pattern: each Pattern
 //! Editor row gets one clip for it. Cannot be undone, the same as in the GUI.
 QJsonObject addPatternTrack(const QJsonObject& raw, const Context& context)
@@ -5491,6 +5577,7 @@ const std::map<QString, Method>& methodTable()
 		{"rename_track", renameTrack},
 		{"load_file", loadFile},
 		{"add_midi_clip", addMidiClip},
+		{"duplicate_clip", duplicateClip},
 		{"add_pattern_track", addPatternTrack},
 		{"add_pattern_clip", addPatternClip},
 		{"list_patterns", listPatterns},
