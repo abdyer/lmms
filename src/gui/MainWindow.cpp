@@ -1307,6 +1307,13 @@ void MainWindow::startControlServer(const QString& name)
 		},
 	});
 
+	// open_project refuses a recovered song as mayChangeProject() asks about it.
+	// Its 'discard' ends the recovered session, as the "Discard" answer does.
+	server->api().setSessionHooks({
+		[this] { return getSession() == SessionState::Recover; },
+		[this] { sessionCleanup(); },
+	});
+
 	if (!server->listen())
 	{
 		const QString reason = server->errorString();
