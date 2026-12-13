@@ -7296,6 +7296,38 @@ private slots:
 			QJsonObject{{"handle", macro["handle"]}, {"path", macro["path"]}, {"name", "Filter"}, {"kind", "macro"}}}));
 	}
 
+	//! add_controller checks the kind and the knobs of the kind, and adds nothing on an error
+	void addMacroControllerErrorsAndKnobs()
+	{
+		auto error = fail("add_controller", {{"name", "X"}, {"kind", "xy"}});
+		QCOMPARE(reason(error), QString("unknown_kind"));
+		QCOMPARE(error.data["param"].toString(), QString("kind"));
+		QCOMPARE(error.data["kinds"].toArray(), (QJsonArray{"lfo", "macro"}));
+		error = fail("add_controller", {{"name", "X"}, {"kind", "macro"}, {"knobs", QJsonObject{{"Base value", 0.5}}}});
+		QCOMPARE(reason(error), QString("unknown_knob"));
+		QCOMPARE(error.data["names"].toArray(), QJsonArray{"Value"});
+		error = fail("add_controller", {{"name", "X"}, {"kind", "macro"}, {"knobs", QJsonObject{{"Value", 2}}}});
+		QCOMPARE(reason(error), QString("out_of_range"));
+		error = fail("add_controller", {{"name", "X"}, {"knobs", QJsonObject{{"Value", 0.5}}}});
+		QCOMPARE(reason(error), QString("unknown_knob"));
+		QCOMPARE(Engine::getSong()->controllers().size(), std::size_t{0});
+
+		const auto macro = ok("add_controller", {{"name", "Filter"}, {"kind", "macro"},
+			{"knobs", QJsonObject{{"Value", 0.25}}}});
+		QCOMPARE(macro["knobs"].toObject(), (QJsonObject{{"Value", 0.25}}));
+		const auto value = QString("controllers/\"Filter\"/knobs/\"Value\"");
+		const auto knob = ok("list_params", {{"target", value}})["knobs"].toArray()[0].toObject();
+		QCOMPARE(knob["value"].toDouble(), 0.25);
+		QCOMPARE(knob["min"].toDouble(), 0.0);
+		QCOMPARE(knob["max"].toDouble(), 1.0);
+		QVERIFY(knob["description"].toString().contains("Macro"));
+
+		const auto renamed = ok("rename_controller", {{"controller", macro["handle"]}, {"name", "Cutoff"}});
+		QCOMPARE(renamed["kind"].toString(), QString("macro"));
+		QCOMPARE(renamed["old_name"].toString(), QString("Filter"));
+		QCOMPARE(renamed["path"].toString(), QString("controllers/\"Cutoff\""));
+	}
+
 	void methodsListAllFiftyTwoMethods()
 	{
 		const auto methods = ControlApi::methods();

@@ -38,6 +38,7 @@
 #include "InstrumentSoundShaping.h"
 #include "InstrumentTrack.h"
 #include "LfoController.h"
+#include "MacroController.h"
 #include "TempoSyncKnobModel.h"
 
 namespace lmms
@@ -368,6 +369,12 @@ std::vector<Entry> makeTable()
 			.options = {"Sine", "Triangle", "Saw", "Square", "Moog saw", "Exponential", "White noise"}},
 		{.plugin = "lfocontroller", .text = "Frequency Multiplier", .options = {"1x", "100x", "1/100x"},
 			.description = "100x divides the period of \"Oscillator speed\" by 100. 1/100x multiplies it by 100."},
+
+		// --- Macros of the Controller Rack ---------------------------------------
+		{.plugin = "macrocontroller", .text = "Value",
+			.description = "The value of the Macro, from 0 to 1. Its targets follow it over their link ranges. "
+				"set_param, an automation clip and the MIDI input of the Macro (set_midi_controller on this knob) "
+				"can move it. The last write wins."},
 	};
 }
 
@@ -465,6 +472,13 @@ KnobOwner ownerOf(const AutomatableModel* knob)
 		if (qobject_cast<const LfoController*>(o))
 		{
 			owner.plugin = "lfocontroller";
+			owner.known = true;
+			return owner;
+		}
+		// A Macro is not a plugin. The table uses the name "macrocontroller" for it.
+		if (qobject_cast<const MacroController*>(o))
+		{
+			owner.plugin = "macrocontroller";
 			owner.known = true;
 			return owner;
 		}
