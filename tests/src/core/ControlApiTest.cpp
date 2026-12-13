@@ -7328,6 +7328,54 @@ private slots:
 		QCOMPARE(renamed["path"].toString(), QString("controllers/\"Cutoff\""));
 	}
 
+	//! The targets of a Macro follow "Value" over their link ranges. A change of
+	//! "Value" gets to the targets as a ramp over one period.
+	void macroTargetsFollowValue()
+	{
+		auto* bass = addInstrumentTrack("Bass");
+		const auto macro = ok("add_controller", {{"name", "Filter"}, {"kind", "macro"},
+			{"knobs", QJsonObject{{"Value", 0.5}}}});
+		const auto volume = QString("tracks/\"Bass\"/knobs/\"Volume\"");
+		const auto panning = QString("tracks/\"Bass\"/knobs/\"Panning\"");
+		const auto value = QString("controllers/\"Filter\"/knobs/\"Value\"");
+		Engine::projectJournal()->clearJournal();
+
+		const auto result = ok("set_controller_targets", {{"controller", macro["path"]}, {"add", QJsonArray{
+			QJsonObject{{"knob", volume}, {"min", 40}, {"max", 120}}, panning}}});
+		QCOMPARE(result["linked"].toInt(), 2);
+		QCOMPARE(result["controller"].toObject(), (QJsonObject{{"handle", macro["handle"]}, {"path", macro["path"]}}));
+		QVERIFY(!Engine::projectJournal()->canUndo());
+		// 40 + (120 - 40) * 0.5
+		QCOMPARE(steadyValue(bass->volumeModel()), 80.f);
+		QCOMPARE(steadyValue(bass->panningModel()), 0.f);
+		QCOMPARE(knobController(volume), (QJsonObject{{"kind", "macro"}, {"name", "Filter"},
+			{"handle", macro["handle"]}, {"path", macro["path"]}}));
+		QCOMPARE(lfoTargets(macro["path"].toString()), (QStringList{panning, volume}));
+
+		// set_param on "Value" is one undo step and moves the targets
+		ok("set_param", {{"knob", value}, {"value", 1}});
+		QVERIFY(Engine::projectJournal()->canUndo());
+		const auto ramp = bufferValues(bass->volumeModel());
+		QVERIFY(ramp.size() > 2);
+		QVERIFY(ramp.front() < 82.f);
+		// The ramp stops one step before the end value, as for a MIDI link
+		QVERIFY(ramp.back() > 119.f && ramp.back() < 120.f);
+		QVERIFY(std::is_sorted(ramp.begin(), ramp.end()));
+		QCOMPARE(steadyValue(bass->volumeModel()), 120.f);
+		QCOMPARE(steadyValue(bass->panningModel()), 100.f);
+		for (const auto v : bufferValues(bass->volumeModel())) { QCOMPARE(v, 120.f); }
+
+		// A controlled knob refuses set_param and names the Macro
+		const auto error = fail("set_param", {{"knob", volume}, {"value", 10}});
+		QCOMPARE(reason(error), QString("controlled"));
+		QCOMPARE(error.data["controller"].toObject()["kind"].toString(), QString("macro"));
+
+		// The removal of the Macro cuts the links
+		const auto removed = ok("remove_controller", {{"controller", macro["path"]}});
+		QCOMPARE(removed["targets"].toArray().size(), 2);
+		QVERIFY(!bass->volumeModel()->controllerConnection());
+	}
+
 	void methodsListAllFiftyTwoMethods()
 	{
 		const auto methods = ControlApi::methods();
