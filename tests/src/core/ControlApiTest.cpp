@@ -7541,6 +7541,91 @@ private slots:
 		QCOMPARE(steadyValue(bass->volumeModel()), 100.f);
 	}
 
+	//! The loop check follows the links of Macros. A Macro can control the knobs
+	//! of an LFO, and an LFO can control the "Value" of a Macro.
+	void macroLoopsAndLinksOnValue()
+	{
+		useFakeMidi();
+		addMidiTrack("Bass");
+		auto* bass = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks().front());
+		const auto apc = QString("APC Key 25:APC Key 25");
+		ok("add_controller", {{"name", "A"}, {"kind", "macro"}});
+		ok("add_controller", {{"name", "B"}, {"kind", "macro"}});
+		ok("add_controller", {{"name", "Wobble"}});
+		const auto a = QString("controllers/\"A\"");
+		const auto b = QString("controllers/\"B\"");
+		const auto wobble = QString("controllers/\"Wobble\"");
+		const auto aValue = a + "/knobs/\"Value\"";
+		const auto bValue = b + "/knobs/\"Value\"";
+
+		// A Macro on its own "Value"
+		QCOMPARE(reason(fail("set_controller_targets", {{"controller", a}, {"add", QJsonArray{aValue}}})),
+			QString("controller_loop"));
+		// A -> B and then B -> A
+		ok("set_controller_targets", {{"controller", a}, {"add", QJsonArray{bValue}}});
+		QCOMPARE(controllerPath(bValue), a);
+		QCOMPARE(reason(fail("set_controller_targets", {{"controller", b}, {"add", QJsonArray{aValue}}})),
+			QString("controller_loop"));
+		// B -> Wobble "Base value", and then Wobble -> A closes the loop A -> B -> Wobble -> A
+		ok("set_controller_targets", {{"controller", b}, {"add", QJsonArray{wobble + "/knobs/\"Base value\""}}});
+		QCOMPARE(reason(fail("set_controller_targets", {{"controller", wobble}, {"add", QJsonArray{aValue}}})),
+			QString("controller_loop"));
+
+		// A Macro can control a knob of an LFO
+		ok("set_controller_targets", {{"controller", a}, {"add", QJsonArray{wobble + "/knobs/\"Oscillator speed\""}}});
+		QCOMPARE(controllerPath(wobble + "/knobs/\"Oscillator speed\""), a);
+
+		// An LFO on the "Value" of a Macro with no loop. Then set_param on "Value"
+		// is refused, and the MIDI input has no effect.
+		ok("add_controller", {{"name", "C"}, {"kind", "macro"}});
+		ok("add_controller", {{"name", "Drift"}});
+		const auto c = QString("controllers/\"C\"");
+		const auto cValue = c + "/knobs/\"Value\"";
+		ok("set_param", {{"knob", "controllers/\"Drift\"/knobs/\"Oscillator amount\""}, {"value", 0}});
+		ok("set_param", {{"knob", "controllers/\"Drift\"/knobs/\"Base value\""}, {"value", 0.25}});
+		ok("set_controller_targets", {{"controller", "controllers/\"Drift\""}, {"add", QJsonArray{cValue}}});
+		ok("set_controller_targets", {{"controller", c}, {"add", QJsonArray{"tracks/\"Bass\"/knobs/\"Panning\""}}});
+		QCOMPARE(reason(fail("set_param", {{"knob", cValue}, {"value", 1}})), QString("controlled"));
+		ok("set_midi_controller", {{"knob", cValue}, {"cc", 48}, {"channel", 1}, {"device", apc}});
+		sendCc(apc, 1, 48, 127);
+		// -100 + 200 * 0.25
+		QCOMPARE(steadyValue(bass->panningModel()), -50.f);
+	}
+
+	//! A socket undo of an unrelated edit keeps the links of a Macro
+	void macroLinksStayAfterSocketUndo()
+	{
+		auto* bass = addInstrumentTrack("Bass");
+		ok("add_controller", {{"name", "Filter"}, {"kind", "macro"}});
+		auto* macro = Engine::getSong()->controllers()[0];
+		ok("set_controller_targets", {{"controller", "controllers/\"Filter\""}, {"add", QJsonArray{
+			QJsonObject{{"knob", "tracks/\"Bass\"/knobs/\"Volume\""}, {"min", 40}, {"max", 120}}}}});
+		Engine::projectJournal()->clearJournal();
+		ok("rename_track", {{"track", "tracks/\"Bass\""}, {"name", "Bass 2"}});
+		ok("undo");
+		QCOMPARE(bass->volumeModel()->controllerConnection()->getController(), macro);
+		QCOMPARE(macro->connectionCount(), 1);
+		QCOMPARE(linkRange("tracks/\"Bass\"/knobs/\"Volume\""), (QJsonObject{{"min", 40}, {"max", 120}}));
+	}
+
+	//! An automation clip moves the "Value" of a Macro, and the removal of the
+	//! Macro lists the clip
+	void macroValueAutomation()
+	{
+		auto* bass = addInstrumentTrack("Bass");
+		ok("add_controller", {{"name", "Filter"}, {"kind", "macro"}});
+		const auto value = QString("controllers/\"Filter\"/knobs/\"Value\"");
+		ok("set_controller_targets", {{"controller", "controllers/\"Filter\""},
+			{"add", QJsonArray{"tracks/\"Bass\"/knobs/\"Volume\""}}});
+		auto* clip = addAutomationClip(addAutomationTrack("Auto"), 0);
+		ok("set_automation_targets", {{"clip", "tracks/1/clips/0"}, {"add", QJsonArray{value}}});
+		QCOMPARE(clip->objects().size(), std::size_t{1});
+		const auto removed = ok("remove_controller", {{"controller", "controllers/\"Filter\""}});
+		QCOMPARE(removed["automation_to_check"].toArray().size(), 1);
+		QVERIFY(clip->objects().empty());
+		QVERIFY(!bass->volumeModel()->controllerConnection());
+	}
+
 	void methodsListAllFiftyTwoMethods()
 	{
 		const auto methods = ControlApi::methods();
