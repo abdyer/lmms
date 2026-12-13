@@ -2547,7 +2547,8 @@ private slots:
 		QCOMPARE(macro["kind"].toString(), QString("macro"));
 		QCOMPARE(macro["name"].toString(), QString("Filter"));
 		QCOMPARE(macro["knobs"].toObject(), (QJsonObject{{"Value", 0.75}}));
-		QCOMPARE(macro["midi"].toObject(), (QJsonObject{{"cc", 48}, {"channel", 1}, {"inputs", QJsonArray{apc}}}));
+		QCOMPARE(macro["midi"].toObject(), (QJsonObject{{"cc", 48}, {"channel", 1}, {"inputs", QJsonArray{apc}},
+			{"missing", QJsonArray{}}}));
 		const auto targets = macro["targets"].toArray();
 		QCOMPARE(targets.size(), 1);
 		QCOMPARE(targets[0].toObject()["min"].toInt(), 40);
@@ -7720,7 +7721,7 @@ private slots:
 		QCOMPARE(result["knob"].toObject()["path"].toString(), value);
 		QCOMPARE(result["controller"].toObject()["kind"].toString(), QString("macro"));
 		QCOMPARE(result["controller"].toObject()["path"], macro["path"]);
-		const auto midi = QJsonObject{{"cc", 48}, {"channel", 1}, {"inputs", QJsonArray{apc}}};
+		const auto midi = QJsonObject{{"cc", 48}, {"channel", 1}, {"inputs", QJsonArray{apc}}, {"missing", QJsonArray{}}};
 		QCOMPARE(result["midi"].toObject(), midi);
 		QVERIFY(result["replaced"].isNull());
 		QCOMPARE(ok("list_controllers")["controllers"].toArray()[0].toObject()["midi"].toObject(), midi);
@@ -7817,7 +7818,8 @@ private slots:
 		QCOMPARE(entry["kind"].toString(), QString("macro"));
 		QCOMPARE(entry["name"].toString(), QString("Filter"));
 		QCOMPARE(entry["knobs"].toObject(), (QJsonObject{{"Value", 0.75}}));
-		QCOMPARE(entry["midi"].toObject(), (QJsonObject{{"cc", 48}, {"channel", 1}, {"inputs", QJsonArray{apc}}}));
+		QCOMPARE(entry["midi"].toObject(), (QJsonObject{{"cc", 48}, {"channel", 1}, {"inputs", QJsonArray{apc}},
+			{"missing", QJsonArray{}}}));
 		QCOMPARE(entry["targets"].toArray().size(), 1);
 		QCOMPARE(entry["targets"].toArray()[0].toObject()["min"].toInt(), 40);
 		QCOMPARE(entry["targets"].toArray()[0].toObject()["max"].toInt(), 120);
@@ -7855,6 +7857,112 @@ private slots:
 		QCOMPARE(entry["knobs"].toObject()["Oscillator amount"].toDouble(), 0.0);
 		auto* bass = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks().front());
 		QCOMPARE(steadyValue(bass->volumeModel()), 100.f);
+	}
+
+	//! The saved "midi_inputs" of the one controller of a saved song
+	QString savedMacroInputs(const QString& file)
+	{
+		ok("save_project", {{"path", file}});
+		auto doc = QDomDocument{};
+		return savedController(doc, file).attribute("midi_inputs");
+	}
+
+	//! The "midi" object of the first rack controller in list_controllers
+	QJsonObject listedMacroMidi()
+	{
+		return ok("list_controllers")["controllers"].toArray()[0].toObject()["midi"].toObject();
+	}
+
+	//! A Macro keeps a saved device that is not connected at load. It shows the
+	//! device in "missing", saves it again, and connects it when it comes.
+	void macroKeepsMissingDevice()
+	{
+		QTemporaryDir dir;
+		const auto file = dir.filePath("macro.mmp");
+		saveMacroSong(file);
+		const auto apc = QString("APC Key 25:APC Key 25");
+		const auto iac = QString("IAC Driver:Bus 1");
+
+		m_midi->setInputs({iac, "Synth, Port 1"});
+		Engine::getSong()->createNewProject();
+		Engine::getSong()->loadProject(file);
+		QCOMPARE(listedMacroMidi(), (QJsonObject{{"cc", 48}, {"channel", 1}, {"inputs", QJsonArray{}},
+			{"missing", QJsonArray{apc}}}));
+		const auto again = dir.filePath("again.mmp");
+		QCOMPARE(savedMacroInputs(again), apc);
+
+		// The device comes back: the Macro connects it
+		m_midi->setInputs({apc, iac});
+		QCOMPARE(listedMacroMidi(), (QJsonObject{{"cc", 48}, {"channel", 1}, {"inputs", QJsonArray{apc}},
+			{"missing", QJsonArray{}}}));
+		auto* bass = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks().front());
+		sendCc(apc, 1, 48, 0);
+		QCOMPARE(steadyValue(bass->volumeModel()), 40.f);
+		QCOMPARE(savedMacroInputs(again), apc);
+	}
+
+	//! A connected device of a Macro that leaves the device list is kept as missing
+	void macroKeepsDeviceThatLeaves()
+	{
+		QTemporaryDir dir;
+		saveMacroSong(dir.filePath("macro.mmp"));
+		const auto apc = QString("APC Key 25:APC Key 25");
+		const auto iac = QString("IAC Driver:Bus 1");
+		const auto value = QString("controllers/\"Filter\"/knobs/\"Value\"");
+		ok("set_midi_controller", {{"knob", value}, {"cc", 48}, {"channel", 1}});
+		QCOMPARE(listedMacroMidi()["inputs"].toArray(), (QJsonArray{apc, iac, "Synth, Port 1"}));
+
+		m_midi->setInputs({iac});
+		QCOMPARE(listedMacroMidi()["inputs"].toArray(), QJsonArray{iac});
+		QCOMPARE(listedMacroMidi()["missing"].toArray(), (QJsonArray{apc, "Synth", " Port 1"}));
+		const auto file = dir.filePath("again.mmp");
+		QCOMPARE(savedMacroInputs(file), QString("%1,%2,Synth, Port 1").arg(apc, iac));
+
+		// The kept names load again in their saved order, with the connected one too
+		Engine::getSong()->createNewProject();
+		Engine::getSong()->loadProject(file);
+		QCOMPARE(listedMacroMidi()["inputs"].toArray(), QJsonArray{iac});
+		QCOMPARE(listedMacroMidi()["missing"].toArray(), (QJsonArray{apc, "Synth", " Port 1"}));
+		m_midi->setInputs({iac, "Synth, Port 1"});
+		QCOMPARE(listedMacroMidi()["inputs"].toArray(), (QJsonArray{iac, "Synth, Port 1"}));
+		QCOMPARE(listedMacroMidi()["missing"].toArray(), QJsonArray{apc});
+	}
+
+	//! set_midi_controller on "Value" replaces the whole input: the kept names go.
+	//! "replaced" shows them. A null CC also removes them.
+	void macroInputDropsMissingDevices()
+	{
+		QTemporaryDir dir;
+		const auto file = dir.filePath("macro.mmp");
+		saveMacroSong(file);
+		const auto apc = QString("APC Key 25:APC Key 25");
+		const auto iac = QString("IAC Driver:Bus 1");
+		const auto value = QString("controllers/\"Filter\"/knobs/\"Value\"");
+
+		m_midi->setInputs({iac});
+		Engine::getSong()->createNewProject();
+		Engine::getSong()->loadProject(file);
+		auto result = ok("set_midi_controller", {{"knob", value}, {"cc", 49}});
+		QCOMPARE(result["replaced"].toObject(), (QJsonObject{{"cc", 48}, {"channel", 1}, {"inputs", QJsonArray{}},
+			{"missing", QJsonArray{apc}}}));
+		QCOMPARE(result["midi"].toObject(), (QJsonObject{{"cc", 49}, {"channel", 0}, {"inputs", QJsonArray{iac}},
+			{"missing", QJsonArray{}}}));
+		QCOMPARE(savedMacroInputs(dir.filePath("again.mmp")), iac);
+		m_midi->setInputs({apc, iac});
+		QCOMPARE(listedMacroMidi()["inputs"].toArray(), QJsonArray{iac});
+
+		// A device that is not in the list stays an error
+		QCOMPARE(reason(fail("set_midi_controller", {{"knob", value}, {"cc", 49}, {"device", "Gone"}})),
+			QString("unknown_midi_device"));
+
+		Engine::getSong()->createNewProject();
+		m_midi->setInputs({iac});
+		Engine::getSong()->loadProject(file);
+		result = ok("set_midi_controller", {{"knob", value}, {"cc", QJsonValue::Null}});
+		QCOMPARE(result["replaced"].toObject()["missing"].toArray(), QJsonArray{apc});
+		QVERIFY(result["midi"].isNull());
+		m_midi->setInputs({apc, iac});
+		QVERIFY(ok("list_controllers")["controllers"].toArray()[0].toObject()["midi"].isNull());
 	}
 
 	//! The loop check follows the links of Macros. A Macro can control the knobs

@@ -5299,7 +5299,9 @@ QJsonObject setControllerTargets(const QJsonObject& raw, const Context& context)
 	};
 }
 
-//! The "midi" object of a Macro in list_controllers: its MIDI input, or null
+//! The "midi" object of a Macro in list_controllers: its MIDI input, or null.
+//! "inputs" are the connected devices. "missing" are the chosen devices that are
+//! not in the device list now: the Macro keeps them and connects them when they come.
 QJsonValue macroMidiInput(const MacroController* macro)
 {
 	if (!macro->hasMidiInput()) { return QJsonValue::Null; }
@@ -5307,6 +5309,7 @@ QJsonValue macroMidiInput(const MacroController* macro)
 		{"cc", macro->midiCc()},
 		{"channel", macro->midiChannel()},
 		{"inputs", QJsonArray::fromStringList(macro->midiInputs())},
+		{"missing", QJsonArray::fromStringList(macro->missingMidiInputs())},
 	};
 }
 

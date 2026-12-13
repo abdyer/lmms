@@ -28,6 +28,7 @@
 
 #include "AudioEngine.h"
 #include "Engine.h"
+#include "MidiClient.h"
 #include "MidiController.h"
 #include "MidiEvent.h"
 #include "ProjectJournal.h"
@@ -57,6 +58,10 @@ MacroController::MacroController(Model* parent) :
 	setSampleExact(true);
 	// A new MIDI port has no device. Thus the Macro has no MIDI input yet.
 	m_midiPort.setInputController(MidiController::NONE);
+
+	// The MIDI port connected first, so it has the new device list when this slot runs
+	auto* client = Engine::audioEngine()->midiClient();
+	if (!client->isRaw()) { client->connectRPChanged(this, SLOT(connectChosenDevices())); }
 }
 
 
@@ -100,7 +105,29 @@ QStringList MacroController::midiInputs() const
 
 
 
+QStringList MacroController::missingMidiInputs() const
+{
+	// Remove the names in the device list from the saved form. The rest is missing.
+	auto rest = QString(',' + m_chosenInputs + ',');
+	for (const auto& device : m_midiPort.readablePorts().keys())
+	{
+		rest.replace(',' + device + ',', ",");
+	}
+	return rest.split(',', Qt::SkipEmptyParts);
+}
+
+
+
+
 void MacroController::setMidiInput(int cc, int channel, const QStringList& devices)
+{
+	setMidiInput(cc, channel, devices.join(','));
+}
+
+
+
+
+void MacroController::setMidiInput(int cc, int channel, const QString& chosenInputs)
 {
 	// The MIDI input makes no undo step
 	auto* journal = Engine::projectJournal();
@@ -108,11 +135,22 @@ void MacroController::setMidiInput(int cc, int channel, const QStringList& devic
 	journal->setJournalling(false);
 	m_midiPort.setInputController(cc);
 	m_midiPort.setInputChannel(channel);
+	m_chosenInputs = chosenInputs;
+	connectChosenDevices();
+	journal->setJournalling(journalling);
+}
+
+
+
+
+void MacroController::connectChosenDevices()
+{
+	// The render thread reads the port subscriptions. The mutex is recursive.
+	const auto guard = Engine::audioEngine()->requestChangesGuard();
 	for (const auto& device : m_midiPort.readablePorts().keys())
 	{
-		m_midiPort.subscribeReadablePort(device, devices.contains(device));
+		m_midiPort.subscribeReadablePort(device, isInSavedList(m_chosenInputs, device));
 	}
-	journal->setJournalling(journalling);
 }
 
 
@@ -120,7 +158,7 @@ void MacroController::setMidiInput(int cc, int channel, const QStringList& devic
 
 void MacroController::removeMidiInput()
 {
-	setMidiInput(MidiController::NONE, 0, {});
+	setMidiInput(MidiController::NONE, 0, QString{});
 }
 
 
@@ -175,7 +213,8 @@ void MacroController::saveSettings(QDomDocument& doc, QDomElement& element)
 	{
 		element.setAttribute("midi_cc", midiCc());
 		element.setAttribute("midi_channel", midiChannel());
-		element.setAttribute("midi_inputs", midiInputs().join(','));
+		// The missing devices too, so that a save does not erase them
+		element.setAttribute("midi_inputs", m_chosenInputs);
 	}
 }
 
@@ -195,14 +234,10 @@ void MacroController::loadSettings(const QDomElement& element)
 		removeMidiInput();
 		return;
 	}
-	const auto saved = element.attribute("midi_inputs");
-	auto devices = QStringList{};
-	for (const auto& device : m_midiPort.readablePorts().keys())
-	{
-		if (isInSavedList(saved, device)) { devices << device; }
-	}
+	// Keep the saved devices that are not connected now (unlike a MIDI port)
 	setMidiInput(std::clamp(element.attribute("midi_cc").toInt(), 0, MidiControllerCount - 1),
-		std::clamp(element.attribute("midi_channel").toInt(), 0, MidiChannelCount), devices);
+		std::clamp(element.attribute("midi_channel").toInt(), 0, MidiChannelCount),
+		element.attribute("midi_inputs"));
 }
 
 
