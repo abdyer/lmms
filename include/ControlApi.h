@@ -118,6 +118,20 @@ public:
 	//! connects the solo knobs to Mixer::toggledSolo(), so the methods do not call it.
 	void setMixerViewHooks(MixerViewHooks hooks) { m_mixerViewHooks = std::move(hooks); }
 
+	//! The functions that read and end a recovered session (a song that LMMS
+	//! recovered after a crash and that is not saved yet). The GUI sets them.
+	//! Without them, the session is never a recovered session.
+	struct SessionHooks
+	{
+		//! True if the session is a recovered session
+		std::function<bool()> isRecovered;
+		//! Ends the recovered session, as the "Discard" answer in the GUI does
+		std::function<void()> discardRecovery;
+	};
+
+	//! Sets the session hooks. open_project uses them.
+	void setSessionHooks(SessionHooks hooks) { m_sessionHooks = std::move(hooks); }
+
 private:
 	void newGen();
 
@@ -127,6 +141,7 @@ private:
 	std::shared_ptr<ControllerLinkStore> m_links;
 	std::function<void(Track*)> m_trackViewRemover;
 	MixerViewHooks m_mixerViewHooks;
+	SessionHooks m_sessionHooks;
 };
 
 } // namespace lmms
