@@ -357,6 +357,9 @@ protected:
 
 
 private:
+	//! Reads the range of the link from the attributes of the link element
+	void loadLinkRange(const QDomElement& link);
+
 	// dynamicCast implementation
 	template<class Target>
 	struct DCastVisitor : public ModelVisitor

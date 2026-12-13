@@ -5650,6 +5650,112 @@ private slots:
 		QCOMPARE(linkRange(volume), (QJsonObject{{"min", 60}, {"max", 200}}));
 	}
 
+	//! The link elements of a knob in a saved song, by the element name of the knob
+	static QList<QDomElement> savedLinks(const QString& file, const QString& name)
+	{
+		auto doc = QDomDocument{};
+		QFile in(file);
+		[&] { QVERIFY(in.open(QIODevice::ReadOnly)); }();
+		[&] { QVERIFY(bool(doc.setContent(&in))); }();
+		auto out = QList<QDomElement>{};
+		const auto connections = doc.elementsByTagName("connection");
+		for (auto i = 0; i < connections.size(); ++i)
+		{
+			const auto link = connections.at(i).toElement().firstChildElement(name);
+			if (!link.isNull()) { out << link; }
+		}
+		return out;
+	}
+
+	//! Ranges save as attributes on the link element, only when they are not
+	//! the full range, and load again. A MIDI link keeps its controller child.
+	void linkRangeStaysAfterSaveAndLoad()
+	{
+		useFakeMidi();
+		newProjectWithNoFile();
+		addMidiTrack("Bass");
+		addMidiTrack("Lead");
+		constantWobble(0.25f);
+		const auto bassVolume = QString("tracks/\"Bass\"/knobs/\"Volume\"");
+		const auto bassPanning = QString("tracks/\"Bass\"/knobs/\"Panning\"");
+		const auto leadVolume = QString("tracks/\"Lead\"/knobs/\"Volume\"");
+		ok("set_controller_targets", {{"controller", "controllers/\"Wobble\""}, {"add", QJsonArray{
+			QJsonObject{{"knob", bassVolume}, {"min", 150}, {"max", 50}}, bassPanning}}});
+		ok("set_midi_controller", {{"knob", leadVolume}, {"cc", 48}, {"min", 20}, {"max", 140}});
+		QTemporaryDir dir;
+		const auto file = dir.filePath("ranges.mmp");
+		ok("save_project", {{"path", file}});
+
+		const auto volumes = savedLinks(file, "vol");
+		QCOMPARE(volumes.size(), 2);
+		for (const auto& link : volumes)
+		{
+			QVERIFY(link.hasAttribute("range_min") && link.hasAttribute("range_max"));
+		}
+		const auto midi = volumes[0].hasAttribute("id") ? volumes[1] : volumes[0];
+		QCOMPARE(midi.attribute("range_min").toFloat(), 20.f);
+		QCOMPARE(midi.attribute("range_max").toFloat(), 140.f);
+		QVERIFY(!midi.firstChildElement().isNull());
+		// A link over the full range saves as before
+		const auto pannings = savedLinks(file, "pan");
+		QCOMPARE(pannings.size(), 1);
+		QVERIFY(!pannings[0].hasAttribute("range_min") && !pannings[0].hasAttribute("range_max"));
+
+		Engine::getSong()->createNewProject();
+		Engine::getSong()->loadProject(file);
+		QCOMPARE(linkRange(bassVolume), (QJsonObject{{"min", 150}, {"max", 50}}));
+		QCOMPARE(linkRange(bassPanning), (QJsonObject{{"min", -100}, {"max", 100}}));
+		QCOMPARE(linkRange(leadVolume), (QJsonObject{{"min", 20}, {"max", 140}}));
+		auto* bass = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks().front());
+		QCOMPARE(steadyValue(bass->volumeModel()), 125.f);
+	}
+
+	//! A range in a file never makes a load fail. A missing end is the limit, a
+	//! value outside the limits is clamped, and equal ends are accepted.
+	void linkRangeLoadIsLenient()
+	{
+		newProjectWithNoFile();
+		addInstrumentTrack("Bass");
+		addInstrumentTrack("Lead");
+		addInstrumentTrack("Pad");
+		constantWobble(0.5f);
+		ok("set_controller_targets", {{"controller", "controllers/\"Wobble\""}, {"add", QJsonArray{
+			"tracks/\"Bass\"/knobs/\"Volume\"", "tracks/\"Lead\"/knobs/\"Volume\"", "tracks/\"Pad\"/knobs/\"Volume\""}}});
+		QTemporaryDir dir;
+		const auto file = dir.filePath("hand.mmp");
+		ok("save_project", {{"path", file}});
+
+		// Edit the file as a person or another program can
+		auto doc = QDomDocument{};
+		{
+			QFile in(file);
+			QVERIFY(in.open(QIODevice::ReadOnly));
+			QVERIFY(bool(doc.setContent(&in)));
+		}
+		const auto tracks = doc.elementsByTagName("track");
+		for (auto i = 0; i < tracks.size(); ++i)
+		{
+			const auto track = tracks.at(i).toElement();
+			auto link = track.elementsByTagName("connection").at(0).toElement().firstChildElement("vol");
+			if (track.attribute("name") == "Bass") { link.setAttribute("range_max", "50"); }
+			if (track.attribute("name") == "Lead") { link.setAttribute("range_min", "-30"); link.setAttribute("range_max", "900"); }
+			if (track.attribute("name") == "Pad") { link.setAttribute("range_min", "80"); link.setAttribute("range_max", "80"); }
+		}
+		{
+			QFile out(file);
+			QVERIFY(out.open(QIODevice::WriteOnly));
+			out.write(doc.toByteArray());
+		}
+
+		Engine::getSong()->createNewProject();
+		Engine::getSong()->loadProject(file);
+		QCOMPARE(linkRange("tracks/\"Bass\"/knobs/\"Volume\""), (QJsonObject{{"min", 0}, {"max", 50}}));
+		QCOMPARE(linkRange("tracks/\"Lead\"/knobs/\"Volume\""), (QJsonObject{{"min", 0}, {"max", 200}}));
+		QCOMPARE(linkRange("tracks/\"Pad\"/knobs/\"Volume\""), (QJsonObject{{"min", 80}, {"max", 80}}));
+		auto* pad = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks()[2]);
+		QCOMPARE(steadyValue(pad->volumeModel()), 80.f);
+	}
+
 	//! A knob of the instrument track by its display name
 	static AutomatableModel* listedKnobModel(InstrumentTrack* track, const QString& name)
 	{
