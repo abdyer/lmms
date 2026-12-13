@@ -33,6 +33,7 @@
 #include "MidiClient.h"
 #include "MidiPort.h"
 #include <CoreMIDI/CoreMIDI.h>
+#include <functional>
 #include <mutex>
 
 
@@ -48,7 +49,13 @@ class MidiApple : public QObject, public MidiClient
 {
 	Q_OBJECT
 public:
+	//! Makes the CoreMIDI client. It gives the status of CoreMIDI, and puts the
+	//! client into its argument.
+	using CreateClient = std::function<OSStatus(MIDIClientRef*)>;
+
 	explicit MidiApple(AudioEngine& audioEngine);
+	//! For tests: uses createClient in place of MIDIClientCreate
+	MidiApple(AudioEngine& audioEngine, CreateClient createClient);
 	virtual ~MidiApple();
 
 	inline static QString probeDevice()
@@ -142,10 +149,12 @@ private:
 	//! the audio engine.
 	void stopCallbacks();
 
+	//! Makes the CoreMIDI client if there is none. On an error, sets the driver
+	//! error and returns false.
+	bool openClient();
 	void openDevices();
 	void closeDevices();
 	void openMidiReference( MIDIEndpointRef reference, QString refName,bool isIn );
-	MIDIClientRef getMidiClientRef();
 	void midiInClose( MIDIEndpointRef reference );
 	static void NotifyCallback( const MIDINotification *message, void *refCon );
 	static void ReadCallback( const MIDIPacketList *pktlist, void *readProcRefCon, void *srcConnRefCon );
@@ -159,6 +168,7 @@ private:
 	//! it is already null when the engine deletes its MIDI client.
 	AudioEngine& m_audioEngine;
 	CallbackGate* const m_callbackGate;
+	const CreateClient m_createClient;
 
 	MIDIClientRef mClient = 0;
 	QMap<QString, MIDIEndpointRef> m_inputDevices;

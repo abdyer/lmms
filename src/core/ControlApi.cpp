@@ -5888,7 +5888,8 @@ QStringList uniqueNames(QStringList names)
 }
 
 //! Lists the MIDI devices of the driver. A raw driver has no device list: then
-//! the lists are empty.
+//! the lists are empty. driver_error is null, or a text when the driver cannot
+//! work (for example CoreMIDI with no connection to the MIDI server).
 QJsonObject listMidiDevices(const QJsonObject& raw, const Context&)
 {
 	Params{raw, {}};
@@ -5908,7 +5909,9 @@ QJsonObject listMidiDevices(const QJsonObject& raw, const Context&)
 			outputs.append(QJsonObject{{"name", name}});
 		}
 	}
+	const auto error = client->driverError();
 	return {{"driver", engine->midiClientName()}, {"has_device_list", !client->isRaw()},
+		{"driver_error", error.isEmpty() ? QJsonValue{} : QJsonValue{error}},
 		{"inputs", inputs}, {"outputs", outputs}};
 }
 

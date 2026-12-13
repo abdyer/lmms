@@ -15,6 +15,10 @@ set(LMMS_TESTS
 	src/tracks/AutomationTrackTest.cpp
 )
 
+if(LMMS_BUILD_APPLE)
+	list(APPEND LMMS_TESTS src/core/MidiAppleTest.cpp)
+endif()
+
 if(LMMS_HAVE_CONTROL_SOCKET)
 	list(APPEND LMMS_TESTS
 		src/core/ControlApiTest.cpp

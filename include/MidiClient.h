@@ -110,8 +110,23 @@ public:
 	// any other working
 	static MidiClient * openMidiClient();
 
+	//! Gives a text when the driver cannot work, for example when it has no
+	//! connection to the MIDI server of the system. Empty: the driver works.
+	QString driverError() const
+	{
+		return m_driverError;
+	}
+
 protected:
+	void setDriverError(const QString& error)
+	{
+		m_driverError = error;
+	}
+
 	std::vector<MidiPort *> m_midiPorts;
+
+private:
+	QString m_driverError;
 
 } ;
 

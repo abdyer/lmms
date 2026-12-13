@@ -45,9 +45,19 @@ namespace lmms
 const unsigned int SYSEX_LENGTH=1024;
 
 MidiApple::MidiApple(AudioEngine& audioEngine)
+	: MidiApple(audioEngine, [this](MIDIClientRef* client) {
+		return MIDIClientCreate(CFSTR("MIDI In Device Client"), NotifyCallback, this, client);
+	})
+{
+}
+
+
+
+MidiApple::MidiApple(AudioEngine& audioEngine, CreateClient createClient)
 	: MidiClient()
 	, m_audioEngine{audioEngine}
 	, m_callbackGate{new CallbackGate} // never deleted, see CallbackGate
+	, m_createClient{std::move(createClient)}
 {
 	openDevices();
 	startCallbacks();
@@ -460,10 +470,30 @@ const void printQStringKeys( char const * mapName, const QMap<QString,MIDIEndpoi
 
 
 
+bool MidiApple::openClient()
+{
+	if (mClient != 0) { return true; }
+	const auto status = m_createClient(&mClient);
+	if (status == noErr) { return true; }
+	// The MIDI server of macOS can do its idle exit while the first CoreMIDI call
+	// of the process connects. Then each CoreMIDI call of this process fails, also
+	// a new client and MIDIRestart(). Only a new process can connect again.
+	mClient = 0;
+	setDriverError(QString("CoreMIDI cannot connect to the MIDI server of macOS (status %1). "
+		"There are no MIDI devices until you restart LMMS.").arg(status));
+	qWarning("%s", driverError().toUtf8().constData());
+	return false;
+}
+
+
+
 void MidiApple::openDevices()
 {
 	qDebug("openDevices");
 	m_inputDevices.clear();
+	// Make the client before the first other CoreMIDI call: its status shows if
+	// CoreMIDI has a connection to the MIDI server.
+	if (!openClient()) { return; }
 	// How many MIDI devices do we have?
 	ItemCount deviceCount = MIDIGetNumberOfDevices();
 	
@@ -532,7 +562,6 @@ void MidiApple::openMidiReference( MIDIEndpointRef reference, QString refName, b
 	std::snprintf(registeredName, refName.length() + 1, "%s",refName.toLatin1().constData());
 	qDebug("openMidiReference refName '%s'",refName.toLatin1().constData());
 	
-	MIDIClientRef mClient = getMidiClientRef();
 	MIDIPortRef mPort = 0;
 	
 	CFStringRef inName = CFStringCreateWithCString(0, registeredName, kCFStringEncodingASCII);
@@ -548,19 +577,6 @@ void MidiApple::openMidiReference( MIDIEndpointRef reference, QString refName, b
 	m_sourcePortRef.insert(reference, mPort);
 	CFRelease(inName);
 	qDebug("openMidiReference registeredName '%s'",registeredName);
-}
-
-
-
-MIDIClientRef MidiApple::getMidiClientRef()
-{
-	if(mClient==0)
-	{
-		CFStringRef deviceClientName = CFSTR("MIDI In Device Client");
-		MIDIClientCreate(deviceClientName, NotifyCallback, this, &mClient);
-		CFRelease(deviceClientName);
-	}
-	return mClient;
 }
 
 
