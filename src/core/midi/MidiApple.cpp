@@ -27,6 +27,7 @@
 
 #ifdef LMMS_BUILD_APPLE
 
+#include <QProcess>
 #include <QtAlgorithms>
 #include <algorithm>
 
@@ -43,6 +44,57 @@ namespace lmms
 
 
 const unsigned int SYSEX_LENGTH=1024;
+
+//! How long MidiApple waits for the helper. A normal helper needs less than 0.5 s.
+constexpr auto HelperTimeoutMs = 3000;
+
+namespace
+{
+QString& helperProgram()
+{
+	static auto program = QString{};
+	return program;
+}
+}
+
+
+
+void MidiApple::setHelperProgram(const QString& program)
+{
+	helperProgram() = program;
+}
+
+
+
+bool MidiApple::runHelper(const QString& program, int timeoutMs)
+{
+	auto helper = QProcess{};
+	helper.setProcessChannelMode(QProcess::ForwardedChannels);
+	helper.start(program, {HelperArgument});
+	if (!helper.waitForStarted(timeoutMs))
+	{
+		qWarning("The CoreMIDI helper did not start: %s", helper.errorString().toUtf8().constData());
+		return false;
+	}
+	if (!helper.waitForFinished(timeoutMs))
+	{
+		qWarning("The CoreMIDI helper did not stop in %d ms", timeoutMs);
+		helper.kill();
+		helper.waitForFinished(timeoutMs);
+		return false;
+	}
+	return helper.exitStatus() == QProcess::NormalExit && helper.exitCode() == 0;
+}
+
+
+
+int MidiApple::helperMain()
+{
+	auto client = MIDIClientRef{0};
+	const auto status = MIDIClientCreate(CFSTR("LMMS CoreMIDI helper"), nullptr, nullptr, &client);
+	// The process exit closes the client
+	return status == noErr ? 0 : 1;
+}
 
 MidiApple::MidiApple(AudioEngine& audioEngine)
 	: MidiApple(audioEngine, [this](MIDIClientRef* client) {
@@ -473,11 +525,18 @@ const void printQStringKeys( char const * mapName, const QMap<QString,MIDIEndpoi
 bool MidiApple::openClient()
 {
 	if (mClient != 0) { return true; }
+	if (const auto& program = helperProgram(); !program.isEmpty())
+	{
+		// See runHelper. The result does not matter here: the status of the client tells it.
+		const auto helperConnected = runHelper(program, HelperTimeoutMs);
+		qDebug("CoreMIDI helper connected: %s", helperConnected ? "yes" : "no");
+	}
 	const auto status = m_createClient(&mClient);
 	if (status == noErr) { return true; }
 	// The MIDI server of macOS can do its idle exit while the first CoreMIDI call
 	// of the process connects. Then each CoreMIDI call of this process fails, also
 	// a new client and MIDIRestart(). Only a new process can connect again.
+	// The helper prevents this; this error stays for other failures.
 	mClient = 0;
 	setDriverError(QString("CoreMIDI cannot connect to the MIDI server of macOS (status %1). "
 		"There are no MIDI devices until you restart LMMS.").arg(status));

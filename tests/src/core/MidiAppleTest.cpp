@@ -20,6 +20,9 @@
  *
  */
 
+#include <QElapsedTimer>
+#include <QFile>
+#include <QTemporaryDir>
 #include <QtTest>
 
 #include "ConfigManager.h"
@@ -36,7 +39,83 @@ constexpr auto ServerGoneStatus = OSStatus{-304};
 class MidiAppleTest : public QObject
 {
 	Q_OBJECT
+private:
+	QTemporaryDir m_dir;
+
+	//! Writes a shell script that does the given commands and makes it executable
+	QString script(const QString& name, const QString& commands)
+	{
+		const auto path = m_dir.filePath(name);
+		auto file = QFile{path};
+		file.open(QIODevice::WriteOnly);
+		file.write(("#!/bin/sh\n" + commands + "\n").toUtf8());
+		file.close();
+		file.setPermissions(file.permissions() | QFile::ExeOwner);
+		return path;
+	}
+
+	QString marker() const { return m_dir.filePath("helper-ran"); }
+
 private slots:
+	void cleanup()
+	{
+		MidiApple::setHelperProgram({});
+		QFile::remove(marker());
+	}
+
+	void helperRunsWithHelperArgument()
+	{
+		const auto helper = script("helper", QString("echo \"$@\" > '%1'").arg(marker()));
+		QVERIFY(MidiApple::runHelper(helper, 3000));
+		auto file = QFile{marker()};
+		QVERIFY(file.open(QIODevice::ReadOnly));
+		QCOMPARE(file.readAll().trimmed(), QByteArray{MidiApple::HelperArgument});
+	}
+
+	void helperWithErrorGivesFalse()
+	{
+		QVERIFY(!MidiApple::runHelper(script("failing", "exit 1"), 3000));
+	}
+
+	void missingHelperGivesFalse()
+	{
+		QVERIFY(!MidiApple::runHelper(m_dir.filePath("no-such-helper"), 3000));
+	}
+
+	void hangingHelperIsStoppedAtTimeout()
+	{
+		auto timer = QElapsedTimer{};
+		timer.start();
+		QVERIFY(!MidiApple::runHelper(script("hanging", "sleep 30"), 200));
+		QVERIFY(timer.elapsed() < 5000);
+	}
+
+	void helperRunsBeforeTheClientIsMade()
+	{
+		MidiApple::setHelperProgram(script("helper", QString("touch '%1'").arg(marker())));
+		auto helperRanFirst = false;
+		const auto create = [&](MIDIClientRef* client) {
+			helperRanFirst = QFile::exists(marker());
+			*client = 0;
+			return ServerGoneStatus;
+		};
+		auto midi = MidiApple{*Engine::audioEngine(), create};
+		QVERIFY(helperRanFirst);
+	}
+
+	void noHelperProgramRunsNoHelper()
+	{
+		auto calls = 0;
+		const auto create = [&](MIDIClientRef* client) {
+			++calls;
+			*client = 0;
+			return ServerGoneStatus;
+		};
+		auto midi = MidiApple{*Engine::audioEngine(), create};
+		QCOMPARE(calls, 1);
+		QVERIFY(!QFile::exists(marker()));
+	}
+
 	void initTestCase()
 	{
 		ConfigManager::inst()->setValue("midi", "midiautoassign", "none");
