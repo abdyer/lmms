@@ -37,6 +37,8 @@
 #include "ControllerDialog.h"
 #include "embed.h"
 #include "GuiApplication.h"
+#include "Knob.h"
+#include "MacroController.h"
 #include "MainWindow.h"
 #include "SubWindow.h"
 
@@ -66,10 +68,21 @@ ControllerView::ControllerView(Controller* model, QWidget* parent)
 
 	hBox->addWidget(label);
 
-	auto controlsButton = new QPushButton(tr("Controls"), this);
-	connect( controlsButton, SIGNAL(clicked()), SLOT(editControls()));
+	if (auto macro = dynamic_cast<MacroController*>(model))
+	{
+		// A Macro has no dialog. Its one knob is in the row.
+		auto valueKnob = new Knob(KnobType::Bright26, this);
+		valueKnob->setModel(&macro->valueModel());
+		valueKnob->setHintText(tr("Value:"), "");
+		hBox->addWidget(valueKnob);
+	}
+	else
+	{
+		auto controlsButton = new QPushButton(tr("Controls"), this);
+		connect( controlsButton, SIGNAL(clicked()), SLOT(editControls()));
 
-	hBox->addWidget(controlsButton);
+		hBox->addWidget(controlsButton);
+	}
 
 	m_nameLabel = new QLabel(model->name(), this);
 	vBoxLayout->addWidget(m_nameLabel);
@@ -77,9 +90,12 @@ ControllerView::ControllerView(Controller* model, QWidget* parent)
 
 	m_controllerDlg = getController()->createDialog(getGUI()->mainWindow()->workspace());
 
-	m_subWindow = getGUI()->mainWindow()->addWindowedWidget(m_controllerDlg);
-	m_subWindow->setWindowFlag(Qt::WindowMaximizeButtonHint, false);
-	m_subWindow->hide();
+	if (m_controllerDlg)
+	{
+		m_subWindow = getGUI()->mainWindow()->addWindowedWidget(m_controllerDlg);
+		m_subWindow->setWindowFlag(Qt::WindowMaximizeButtonHint, false);
+		m_subWindow->hide();
+	}
 
 	setModel(model);
 }
@@ -100,6 +116,7 @@ ControllerView::~ControllerView()
 
 void ControllerView::editControls()
 {
+	if (!m_controllerDlg) { return; }
 	if (!m_controllerDlg->isVisible())
 	{
 		m_subWindow->show();
@@ -131,7 +148,7 @@ void ControllerView::renameController()
 	if( ok && !new_name.isEmpty() )
 	{
 		c->setName( new_name );
-		if( getController()->type() == Controller::ControllerType::Lfo )
+		if (m_controllerDlg && getController()->type() == Controller::ControllerType::Lfo)
 		{
 			m_controllerDlg->setWindowTitle( tr( "LFO" ) + " (" + new_name + ")" );
 		}

@@ -34,6 +34,7 @@
 #include "ControllerConnection.h"
 #include "ControllerDialog.h"
 #include "LfoController.h"
+#include "MacroController.h"
 #include "MidiController.h"
 #include "PeakController.h"
 
@@ -210,6 +211,10 @@ Controller * Controller::create( ControllerType _ct, Model * _parent )
 			c = new class MidiController( _parent );
 			break;
 
+		case ControllerType::Macro:
+			c = new MacroController(_parent);
+			break;
+
 		default: 
 			break;
 	}
@@ -221,7 +226,13 @@ Controller * Controller::create( ControllerType _ct, Model * _parent )
 
 Controller * Controller::create( const QDomElement & _this, Model * _parent )
 {
-	const auto controllerType = static_cast<ControllerType>(_this.attribute("type").toInt());
+	auto controllerType = static_cast<ControllerType>(_this.attribute("type").toInt());
+	// A Macro saves as an LFO with a marker. The Macro number itself is never saved.
+	if (controllerType == ControllerType::Macro) { return nullptr; }
+	if (controllerType == ControllerType::Lfo && _this.attribute(MacroController::MarkerAttribute) == "1")
+	{
+		controllerType = ControllerType::Macro;
+	}
 	auto controller = controllerType == ControllerType::Peak
 		? PeakController::getControllerBySetting(_this)
 		: create(controllerType, _parent);

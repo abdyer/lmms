@@ -103,8 +103,13 @@ MidiPort::MidiPort( const QString& name,
 {
 	m_midiClient->addPort( this );
 
-	m_readableModel.setValue( m_mode == Mode::Input || m_mode == Mode::Duplex );
-	m_writableModel.setValue( m_mode == Mode::Output || m_mode == Mode::Duplex );
+	{
+		// A new port makes no undo step
+		const auto readableBlocker = JournallingBlocker{m_readableModel};
+		const auto writableBlocker = JournallingBlocker{m_writableModel};
+		m_readableModel.setValue( m_mode == Mode::Input || m_mode == Mode::Duplex );
+		m_writableModel.setValue( m_mode == Mode::Output || m_mode == Mode::Duplex );
+	}
 
 	connect( &m_readableModel, SIGNAL(dataChanged()),
 			this, SLOT(updateMidiPortMode()), Qt::DirectConnection );

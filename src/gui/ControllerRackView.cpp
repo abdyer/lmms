@@ -27,6 +27,7 @@
 
 #include <QApplication>
 #include <QAction>
+#include <QMenu>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QMessageBox>
@@ -39,6 +40,7 @@
 #include "embed.h"
 #include "GuiApplication.h"
 #include "LfoController.h"
+#include "MacroController.h"
 #include "MainWindow.h"
 #include "Song.h"
 #include "SubWindow.h"
@@ -69,8 +71,10 @@ ControllerRackView::ControllerRackView()
 	m_addButton = new QPushButton( this );
 	m_addButton->setText( tr( "Add" ) );
 
-	connect( m_addButton, SIGNAL(clicked()),
-			this, SLOT(addController()));
+	auto addMenu = new QMenu(m_addButton);
+	addMenu->addAction(tr("LFO"), this, [this] { addNewController(new LfoController(Engine::getSong())); });
+	addMenu->addAction(tr("Macro"), this, [this] { addNewController(new MacroController(Engine::getSong())); });
+	m_addButton->setMenu(addMenu);
 
 	Song * song = Engine::getSong();
 	connect(song, &Song::controllerAdded, this, qOverload<Controller*>(&ControllerRackView::addController));
@@ -219,11 +223,9 @@ void ControllerRackView::removeController(Controller* removedController)
 
 
 
-void ControllerRackView::addController()
+void ControllerRackView::addNewController(Controller* controller)
 {
-	// TODO: Eventually let the user pick from available controller types
-
-	Engine::getSong()->addController( new LfoController( Engine::getSong() ) );
+	Engine::getSong()->addController(controller);
 
 	// fix bug which always made ControllerRackView loose focus when adding
 	// new controller

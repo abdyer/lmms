@@ -1,0 +1,92 @@
+/*
+ * MacroController.h - a rack controller that holds one value
+ *
+ * Copyright (c) 2026 Andy Dyer
+ *
+ * This file is part of LMMS - https://lmms.io
+ *
+ * This program is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU General Public
+ * License as published by the Free Software Foundation; either
+ * version 2 of the License, or (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public
+ * License along with this program (see COPYING); if not, write to the
+ * Free Software Foundation, Inc., 51 Franklin Street, Fifth Floor,
+ * Boston, MA 02110-1301 USA.
+ *
+ */
+
+#ifndef LMMS_MACRO_CONTROLLER_H
+#define LMMS_MACRO_CONTROLLER_H
+
+#include <QStringList>
+
+#include "AutomatableModel.h"
+#include "Controller.h"
+#include "MidiEventProcessor.h"
+#include "MidiPort.h"
+
+namespace lmms
+{
+
+//! A controller of the Controller Rack that holds one value, the "Value" knob
+//! (0 to 1). Its targets follow this value. set_param, an automation clip and
+//! its own MIDI input (a hardware knob) can move the value. The last write wins.
+//!
+//! The Macro saves as a constant LFO controller with the marker macro="1". Thus
+//! old builds and upstream LMMS read it as an LFO that holds the Macro value.
+class LMMS_EXPORT MacroController : public Controller, public MidiEventProcessor
+{
+	Q_OBJECT
+public:
+	explicit MacroController(Model* parent);
+	~MacroController() override = default;
+
+	//! The "Value" knob
+	FloatModel& valueModel() { return m_valueModel; }
+	const FloatModel& valueModel() const { return m_valueModel; }
+
+	//! True if a MIDI control change can set the value
+	bool hasMidiInput() const;
+	int midiCc() const;
+	//! The MIDI channel from 1 to 16, or 0 for all channels
+	int midiChannel() const;
+	//! The input devices of the MIDI input
+	QStringList midiInputs() const;
+	//! Sets the MIDI input. The audio engine must not run while this changes.
+	void setMidiInput(int cc, int channel, const QStringList& devices);
+	//! Removes the MIDI input. The audio engine must not run while this changes.
+	void removeMidiInput();
+
+	void processInEvent(const MidiEvent& event, const TimePos& time = TimePos(), f_cnt_t offset = 0) override;
+	void processOutEvent(const MidiEvent&, const TimePos& = TimePos(), f_cnt_t = 0) override {}
+
+	void saveSettings(QDomDocument& doc, QDomElement& element) override;
+	void loadSettings(const QDomElement& element) override;
+	QString nodeName() const override;
+
+	//! The name of the marker attribute in the saved form
+	static constexpr const char* MarkerAttribute = "macro";
+
+public slots:
+	gui::ControllerDialog* createDialog(QWidget* parent) override;
+
+protected:
+	//! Goes from the value of the last period to the value of this period
+	void updateValueBuffer() override;
+
+private:
+	FloatModel m_valueModel;
+	MidiPort m_midiPort;
+	float m_lastValue = 0.f;
+};
+
+} // namespace lmms
+
+#endif // LMMS_MACRO_CONTROLLER_H

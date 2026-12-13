@@ -61,6 +61,9 @@ public:
 		XY,
 		Equation
 		*/
+		//! Only in memory: a Macro saves as an LFO with a marker (see MacroController).
+		//! The number is far from the upstream numbers, so that it never collides.
+		Macro = 16,
 	} ;
 
 	Controller( ControllerType _type, Model * _parent,
@@ -95,6 +98,7 @@ public:
 		{
 			case ControllerType::Lfo: return( true );
 			case ControllerType::Peak: return( true );
+			case ControllerType::Macro: return( true );
 			default:
 				break;
 		}

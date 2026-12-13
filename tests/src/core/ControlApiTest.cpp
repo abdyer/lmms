@@ -47,6 +47,7 @@
 #include "Controller.h"
 #include "ControllerConnection.h"
 #include "LfoController.h"
+#include "MacroController.h"
 #include "MidiController.h"
 #include "DataFile.h"
 #include "DummyEffect.h"
@@ -6791,7 +6792,7 @@ private slots:
 		QCOMPARE(ok("get_project_summary")["controllers"].toArray(), QJsonArray{});
 		const auto lfo = ok("add_controller", {{"name", "Wobble"}});
 		QCOMPARE(ok("get_project_summary")["controllers"].toArray(), (QJsonArray{QJsonObject{
-			{"handle", lfo["handle"]}, {"path", "controllers/\"Wobble\""}, {"name", "Wobble"}}}));
+			{"handle", lfo["handle"]}, {"path", "controllers/\"Wobble\""}, {"name", "Wobble"}, {"kind", "lfo"}}}));
 	}
 
 	//! The paths of the knobs that list_controllers gives as targets of an LFO
@@ -7265,6 +7266,364 @@ private slots:
 		const auto knob = ok("set_param", {{"knob", amount}, {"sync", 0.0625}});
 		QCOMPARE(knob["sync"].toDouble(), 0.0625);
 		QCOMPARE(knob["value"].toDouble(), 0.0078125);
+	}
+
+	//! add_controller with kind "macro" adds a Macro with one "Value" knob. The
+	//! rack lists the LFOs and the Macros in rack order, each with its kind.
+	void addMacroController()
+	{
+		const auto lfo = ok("add_controller", {{"name", "Wobble"}});
+		QCOMPARE(lfo["kind"].toString(), QString("lfo"));
+		const auto macro = ok("add_controller", {{"name", "Filter"}, {"kind", "macro"}});
+		QCOMPARE(macro["kind"].toString(), QString("macro"));
+		QCOMPARE(macro["name"].toString(), QString("Filter"));
+		QCOMPARE(macro["path"].toString(), QString("controllers/\"Filter\""));
+		QCOMPARE(macro["index"].toInt(), 1);
+		QVERIFY(macro["handle"].toString().contains(":controller:"));
+		QCOMPARE(macro["knobs"].toObject(), (QJsonObject{{"Value", 0.0}}));
+		QCOMPARE(macro["targets"].toArray(), QJsonArray{});
+		QVERIFY(macro["midi"].isNull());
+
+		const auto& controllers = Engine::getSong()->controllers();
+		QCOMPARE(controllers.size(), std::size_t{2});
+		QCOMPARE(controllers[1]->type(), Controller::ControllerType::Macro);
+		QCOMPARE(controllers[1]->name(), QString("Filter"));
+		QVERIFY(!Engine::projectJournal()->canUndo());
+
+		QCOMPARE(ok("list_controllers")["controllers"].toArray(), (QJsonArray{lfo, macro}));
+		QCOMPARE(ok("list_controllers", {{"controller", "controllers/1"}})["controllers"].toArray(), QJsonArray{macro});
+		QCOMPARE(ok("get_project_summary")["controllers"].toArray(), (QJsonArray{
+			QJsonObject{{"handle", lfo["handle"]}, {"path", lfo["path"]}, {"name", "Wobble"}, {"kind", "lfo"}},
+			QJsonObject{{"handle", macro["handle"]}, {"path", macro["path"]}, {"name", "Filter"}, {"kind", "macro"}}}));
+	}
+
+	//! add_controller checks the kind and the knobs of the kind, and adds nothing on an error
+	void addMacroControllerErrorsAndKnobs()
+	{
+		auto error = fail("add_controller", {{"name", "X"}, {"kind", "xy"}});
+		QCOMPARE(reason(error), QString("unknown_kind"));
+		QCOMPARE(error.data["param"].toString(), QString("kind"));
+		QCOMPARE(error.data["kinds"].toArray(), (QJsonArray{"lfo", "macro"}));
+		error = fail("add_controller", {{"name", "X"}, {"kind", "macro"}, {"knobs", QJsonObject{{"Base value", 0.5}}}});
+		QCOMPARE(reason(error), QString("unknown_knob"));
+		QCOMPARE(error.data["names"].toArray(), QJsonArray{"Value"});
+		error = fail("add_controller", {{"name", "X"}, {"kind", "macro"}, {"knobs", QJsonObject{{"Value", 2}}}});
+		QCOMPARE(reason(error), QString("out_of_range"));
+		error = fail("add_controller", {{"name", "X"}, {"knobs", QJsonObject{{"Value", 0.5}}}});
+		QCOMPARE(reason(error), QString("unknown_knob"));
+		QCOMPARE(Engine::getSong()->controllers().size(), std::size_t{0});
+
+		const auto macro = ok("add_controller", {{"name", "Filter"}, {"kind", "macro"},
+			{"knobs", QJsonObject{{"Value", 0.25}}}});
+		QCOMPARE(macro["knobs"].toObject(), (QJsonObject{{"Value", 0.25}}));
+		const auto value = QString("controllers/\"Filter\"/knobs/\"Value\"");
+		const auto knob = ok("list_params", {{"target", value}})["knobs"].toArray()[0].toObject();
+		QCOMPARE(knob["value"].toDouble(), 0.25);
+		QCOMPARE(knob["min"].toDouble(), 0.0);
+		QCOMPARE(knob["max"].toDouble(), 1.0);
+		QVERIFY(knob["description"].toString().contains("Macro"));
+
+		const auto renamed = ok("rename_controller", {{"controller", macro["handle"]}, {"name", "Cutoff"}});
+		QCOMPARE(renamed["kind"].toString(), QString("macro"));
+		QCOMPARE(renamed["old_name"].toString(), QString("Filter"));
+		QCOMPARE(renamed["path"].toString(), QString("controllers/\"Cutoff\""));
+	}
+
+	//! The targets of a Macro follow "Value" over their link ranges. A change of
+	//! "Value" gets to the targets as a ramp over one period.
+	void macroTargetsFollowValue()
+	{
+		auto* bass = addInstrumentTrack("Bass");
+		const auto macro = ok("add_controller", {{"name", "Filter"}, {"kind", "macro"},
+			{"knobs", QJsonObject{{"Value", 0.5}}}});
+		const auto volume = QString("tracks/\"Bass\"/knobs/\"Volume\"");
+		const auto panning = QString("tracks/\"Bass\"/knobs/\"Panning\"");
+		const auto value = QString("controllers/\"Filter\"/knobs/\"Value\"");
+		Engine::projectJournal()->clearJournal();
+
+		const auto result = ok("set_controller_targets", {{"controller", macro["path"]}, {"add", QJsonArray{
+			QJsonObject{{"knob", volume}, {"min", 40}, {"max", 120}}, panning}}});
+		QCOMPARE(result["linked"].toInt(), 2);
+		QCOMPARE(result["controller"].toObject(), (QJsonObject{{"handle", macro["handle"]}, {"path", macro["path"]}}));
+		QVERIFY(!Engine::projectJournal()->canUndo());
+		// 40 + (120 - 40) * 0.5
+		QCOMPARE(steadyValue(bass->volumeModel()), 80.f);
+		QCOMPARE(steadyValue(bass->panningModel()), 0.f);
+		QCOMPARE(knobController(volume), (QJsonObject{{"kind", "macro"}, {"name", "Filter"},
+			{"handle", macro["handle"]}, {"path", macro["path"]}}));
+		QCOMPARE(lfoTargets(macro["path"].toString()), (QStringList{panning, volume}));
+
+		// set_param on "Value" is one undo step and moves the targets
+		ok("set_param", {{"knob", value}, {"value", 1}});
+		QVERIFY(Engine::projectJournal()->canUndo());
+		const auto ramp = bufferValues(bass->volumeModel());
+		QVERIFY(ramp.size() > 2);
+		QVERIFY(ramp.front() < 82.f);
+		// The ramp stops one step before the end value, as for a MIDI link
+		QVERIFY(ramp.back() > 119.f && ramp.back() < 120.f);
+		QVERIFY(std::is_sorted(ramp.begin(), ramp.end()));
+		QCOMPARE(steadyValue(bass->volumeModel()), 120.f);
+		QCOMPARE(steadyValue(bass->panningModel()), 100.f);
+		for (const auto v : bufferValues(bass->volumeModel())) { QCOMPARE(v, 120.f); }
+
+		// A controlled knob refuses set_param and names the Macro
+		const auto error = fail("set_param", {{"knob", volume}, {"value", 10}});
+		QCOMPARE(reason(error), QString("controlled"));
+		QCOMPARE(error.data["controller"].toObject()["kind"].toString(), QString("macro"));
+
+		// The removal of the Macro cuts the links
+		const auto removed = ok("remove_controller", {{"controller", macro["path"]}});
+		QCOMPARE(removed["targets"].toArray().size(), 2);
+		QVERIFY(!bass->volumeModel()->controllerConnection());
+	}
+
+	//! set_midi_controller on the "Value" of a Macro sets the MIDI input of the
+	//! Macro and makes no link. A control change sets "Value" with no undo step.
+	void macroMidiInputSetsValue()
+	{
+		useFakeMidi();
+		addMidiTrack("Bass");
+		auto* bass = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks().front());
+		const auto apc = QString("APC Key 25:APC Key 25");
+		const auto macro = ok("add_controller", {{"name", "Filter"}, {"kind", "macro"}});
+		const auto value = QString("controllers/\"Filter\"/knobs/\"Value\"");
+		ok("set_controller_targets", {{"controller", macro["path"]}, {"add", QJsonArray{
+			QJsonObject{{"knob", "tracks/\"Bass\"/knobs/\"Volume\""}, {"min", 0}, {"max", 100}}}}});
+		auto* macroController = dynamic_cast<MacroController*>(Engine::getSong()->controllers()[0]);
+		QVERIFY(macroController);
+		Engine::projectJournal()->clearJournal();
+
+		auto error = fail("set_midi_controller", {{"knob", value}, {"cc", 48}, {"min", 0.2}});
+		QCOMPARE(reason(error), QString("no_range_on_macro_input"));
+		QCOMPARE(error.data["param"].toString(), QString("min"));
+		QCOMPARE(reason(fail("set_midi_controller", {{"knob", value}, {"cc", 48}, {"max", 1}})),
+			QString("no_range_on_macro_input"));
+
+		auto result = ok("set_midi_controller", {{"knob", value}, {"cc", 48}, {"channel", 1}, {"device", apc}});
+		QCOMPARE(result["via"].toString(), QString("macro_input"));
+		QCOMPARE(result["knob"].toObject()["path"].toString(), value);
+		QCOMPARE(result["controller"].toObject()["kind"].toString(), QString("macro"));
+		QCOMPARE(result["controller"].toObject()["path"], macro["path"]);
+		const auto midi = QJsonObject{{"cc", 48}, {"channel", 1}, {"inputs", QJsonArray{apc}}};
+		QCOMPARE(result["midi"].toObject(), midi);
+		QVERIFY(result["replaced"].isNull());
+		QCOMPARE(ok("list_controllers")["controllers"].toArray()[0].toObject()["midi"].toObject(), midi);
+		// No link on "Value", and set_param still works
+		QVERIFY(!macroController->valueModel().controllerConnection());
+		QVERIFY(knobController(value).isEmpty());
+
+		sendCc(apc, 1, 48, 127);
+		QCOMPARE(macroController->valueModel().value(), 1.f);
+		QCOMPARE(steadyValue(bass->volumeModel()), 100.f);
+		// Another CC and another channel do nothing
+		sendCc(apc, 1, 49, 0);
+		sendCc(apc, 2, 48, 0);
+		QCOMPARE(macroController->valueModel().value(), 1.f);
+		sendCc(apc, 1, 48, 0);
+		QCOMPARE(steadyValue(bass->volumeModel()), 0.f);
+		QVERIFY(!Engine::projectJournal()->canUndo());
+
+		// The last write wins
+		ok("set_param", {{"knob", value}, {"value", 0.5}});
+		QCOMPARE(steadyValue(bass->volumeModel()), 50.f);
+		sendCc(apc, 1, 48, 127);
+		QCOMPARE(steadyValue(bass->volumeModel()), 100.f);
+
+		// A new CC replaces the input, and a null CC removes it
+		result = ok("set_midi_controller", {{"knob", value}, {"cc", 50}});
+		QCOMPARE(result["replaced"].toObject(), midi);
+		QCOMPARE(result["midi"].toObject()["cc"].toInt(), 50);
+		QCOMPARE(result["midi"].toObject()["channel"].toInt(), 0);
+		error = fail("set_midi_controller", {{"knob", value}, {"cc", QJsonValue::Null}, {"min", 0}});
+		QCOMPARE(reason(error), QString("no_range_on_macro_input"));
+		result = ok("set_midi_controller", {{"knob", value}, {"cc", QJsonValue::Null}});
+		QCOMPARE(result["via"].toString(), QString("macro_input"));
+		QVERIFY(result["midi"].isNull());
+		QCOMPARE(result["replaced"].toObject()["cc"].toInt(), 50);
+		QVERIFY(ok("list_controllers")["controllers"].toArray()[0].toObject()["midi"].isNull());
+		sendCc(apc, 1, 50, 0);
+		QCOMPARE(steadyValue(bass->volumeModel()), 100.f);
+	}
+
+	//! A Macro "Filter" at 0.75 that controls the "Bass" volume from 40 to 120,
+	//! with the MIDI input CC 48 on channel 1 of the APC, saved to @p file
+	void saveMacroSong(const QString& file)
+	{
+		useFakeMidi();
+		newProjectWithNoFile();
+		addMidiTrack("Bass");
+		const auto apc = QString("APC Key 25:APC Key 25");
+		ok("add_controller", {{"name", "Filter"}, {"kind", "macro"}, {"knobs", QJsonObject{{"Value", 0.75}}}});
+		ok("set_controller_targets", {{"controller", "controllers/\"Filter\""}, {"add", QJsonArray{
+			QJsonObject{{"knob", "tracks/\"Bass\"/knobs/\"Volume\""}, {"min", 40}, {"max", 120}}}}});
+		ok("set_midi_controller", {{"knob", "controllers/\"Filter\"/knobs/\"Value\""}, {"cc", 48}, {"channel", 1},
+			{"device", apc}});
+		ok("save_project", {{"path", file}});
+	}
+
+	//! The one controller element in the <controllers> section of a saved song
+	static QDomElement savedController(QDomDocument& doc, const QString& file)
+	{
+		QFile in(file);
+		[&] { QVERIFY(in.open(QIODevice::ReadOnly)); }();
+		[&] { QVERIFY(bool(doc.setContent(&in))); }();
+		const auto controllers = doc.elementsByTagName("controllers").at(0).toElement();
+		[&] { QCOMPARE(controllers.childNodes().size(), 1); }();
+		return controllers.firstChildElement();
+	}
+
+	//! A Macro saves as a constant LFO with the marker macro="1" and loads again
+	//! as a Macro with its value, its links, their ranges and its MIDI input
+	void macroStaysAfterSaveAndLoad()
+	{
+		QTemporaryDir dir;
+		const auto file = dir.filePath("macro.mmp");
+		saveMacroSong(file);
+		const auto apc = QString("APC Key 25:APC Key 25");
+
+		auto doc = QDomDocument{};
+		const auto element = savedController(doc, file);
+		QCOMPARE(element.tagName(), QString("lfocontroller"));
+		QCOMPARE(element.attribute("type"), QString("1"));
+		QCOMPARE(element.attribute("macro"), QString("1"));
+		QCOMPARE(element.attribute("name"), QString("Filter"));
+		QCOMPARE(element.attribute("base").toFloat(), 0.75f);
+		QCOMPARE(element.attribute("amount").toFloat(), 0.f);
+		QCOMPARE(element.attribute("midi_cc"), QString("48"));
+		QCOMPARE(element.attribute("midi_channel"), QString("1"));
+		QCOMPARE(element.attribute("midi_inputs"), apc);
+
+		Engine::getSong()->createNewProject();
+		Engine::getSong()->loadProject(file);
+		QCOMPARE(Engine::getSong()->controllers().size(), std::size_t{1});
+		QCOMPARE(Engine::getSong()->controllers()[0]->type(), Controller::ControllerType::Macro);
+		const auto entry = ok("list_controllers")["controllers"].toArray()[0].toObject();
+		QCOMPARE(entry["kind"].toString(), QString("macro"));
+		QCOMPARE(entry["name"].toString(), QString("Filter"));
+		QCOMPARE(entry["knobs"].toObject(), (QJsonObject{{"Value", 0.75}}));
+		QCOMPARE(entry["midi"].toObject(), (QJsonObject{{"cc", 48}, {"channel", 1}, {"inputs", QJsonArray{apc}}}));
+		QCOMPARE(entry["targets"].toArray().size(), 1);
+		QCOMPARE(entry["targets"].toArray()[0].toObject()["min"].toInt(), 40);
+		QCOMPARE(entry["targets"].toArray()[0].toObject()["max"].toInt(), 120);
+		auto* bass = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks().front());
+		QCOMPARE(steadyValue(bass->volumeModel()), 100.f);
+		sendCc(apc, 1, 48, 0);
+		QCOMPARE(steadyValue(bass->volumeModel()), 40.f);
+	}
+
+	//! Old builds and upstream LMMS do not know the marker. With no marker the
+	//! saved form loads as a constant LFO that holds the knobs at the Macro value.
+	void savedMacroLoadsAsPlainLfo()
+	{
+		QTemporaryDir dir;
+		const auto file = dir.filePath("macro.mmp");
+		saveMacroSong(file);
+		auto doc = QDomDocument{};
+		auto element = savedController(doc, file);
+		element.removeAttribute("macro");
+		const auto oldFile = dir.filePath("old.mmp");
+		{
+			QFile out(oldFile);
+			QVERIFY(out.open(QIODevice::WriteOnly));
+			out.write(doc.toByteArray());
+		}
+
+		Engine::getSong()->createNewProject();
+		Engine::getSong()->loadProject(oldFile);
+		QCOMPARE(Engine::getSong()->controllers().size(), std::size_t{1});
+		QCOMPARE(Engine::getSong()->controllers()[0]->type(), Controller::ControllerType::Lfo);
+		const auto entry = ok("list_controllers")["controllers"].toArray()[0].toObject();
+		QCOMPARE(entry["kind"].toString(), QString("lfo"));
+		QCOMPARE(entry["name"].toString(), QString("Filter"));
+		QCOMPARE(entry["knobs"].toObject()["Base value"].toDouble(), 0.75);
+		QCOMPARE(entry["knobs"].toObject()["Oscillator amount"].toDouble(), 0.0);
+		auto* bass = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks().front());
+		QCOMPARE(steadyValue(bass->volumeModel()), 100.f);
+	}
+
+	//! The loop check follows the links of Macros. A Macro can control the knobs
+	//! of an LFO, and an LFO can control the "Value" of a Macro.
+	void macroLoopsAndLinksOnValue()
+	{
+		useFakeMidi();
+		addMidiTrack("Bass");
+		auto* bass = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks().front());
+		const auto apc = QString("APC Key 25:APC Key 25");
+		ok("add_controller", {{"name", "A"}, {"kind", "macro"}});
+		ok("add_controller", {{"name", "B"}, {"kind", "macro"}});
+		ok("add_controller", {{"name", "Wobble"}});
+		const auto a = QString("controllers/\"A\"");
+		const auto b = QString("controllers/\"B\"");
+		const auto wobble = QString("controllers/\"Wobble\"");
+		const auto aValue = a + "/knobs/\"Value\"";
+		const auto bValue = b + "/knobs/\"Value\"";
+
+		// A Macro on its own "Value"
+		QCOMPARE(reason(fail("set_controller_targets", {{"controller", a}, {"add", QJsonArray{aValue}}})),
+			QString("controller_loop"));
+		// A -> B and then B -> A
+		ok("set_controller_targets", {{"controller", a}, {"add", QJsonArray{bValue}}});
+		QCOMPARE(controllerPath(bValue), a);
+		QCOMPARE(reason(fail("set_controller_targets", {{"controller", b}, {"add", QJsonArray{aValue}}})),
+			QString("controller_loop"));
+		// B -> Wobble "Base value", and then Wobble -> A closes the loop A -> B -> Wobble -> A
+		ok("set_controller_targets", {{"controller", b}, {"add", QJsonArray{wobble + "/knobs/\"Base value\""}}});
+		QCOMPARE(reason(fail("set_controller_targets", {{"controller", wobble}, {"add", QJsonArray{aValue}}})),
+			QString("controller_loop"));
+
+		// A Macro can control a knob of an LFO
+		ok("set_controller_targets", {{"controller", a}, {"add", QJsonArray{wobble + "/knobs/\"Oscillator speed\""}}});
+		QCOMPARE(controllerPath(wobble + "/knobs/\"Oscillator speed\""), a);
+
+		// An LFO on the "Value" of a Macro with no loop. Then set_param on "Value"
+		// is refused, and the MIDI input has no effect.
+		ok("add_controller", {{"name", "C"}, {"kind", "macro"}});
+		ok("add_controller", {{"name", "Drift"}});
+		const auto c = QString("controllers/\"C\"");
+		const auto cValue = c + "/knobs/\"Value\"";
+		ok("set_param", {{"knob", "controllers/\"Drift\"/knobs/\"Oscillator amount\""}, {"value", 0}});
+		ok("set_param", {{"knob", "controllers/\"Drift\"/knobs/\"Base value\""}, {"value", 0.25}});
+		ok("set_controller_targets", {{"controller", "controllers/\"Drift\""}, {"add", QJsonArray{cValue}}});
+		ok("set_controller_targets", {{"controller", c}, {"add", QJsonArray{"tracks/\"Bass\"/knobs/\"Panning\""}}});
+		QCOMPARE(reason(fail("set_param", {{"knob", cValue}, {"value", 1}})), QString("controlled"));
+		ok("set_midi_controller", {{"knob", cValue}, {"cc", 48}, {"channel", 1}, {"device", apc}});
+		sendCc(apc, 1, 48, 127);
+		// -100 + 200 * 0.25
+		QCOMPARE(steadyValue(bass->panningModel()), -50.f);
+	}
+
+	//! A socket undo of an unrelated edit keeps the links of a Macro
+	void macroLinksStayAfterSocketUndo()
+	{
+		auto* bass = addInstrumentTrack("Bass");
+		ok("add_controller", {{"name", "Filter"}, {"kind", "macro"}});
+		auto* macro = Engine::getSong()->controllers()[0];
+		ok("set_controller_targets", {{"controller", "controllers/\"Filter\""}, {"add", QJsonArray{
+			QJsonObject{{"knob", "tracks/\"Bass\"/knobs/\"Volume\""}, {"min", 40}, {"max", 120}}}}});
+		Engine::projectJournal()->clearJournal();
+		ok("rename_track", {{"track", "tracks/\"Bass\""}, {"name", "Bass 2"}});
+		ok("undo");
+		QCOMPARE(bass->volumeModel()->controllerConnection()->getController(), macro);
+		QCOMPARE(macro->connectionCount(), 1);
+		QCOMPARE(linkRange("tracks/\"Bass\"/knobs/\"Volume\""), (QJsonObject{{"min", 40}, {"max", 120}}));
+	}
+
+	//! An automation clip moves the "Value" of a Macro, and the removal of the
+	//! Macro lists the clip
+	void macroValueAutomation()
+	{
+		auto* bass = addInstrumentTrack("Bass");
+		ok("add_controller", {{"name", "Filter"}, {"kind", "macro"}});
+		const auto value = QString("controllers/\"Filter\"/knobs/\"Value\"");
+		ok("set_controller_targets", {{"controller", "controllers/\"Filter\""},
+			{"add", QJsonArray{"tracks/\"Bass\"/knobs/\"Volume\""}}});
+		auto* clip = addAutomationClip(addAutomationTrack("Auto"), 0);
+		ok("set_automation_targets", {{"clip", "tracks/1/clips/0"}, {"add", QJsonArray{value}}});
+		QCOMPARE(clip->objects().size(), std::size_t{1});
+		const auto removed = ok("remove_controller", {{"controller", "controllers/\"Filter\""}});
+		QCOMPARE(removed["automation_to_check"].toArray().size(), 1);
+		QVERIFY(clip->objects().empty());
+		QVERIFY(!bass->volumeModel()->controllerConnection());
 	}
 
 	void methodsListAllFiftyTwoMethods()
