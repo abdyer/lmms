@@ -42,6 +42,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
+#include <QPointer>
 #include <QJsonArray>
 #include <QRandomGenerator>
 #include <QScopeGuard>
@@ -127,15 +128,18 @@ struct KnobKey
 	}
 };
 
-//! A link from a Peak Controller effect (by its effectId) to a knob
+//! A link from a Peak Controller effect (by its effectId) or from an LFO
+//! controller of the rack (by its journal ID) to a knob
 struct ControllerLink
 {
 	int effectId = 0;
+	//! The journal ID of the LFO controller, or 0 for a link from a Peak Controller effect
+	jo_id_t lfoId = 0;
 	KnobKey knob;
 
 	bool operator==(const ControllerLink& other) const
 	{
-		return effectId == other.effectId && knob == other.knob;
+		return effectId == other.effectId && lfoId == other.lfoId && knob == other.knob;
 	}
 };
 
@@ -1791,8 +1795,12 @@ std::optional<KnobKey> knobKey(AutomatableModel* knob)
 //! its place below its track, instrument or effect.
 AutomatableModel* findByKey(const KnobKey& key, const QSet<AutomatableModel*>& knobs, bool byPlace)
 {
-	auto* byId = dynamic_cast<AutomatableModel*>(Engine::projectJournal()->journallingObject(key.id));
-	if (byId && knobs.contains(byId)) { return byId; }
+	// A knob that an undo makes again gets its saved ID, which is the ID without its top bit
+	for (const auto id : {key.id, ProjectJournal::idToSave(key.id)})
+	{
+		auto* byId = dynamic_cast<AutomatableModel*>(Engine::projectJournal()->journallingObject(id));
+		if (byId && knobs.contains(byId)) { return byId; }
+	}
 	if (!byPlace || key.root == KnobKey::Root::Knob) { return nullptr; }
 
 	auto* holder = Engine::projectJournal()->journallingObject(key.holder);
@@ -1841,8 +1849,24 @@ PeakControllerEffect* livePeak(int effectId)
 	return nullptr;
 }
 
-//! The links of the Peak Controllers in the shown chains. With only, the links of one effect.
-std::vector<ControllerLink> peakLinks(const std::vector<AutomatableModel*>& knobs,
+//! The LFO controller of the rack with a journal ID, or nullptr
+LfoController* liveLfo(jo_id_t id)
+{
+	auto* lfo = dynamic_cast<LfoController*>(Engine::projectJournal()->journallingObject(id));
+	return lfo && isInRack(lfo) ? lfo : nullptr;
+}
+
+//! The controller of a link, or nullptr if it is not there now
+Controller* liveController(const ControllerLink& link)
+{
+	if (link.lfoId) { return liveLfo(link.lfoId); }
+	auto* effect = livePeak(link.effectId);
+	return effect ? effect->controller() : nullptr;
+}
+
+//! The links of the Peak Controllers in the shown chains and of the LFO
+//! controllers of the rack. With only, the links of one Peak Controller effect.
+std::vector<ControllerLink> controllerLinks(const std::vector<AutomatableModel*>& knobs,
 	const PeakControllerEffect* only = nullptr)
 {
 	auto out = std::vector<ControllerLink>{};
@@ -1850,20 +1874,75 @@ std::vector<ControllerLink> peakLinks(const std::vector<AutomatableModel*>& knob
 	{
 		auto* connection = knob->controllerConnection();
 		if (!connection) { continue; }
-		const auto* effect = peakEffectOf(connection->getController());
-		if (!effect || (only && effect != only)) { continue; }
-		if (const auto key = knobKey(knob)) { out.push_back({effect->m_effectId, *key}); }
+		auto* controller = connection->getController();
+		auto link = ControllerLink{};
+		if (const auto* effect = peakEffectOf(controller))
+		{
+			if (only && effect != only) { continue; }
+			link.effectId = effect->m_effectId;
+		}
+		else if (auto* lfo = dynamic_cast<LfoController*>(controller); lfo && !only && isInRack(lfo))
+		{
+			link.lfoId = lfo->id();
+		}
+		else { continue; }
+		if (const auto key = knobKey(knob))
+		{
+			link.knob = *key;
+			out.push_back(link);
+		}
 	}
 	return out;
 }
 
+//! The connections of the knobs that have a Peak Controller or an LFO controller
+//! of the rack. An undo or a redo can load a knob again: then LMMS gives the knob
+//! a new connection and does not delete the old one (AutomatableModel::loadSettings).
+struct HeldConnections
+{
+	std::vector<std::pair<QPointer<AutomatableModel>, QPointer<ControllerConnection>>> connections;
+
+	HeldConnections()
+	{
+		for (auto* knob : allKnobs())
+		{
+			auto* connection = knob->controllerConnection();
+			if (!connection) { continue; }
+			const auto type = connection->getController()->type();
+			if (type == Controller::ControllerType::Peak || type == Controller::ControllerType::Lfo)
+			{
+				connections.emplace_back(knob, connection);
+			}
+		}
+	}
+
+	//! Deletes the old connections that no knob holds now
+	void deleteLost() const
+	{
+		auto held = QSet<ControllerConnection*>{};
+		for (auto* knob : allKnobs())
+		{
+			if (knob->controllerConnection()) { held.insert(knob->controllerConnection()); }
+		}
+		for (const auto& [knob, connection] : connections)
+		{
+			if (!connection || held.contains(connection)) { continue; }
+			// The connection tells the knob when it is deleted, and the knob then
+			// forgets its new connection. Thus cut the signals to the knob first.
+			if (knob) { connection->disconnect(knob); }
+			delete connection;
+		}
+	}
+};
+
 //! Makes the links of before again after an undo or a redo, and the links in
-//! the store whose effect and knob are there again. No link is made on a knob
+//! the store whose controller and knob are there again. No link is made on a knob
 //! that has automation now: the link of before goes into the store, so that a
 //! redo can make it again. A link from the store is also not made if the knob
-//! has another controller now. Removes the
-//! Peak Controller links that the undo or redo loaded from an older state: LMMS
-//! saves a link as a place in the list of controllers, which can be wrong now.
+//! has another controller now. Removes the Peak Controller and LFO links that
+//! the undo or redo loaded from an older state: LMMS saves a link as a place in
+//! the list of controllers, which can be wrong now. Before it makes a link, it
+//! deletes the connection that the knob has.
 void restoreLinks(const std::vector<ControllerLink>& before, ControllerLinkStore* store)
 {
 	const auto knobList = allKnobs();
@@ -1879,23 +1958,22 @@ void restoreLinks(const std::vector<ControllerLink>& before, ControllerLinkStore
 
 	const auto guard = Engine::audioEngine()->requestChangesGuard();
 	const auto relink = [&](const ControllerLink& link, bool fromStore) {
-		auto* effect = livePeak(link.effectId);
+		auto* controller = liveController(link);
 		auto* knob = findByKey(link.knob, knobs, !fromStore);
 		const auto keep = [&] {
 			if (std::find(kept.begin(), kept.end(), link) == kept.end()) { kept.push_back(link); }
 		};
-		if (!effect || !knob)
+		if (!controller || !knob)
 		{
 			keep();
 			return;
 		}
-		// A knob cannot have automation and a Peak Controller. The loop at the end cuts the link.
+		// A knob cannot have automation and a controller. The loop at the end cuts the link.
 		if (knob->isAutomated())
 		{
 			if (!fromStore) { keep(); }
 			return;
 		}
-		auto* controller = effect->controller();
 		auto* connection = knob->controllerConnection();
 		if (connection && connection->getController() == controller)
 		{
@@ -1905,8 +1983,7 @@ void restoreLinks(const std::vector<ControllerLink>& before, ControllerLinkStore
 		if (fromStore)
 		{
 			const auto type = connection ? connection->getController()->type() : Controller::ControllerType::Dummy;
-			const auto otherController = type == Controller::ControllerType::Midi
-				|| type == Controller::ControllerType::Lfo || linkedBefore.contains(knob);
+			const auto otherController = type == Controller::ControllerType::Midi || linkedBefore.contains(knob);
 			if (otherController) { return; }
 		}
 		if (connection)
@@ -1927,8 +2004,9 @@ void restoreLinks(const std::vector<ControllerLink>& before, ControllerLinkStore
 		if (!connection) { continue; }
 		auto* controller = connection->getController();
 		const auto type = controller->type();
-		if ((type == Controller::ControllerType::Peak || type == Controller::ControllerType::Dummy)
-			&& !made.contains({knob, controller}))
+		auto* lfo = dynamic_cast<LfoController*>(controller);
+		if ((type == Controller::ControllerType::Peak || type == Controller::ControllerType::Dummy
+			|| (lfo && isInRack(lfo))) && !made.contains({knob, controller}))
 		{
 			unlinkController(knob, connection);
 		}
@@ -3434,7 +3512,7 @@ QJsonObject addEffect(const QJsonObject& raw, const Context& context)
 
 //! Removes an effect. One undo step on the chain brings it back with its settings.
 //! For a Peak Controller, targets gives the links that the removal cut. An undo
-//! over the socket makes them again.
+//! over the socket makes them again, and also the links to the knobs of the effect.
 QJsonObject removeEffect(const QJsonObject& raw, const Context& context)
 {
 	const auto params = Params(raw, {"effect"});
@@ -3444,13 +3522,23 @@ QJsonObject removeEffect(const QJsonObject& raw, const Context& context)
 
 	auto removed = addressing.ref(owner);
 	removed["name"] = owner.effect->displayName();
-	// The removal of a Peak Controller cuts its links. Keep them, so that an undo can make them again.
+	// The removal of a Peak Controller cuts its links, and the removal of an effect
+	// cuts the links to its knobs. Keep them, so that an undo can make them again.
 	auto targets = QJsonArray{};
 	if (auto* peak = asPeak(owner.effect))
 	{
 		targets = controllerTargets(addressing, peak->controller());
-		for (const auto& link : peakLinks(allKnobs(), peak)) { context.links->links.push_back(link); }
+		for (const auto& link : controllerLinks(allKnobs(), peak)) { context.links->links.push_back(link); }
 	}
+	auto ownKnobs = std::vector<AutomatableModel*>{};
+	for (auto* knob : allKnobs())
+	{
+		for (auto* o = knob->parent(); o; o = o->parent())
+		{
+			if (o == owner.effect) { ownKnobs.push_back(knob); }
+		}
+	}
+	for (const auto& link : controllerLinks(ownKnobs)) { context.links->links.push_back(link); }
 
 	chain->addJournalCheckPoint();
 	{
@@ -4397,33 +4485,47 @@ QJsonObject setAutomationTargets(const QJsonObject& raw, const Context& context)
 	return result;
 }
 
-//! True if a link from a Peak Controller effect to a knob makes a loop: the
-//! knob is one of the effect, or the effect of the knob controls the source
-//! through other Peak Controllers. Controller::hasModel does not see this, because
-//! the knobs belong to the effect and not to its controller. A knob that is
-//! linked to a controlled knob counts as controlled, as in set_param.
-bool makesLoop(PeakControllerEffect* source, const AutomatableModel* knob, const std::vector<AutomatableModel*>& knobs)
+//! The controller that holds a knob: the controller of a Peak Controller effect,
+//! or an LFO controller of the rack. Nullptr for other knobs.
+Controller* controllerHolding(const AutomatableModel* knob)
 {
-	auto todo = std::vector<PeakControllerEffect*>{peakHolding(knob)};
-	auto seen = QSet<PeakControllerEffect*>{};
+	if (auto* peak = peakHolding(knob)) { return peak->controller(); }
+	for (auto* o = knob->parent(); o; o = o->parent())
+	{
+		if (auto* lfo = dynamic_cast<LfoController*>(o)) { return isInRack(lfo) ? lfo : nullptr; }
+	}
+	return nullptr;
+}
+
+//! True if a link from a controller to a knob makes a loop: the knob is one of
+//! the controller, or the controller of the knob controls the source through
+//! other Peak Controllers and LFO controllers. Controller::hasModel does not see
+//! this, because the knobs of a Peak Controller belong to the effect and not to
+//! its controller. A knob that is linked to a controlled knob counts as
+//! controlled, as in set_param. The chain can be of any length.
+bool makesLoop(const Controller* source, const AutomatableModel* knob, const std::vector<AutomatableModel*>& knobs)
+{
+	auto todo = std::vector<Controller*>{controllerHolding(knob)};
+	auto seen = QSet<Controller*>{};
 	while (!todo.empty())
 	{
-		auto* effect = todo.back();
+		auto* holder = todo.back();
 		todo.pop_back();
-		if (!effect || seen.contains(effect)) { continue; }
-		if (effect == source) { return true; }
-		seen.insert(effect);
+		if (!holder || seen.contains(holder)) { continue; }
+		if (holder == source) { return true; }
+		seen.insert(holder);
 		for (auto* other : knobs)
 		{
 			auto* connection = controllingConnection(other);
-			if (connection && connection->getController() == effect->controller()) { todo.push_back(peakHolding(other)); }
+			if (connection && connection->getController() == holder) { todo.push_back(controllerHolding(other)); }
 		}
 	}
 	return false;
 }
 
-//! Links knobs to a Peak Controller effect and unlinks them. Removes happen
-//! before adds, and an error changes nothing. No undo step, the same as in the GUI.
+//! Links knobs to a Peak Controller effect or to an LFO controller of the rack,
+//! and unlinks them. Removes happen before adds, and an error changes nothing. No
+//! undo step, the same as in the GUI.
 //! Only number knobs. A knob with automation is refused, also with replace. A
 //! knob with another controller needs replace: a MIDI link is lost then.
 //! An undo or a redo over the socket keeps the links (see restoreLinks).
@@ -4439,12 +4541,23 @@ QJsonObject setControllerTargets(const QJsonObject& raw, const Context& context)
 	const auto params = Params(raw, {"controller", "add", "remove", "replace"});
 	const auto addressing = Addressing{context.gen};
 	const auto resolver = Resolver{context.gen, addressing};
-	const auto owner = resolver.effect("controller", params.string("controller"));
-	auto* peak = asPeak(owner.effect);
-	if (!peak)
+	const auto target = resolver.resolve("controller", params.string("controller"));
+	const auto& owner = target.owner;
+	if (!target.isOwner() || (!owner.effect && !owner.controller))
 	{
-		raiseParam("controller", "This effect is not a Peak Controller. Only a Peak Controller effect can control knobs.",
-			{{"reason", "not_a_controller"}});
+		raiseParam("controller", "Param 'controller' must address a Peak Controller effect or an LFO controller.",
+			{{"reason", "wrong_object"}});
+	}
+	Controller* controller = owner.controller;
+	if (owner.effect)
+	{
+		auto* peak = asPeak(owner.effect);
+		if (!peak)
+		{
+			raiseParam("controller", "This effect is not a Peak Controller. Only a Peak Controller effect or an LFO "
+				"controller can control knobs.", {{"reason", "not_a_controller"}});
+		}
+		controller = peak->controller();
 	}
 	auto replace = false;
 	if (params.has("replace"))
@@ -4455,7 +4568,6 @@ QJsonObject setControllerTargets(const QJsonObject& raw, const Context& context)
 		}
 		replace = params.value("replace").toBool();
 	}
-	auto* controller = peak->controller();
 	const auto removes = knobList(addressing, resolver, params, "remove");
 	const auto adds = knobList(addressing, resolver, params, "add");
 	// Empty lists are the same as no lists
@@ -4512,7 +4624,7 @@ QJsonObject setControllerTargets(const QJsonObject& raw, const Context& context)
 			entryError("add", i, "an automation clip controls this knob. Remove the knob from the clip with "
 				"set_automation_targets first.", "already_automated", {{"clips", clips}});
 		}
-		if (makesLoop(peak, knob, knobs))
+		if (makesLoop(controller, knob, knobs))
 		{
 			entryError("add", i, "this link makes a loop: the knob changes the controller itself.", "controller_loop");
 		}
@@ -4975,10 +5087,12 @@ QJsonObject undo(const QJsonObject& raw, const Context& context)
 		raise(ControlError::NotAllowed, "There is nothing to undo.", {{"reason", "nothing_to_undo"}});
 	}
 	const auto solo = muteAndSolo();
-	const auto links = peakLinks(allKnobs());
+	const auto links = controllerLinks(allKnobs());
+	const auto held = HeldConnections{};
 	journal->undo();
 	relinkAutomation();
 	restoreLinks(links, context.links);
+	held.deleteLost();
 	updateSoloAfterUndo(solo, context);
 	return {};
 }
@@ -4992,10 +5106,12 @@ QJsonObject redo(const QJsonObject& raw, const Context& context)
 		raise(ControlError::NotAllowed, "There is nothing to redo.", {{"reason", "nothing_to_redo"}});
 	}
 	const auto solo = muteAndSolo();
-	const auto links = peakLinks(allKnobs());
+	const auto links = controllerLinks(allKnobs());
+	const auto held = HeldConnections{};
 	journal->redo();
 	relinkAutomation();
 	restoreLinks(links, context.links);
+	held.deleteLost();
 	updateSoloAfterUndo(solo, context);
 	return {};
 }

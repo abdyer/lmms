@@ -6105,6 +6105,194 @@ private slots:
 			{"handle", lfo["handle"]}, {"path", "controllers/\"Wobble\""}, {"name", "Wobble"}}}));
 	}
 
+	//! The paths of the knobs that list_controllers gives as targets of an LFO
+	QStringList lfoTargets(const QString& lfo)
+	{
+		auto paths = QStringList{};
+		const auto entry = ok("list_controllers", {{"controller", lfo}})["controllers"].toArray()[0].toObject();
+		for (const auto& target : entry["targets"].toArray()) { paths << target.toObject()["path"].toString(); }
+		return paths;
+	}
+
+	//! set_controller_targets links knobs to a rack LFO and unlinks them, also a
+	//! knob of another LFO. No undo step.
+	void setControllerTargetsWithRackLfo()
+	{
+		auto* bass = addInstrumentTrack("Bass");
+		const auto master = ok("add_controller", {{"name", "Master LFO"}});
+		ok("add_controller", {{"name", "Drift LFO"}});
+		auto* masterLfo = Engine::getSong()->controllers()[0];
+		auto* driftLfo = Engine::getSong()->controllers()[1];
+		const auto volume = QString("tracks/\"Bass\"/knobs/\"Volume\"");
+		const auto amount = QString("controllers/\"Master LFO\"/knobs/\"Oscillator amount\"");
+		Engine::projectJournal()->clearJournal();
+
+		auto result = ok("set_controller_targets", {{"controller", master["handle"]}, {"add", QJsonArray{volume}}});
+		QCOMPARE(result["controller"].toObject(),
+			(QJsonObject{{"handle", master["handle"]}, {"path", "controllers/\"Master LFO\""}}));
+		QCOMPARE(result["linked"].toInt(), 1);
+		QCOMPARE(result["unlinked"].toInt(), 0);
+		QCOMPARE(result["replaced"].toArray(), QJsonArray{});
+		QCOMPARE(result["targets"].toArray().size(), 1);
+		QCOMPARE(result["targets"].toArray()[0].toObject()["path"].toString(), volume);
+		QCOMPARE(bass->volumeModel()->controllerConnection()->getController(), masterLfo);
+
+		// Drift LFO -> Master LFO "Oscillator amount" -> bass volume
+		result = ok("set_controller_targets", {{"controller", "controllers/\"Drift LFO\""}, {"add", QJsonArray{amount}}});
+		QCOMPARE(result["linked"].toInt(), 1);
+		QCOMPARE(controllerPath(amount), QString("controllers/\"Drift LFO\""));
+		QCOMPARE(lfoTargets("controllers/\"Drift LFO\""), QStringList{amount});
+		QCOMPARE(lfoTargets("controllers/\"Master LFO\""), QStringList{volume});
+		QVERIFY(!Engine::projectJournal()->canUndo());
+
+		// A knob that is already linked is no change
+		result = ok("set_controller_targets", {{"controller", master["path"]}, {"add", QJsonArray{volume}}});
+		QCOMPARE(result["linked"].toInt(), 0);
+		QCOMPARE(masterLfo->connectionCount(), 1);
+
+		result = ok("set_controller_targets", {{"controller", "controllers/1"}, {"remove", QJsonArray{amount}}});
+		QCOMPARE(result["unlinked"].toInt(), 1);
+		QCOMPARE(result["targets"].toArray(), QJsonArray{});
+		QCOMPARE(driftLfo->connectionCount(), 0);
+		QCOMPARE(controllerPath(amount), QString{});
+		QCOMPARE(reason(fail("set_controller_targets", {{"controller", "controllers/1"},
+			{"remove", QJsonArray{amount}}})), QString("target_not_found"));
+	}
+
+	//! The loop check follows the links of rack LFOs and of Peak Controllers. The
+	//! replace rule is the same as for a Peak Controller, MIDI included.
+	void setControllerTargetsLfoLoopsAndReplace()
+	{
+		auto* bass = addInstrumentTrack("Bass");
+		ok("add_controller", {{"name", "Master LFO"}});
+		ok("add_controller", {{"name", "Drift LFO"}});
+		auto* masterLfo = Engine::getSong()->controllers()[0];
+		const auto master = QString("controllers/\"Master LFO\"");
+		const auto drift = QString("controllers/\"Drift LFO\"");
+		const auto volume = QString("tracks/\"Bass\"/knobs/\"Volume\"");
+		const auto panning = QString("tracks/\"Bass\"/knobs/\"Panning\"");
+
+		// An LFO linked to its own knob
+		auto error = fail("set_controller_targets", {{"controller", master}, {"add", QJsonArray{master + "/knobs/\"Base value\""}}});
+		QCOMPARE(reason(error), QString("controller_loop"));
+		// A loop through another LFO
+		ok("set_controller_targets", {{"controller", drift}, {"add", QJsonArray{master + "/knobs/\"Oscillator amount\""}}});
+		error = fail("set_controller_targets", {{"controller", master}, {"add", QJsonArray{drift + "/knobs/\"Oscillator speed\""}}});
+		QCOMPARE(reason(error), QString("controller_loop"));
+		// A MIDI link is replaced only with replace
+		auto* midi = Controller::create(Controller::ControllerType::Midi, Engine::getSong());
+		bass->panningModel()->setControllerConnection(new ControllerConnection(midi));
+		error = fail("set_controller_targets", {{"controller", master}, {"add", QJsonArray{panning}}});
+		QCOMPARE(reason(error), QString("already_controlled"));
+		QCOMPARE(error.data["controller"].toObject()["kind"].toString(), QString("midi"));
+		auto result = ok("set_controller_targets", {{"controller", master}, {"add", QJsonArray{panning}}, {"replace", true}});
+		QCOMPARE(result["replaced"].toArray().size(), 1);
+		QCOMPARE(result["replaced"].toArray()[0].toObject()["controller"].toObject()["kind"].toString(), QString("midi"));
+		QCOMPARE(bass->panningModel()->controllerConnection()->getController(), masterLfo);
+
+		// A knob of another LFO
+		ok("set_controller_targets", {{"controller", master}, {"add", QJsonArray{volume}}});
+		error = fail("set_controller_targets", {{"controller", drift}, {"add", QJsonArray{volume}}});
+		QCOMPARE(reason(error), QString("already_controlled"));
+		QCOMPARE(error.data["controller"].toObject()["path"].toString(), master);
+
+		if (!hasEffects()) { return; }
+		// Peak -> LFO knob and LFO -> Peak knob
+		addPeak("tracks/\"Bass\"");
+		const auto peak = QString("tracks/\"Bass\"/effects/\"Peak Controller\"");
+		ok("set_controller_targets", {{"controller", peak}, {"add", QJsonArray{master + "/knobs/\"Base value\""}}});
+		QCOMPARE(controllerPath(master + "/knobs/\"Base value\""), peak);
+		error = fail("set_controller_targets", {{"controller", master}, {"add", QJsonArray{peak + "/knobs/\"Attack\""}}});
+		QCOMPARE(reason(error), QString("controller_loop"));
+		ok("set_controller_targets", {{"controller", drift}, {"add", QJsonArray{peak + "/knobs/\"Attack\""}}});
+		QCOMPARE(controllerPath(peak + "/knobs/\"Attack\""), drift);
+		// Peak -> Drift LFO would close the loop Drift LFO -> Peak
+		error = fail("set_controller_targets", {{"controller", peak}, {"add", QJsonArray{drift + "/knobs/\"Base value\""}}});
+		QCOMPARE(reason(error), QString("controller_loop"));
+	}
+
+	//! LMMS saves an LFO link as a place in the list of controllers. A socket undo
+	//! of an unrelated edit links the knob to its LFO again, also when the list
+	//! changed after the step, and leaves no old connection.
+	void lfoLinksStayAfterSocketUndo()
+	{
+		auto* bass = addInstrumentTrack("Bass");
+		ok("add_controller", {{"name", "First LFO"}});
+		ok("add_controller", {{"name", "Master LFO"}});
+		ok("add_controller", {{"name", "Drift LFO"}});
+		auto* masterLfo = Engine::getSong()->controllers()[1];
+		auto* driftLfo = Engine::getSong()->controllers()[2];
+		const auto amount = QString("controllers/\"Master LFO\"/knobs/\"Oscillator amount\"");
+		ok("set_controller_targets", {{"controller", "controllers/\"Master LFO\""},
+			{"add", QJsonArray{"tracks/\"Bass\"/knobs/\"Volume\""}}});
+		ok("set_controller_targets", {{"controller", "controllers/\"Drift LFO\""}, {"add", QJsonArray{amount}}});
+		Engine::projectJournal()->clearJournal();
+
+		// The step saves the track with its link to the second controller
+		ok("rename_track", {{"track", "tracks/\"Bass\""}, {"name", "Bass 2"}});
+		ok("remove_controller", {{"controller", "controllers/\"First LFO\""}});
+		ok("add_controller", {{"name", "Third LFO"}});
+		auto* thirdLfo = Engine::getSong()->controllers()[2];
+
+		ok("undo");
+		QCOMPARE(bass->name(), QString("Bass"));
+		QVERIFY(bass->volumeModel()->controllerConnection());
+		QCOMPARE(bass->volumeModel()->controllerConnection()->getController(), masterLfo);
+		QCOMPARE(masterLfo->connectionCount(), 1);
+		QCOMPARE(thirdLfo->connectionCount(), 0);
+		QCOMPARE(controllerPath(amount), QString("controllers/\"Drift LFO\""));
+		QCOMPARE(driftLfo->connectionCount(), 1);
+
+		ok("redo");
+		QCOMPARE(bass->name(), QString("Bass 2"));
+		QCOMPARE(bass->volumeModel()->controllerConnection()->getController(), masterLfo);
+		QCOMPARE(masterLfo->connectionCount(), 1);
+		QCOMPARE(thirdLfo->connectionCount(), 0);
+	}
+
+	//! An undo of an older step on a knob that is not linked now does not make a
+	//! stale LFO link again
+	void socketUndoCutsStaleLfoLink()
+	{
+		auto* bass = addInstrumentTrack("Bass");
+		ok("add_controller", {{"name", "Master LFO"}});
+		auto* masterLfo = Engine::getSong()->controllers()[0];
+		const auto volume = QString("tracks/\"Bass\"/knobs/\"Volume\"");
+		ok("set_controller_targets", {{"controller", "controllers/0"}, {"add", QJsonArray{volume}}});
+		Engine::projectJournal()->clearJournal();
+		ok("rename_track", {{"track", "tracks/\"Bass\""}, {"name", "Bass 2"}});
+		ok("set_controller_targets", {{"controller", "controllers/0"},
+			{"remove", QJsonArray{"tracks/\"Bass 2\"/knobs/\"Volume\""}}});
+
+		ok("undo");
+		QVERIFY(!bass->volumeModel()->controllerConnection());
+		QCOMPARE(masterLfo->connectionCount(), 0);
+	}
+
+	//! remove_effect keeps the LFO links of the knobs of the effect, so that an undo makes them again
+	void lfoLinksOfRemovedEffectComeBackAfterUndo()
+	{
+		if (!hasEffects()) { QSKIP("The effects cannot load in this test executable"); }
+		addInstrumentTrack("Bass");
+		ok("add_controller", {{"name", "Master LFO"}});
+		auto* masterLfo = Engine::getSong()->controllers()[0];
+		const auto amp = addEffect("tracks/\"Bass\"", "amplifier");
+		const auto knob = amp["path"].toString() + "/knobs/\"Volume\"";
+		ok("set_controller_targets", {{"controller", "controllers/0"}, {"add", QJsonArray{knob}}});
+		Engine::projectJournal()->clearJournal();
+
+		ok("remove_effect", {{"effect", amp["path"]}});
+		QCOMPARE(masterLfo->connectionCount(), 0);
+		ok("undo");
+		QCOMPARE(controllerPath(knob), QString("controllers/\"Master LFO\""));
+		QCOMPARE(masterLfo->connectionCount(), 1);
+		ok("redo");
+		QCOMPARE(masterLfo->connectionCount(), 0);
+		ok("undo");
+		QCOMPARE(controllerPath(knob), QString("controllers/\"Master LFO\""));
+		QCOMPARE(masterLfo->connectionCount(), 1);
+	}
+
 	void methodsListAllFiftyOneMethods()
 	{
 		const auto methods = ControlApi::methods();
