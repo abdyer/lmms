@@ -6688,6 +6688,31 @@ private slots:
 		QVERIFY(!Engine::projectJournal()->canUndo());
 	}
 
+	void setParamValueStopsSync()
+	{
+		auto* speed = dynamic_cast<TempoSyncKnobModel*>(wobbleKnob("Oscillator speed"));
+		Engine::getSong()->setTempo(120);
+		ok("set_param", {{"knob", WobbleSpeed}, {"sync", 0.75}});
+		Engine::projectJournal()->clearJournal();
+
+		// The value of 0.75 beat at 120 BPM is 0.375 s. The same value stops sync too.
+		const auto knob = ok("set_param", {{"knob", WobbleSpeed}, {"value", 0.375}});
+		QVERIFY(knob["sync"].isNull());
+		QCOMPARE(knob["sync_stopped"].toDouble(), 0.75);
+		QCOMPARE(speed->syncMode(), TempoSyncKnobModel::SyncMode::None);
+		QVERIFY(!listedKnob(WobbleSpeed).contains("sync_stopped"));
+
+		// One undo step brings back the value and the sync
+		ok("set_param", {{"knob", WobbleSpeed}, {"sync", 2}});
+		Engine::projectJournal()->clearJournal();
+		ok("set_param", {{"knob", WobbleSpeed}, {"value", 3}});
+		QCOMPARE(speed->value(), 3.f);
+		ok("undo");
+		QCOMPARE(speed->syncMode(), TempoSyncKnobModel::SyncMode::HalfNote);
+		QCOMPARE(speed->value(), 1.f);
+		QVERIFY(!Engine::projectJournal()->canUndo());
+	}
+
 	void methodsListAllFiftyTwoMethods()
 	{
 		const auto methods = ControlApi::methods();

@@ -3473,6 +3473,20 @@ QJsonObject setParam(const QJsonObject& raw, const Context& context)
 		if (ref.knob == &channel->m_soloModel) { return setSolo(ref, channel, value, context); }
 	}
 
+	// A value stops sync, as a drag of the knob in the GUI does. The checkpoint
+	// of the knob holds the value and the sync, so one undo brings back both.
+	auto* sync = dynamic_cast<TempoSyncKnobModel*>(ref.knob);
+	if (const auto beats = sync ? syncBeats(sync) : std::nullopt)
+	{
+		sync->addJournalCheckPoint();
+		const auto paused = pauseJournalling();
+		sync->disableSync();
+		sync->setValue(value);
+		auto result = knobEntry(addressing, ref);
+		result["sync_stopped"] = *beats;
+		return result;
+	}
+
 	// setValue takes one checkpoint, and none if the value does not change
 	const auto old = ref.knob->value<float>();
 	ref.knob->setValue(value);
