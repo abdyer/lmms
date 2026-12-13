@@ -67,6 +67,7 @@
 #include "InstrumentTrack.h"
 #include "Ladspa2LMMS.h"
 #include "LfoController.h"
+#include "MacroController.h"
 #include "LadspaBase.h"
 #include "LadspaControl.h"
 #include "MidiClient.h"
@@ -130,13 +131,13 @@ struct KnobKey
 	}
 };
 
-//! A link from a Peak Controller effect (by its effectId) or from an LFO
-//! controller of the rack (by its journal ID) to a knob
+//! A link from a Peak Controller effect (by its effectId) or from an LFO or a
+//! Macro of the rack (by its journal ID) to a knob
 struct ControllerLink
 {
 	int effectId = 0;
-	//! The journal ID of the LFO controller, or 0 for a link from a Peak Controller effect
-	jo_id_t lfoId = 0;
+	//! The journal ID of the rack controller, or 0 for a link from a Peak Controller effect
+	jo_id_t rackId = 0;
 	KnobKey knob;
 	//! The range of the link (see ControllerConnection). Not part of the identity of the link.
 	std::optional<float> rangeMin;
@@ -144,7 +145,7 @@ struct ControllerLink
 
 	bool operator==(const ControllerLink& other) const
 	{
-		return effectId == other.effectId && lfoId == other.lfoId && knob == other.knob;
+		return effectId == other.effectId && rackId == other.rackId && knob == other.knob;
 	}
 };
 
@@ -475,32 +476,51 @@ std::vector<MixerChannel*> mixerChannels()
 	return out;
 }
 
-//! The LFO controllers of the Controller Rack, in the order of Song::controllers().
-//! The rack can also have other kinds of controllers: they are not in this list.
-std::vector<LfoController*> rackLfos()
+//! An LFO or a Macro: the kinds of controllers that the socket shows in the rack
+bool isRackKind(const Controller* controller)
 {
-	auto out = std::vector<LfoController*>{};
+	return controller
+		&& (controller->type() == Controller::ControllerType::Lfo
+			|| controller->type() == Controller::ControllerType::Macro);
+}
+
+bool isRackKind(const QObject* object) { return isRackKind(dynamic_cast<const Controller*>(object)); }
+
+bool isRackKind(const JournallingObject* object) { return isRackKind(dynamic_cast<const Controller*>(object)); }
+
+//! The LFOs and the Macros of the Controller Rack, in the order of Song::controllers().
+//! The rack can also have other kinds of controllers: they are not in this list.
+std::vector<Controller*> rackControllers()
+{
+	auto out = std::vector<Controller*>{};
 	for (auto* controller : Engine::getSong()->controllers())
 	{
-		if (auto* lfo = dynamic_cast<LfoController*>(controller)) { out.push_back(lfo); }
+		if (isRackKind(controller)) { out.push_back(controller); }
 	}
 	return out;
 }
 
-bool isInRack(const LfoController* lfo)
+bool isInRack(const Controller* controller)
 {
-	const auto lfos = rackLfos();
-	return std::find(lfos.begin(), lfos.end(), lfo) != lfos.end();
+	const auto controllers = rackControllers();
+	return std::find(controllers.begin(), controllers.end(), controller) != controllers.end();
 }
 
-//! The six knobs of an LFO controller, in the order of the LFO dialog: "Base value",
-//! "Oscillator speed", "Oscillator amount", "Oscillator phase", "Oscillator waveform"
-//! and "Frequency Multiplier". They are the direct children of the LFO that are knobs.
-//! The "Numerator" and "Denominator" knobs of the speed knob are not direct children.
-std::vector<AutomatableModel*> lfoKnobs(const LfoController* lfo)
+//! "lfo" or "macro"
+QString rackKind(const Controller* controller)
+{
+	return controller->type() == Controller::ControllerType::Macro ? "macro" : "lfo";
+}
+
+//! The knobs of a rack controller. They are its direct children that are knobs.
+//! An LFO has six, in the order of the LFO dialog: "Base value", "Oscillator speed",
+//! "Oscillator amount", "Oscillator phase", "Oscillator waveform" and "Frequency
+//! Multiplier". The "Numerator" and "Denominator" knobs of the speed knob are not
+//! direct children. A Macro has one: "Value".
+std::vector<AutomatableModel*> rackKnobs(const Controller* controller)
 {
 	auto out = std::vector<AutomatableModel*>{};
-	for (auto* child : lfo->children())
+	for (auto* child : controller->children())
 	{
 		if (auto* knob = dynamic_cast<AutomatableModel*>(child)) { out.push_back(knob); }
 	}
@@ -508,14 +528,14 @@ std::vector<AutomatableModel*> lfoKnobs(const LfoController* lfo)
 }
 
 //! An object that has knobs: a track, a mixer channel, an effect in the chain of
-//! one of these, or an LFO controller of the Controller Rack. For an effect, track
+//! one of these, or an LFO or a Macro of the Controller Rack. For an effect, track
 //! or channel is the owner of the chain.
 struct Owner
 {
 	Track* track = nullptr;
 	MixerChannel* channel = nullptr;
 	Effect* effect = nullptr;
-	LfoController* controller = nullptr;
+	Controller* controller = nullptr;
 
 	explicit operator bool() const { return track || channel || controller; }
 };
@@ -722,7 +742,7 @@ KnobNode knobTree(const Owner& owner)
 	if (owner.effect) { addEffectKnobs(owner.effect, root); }
 	else if (owner.controller)
 	{
-		for (auto* knob : lfoKnobs(owner.controller)) { addKnobNode(root, knob->displayName(), knob); }
+		for (auto* knob : rackKnobs(owner.controller)) { addKnobNode(root, knob->displayName(), knob); }
 	}
 	else
 	{
@@ -803,7 +823,11 @@ Owner ownerOf(AutomatableModel* knob)
 		if (auto* track = qobject_cast<Track*>(o)) { return shown(track); }
 		if (auto* instrument = dynamic_cast<Instrument*>(o)) { return shown(instrument->instrumentTrack()); }
 		if (auto* effect = qobject_cast<Effect*>(o)) { return ownerOfEffect(effect); }
-		if (auto* lfo = qobject_cast<LfoController*>(o)) { return isInRack(lfo) ? Owner{.controller = lfo} : Owner{}; }
+		if (isRackKind(o))
+		{
+			auto* controller = dynamic_cast<Controller*>(o);
+			return isInRack(controller) ? Owner{.controller = controller} : Owner{};
+		}
 	}
 	for (auto* channel : mixerChannels())
 	{
@@ -875,18 +899,18 @@ public:
 		return channelPath(route->sender()) + "/sends/" + channelSegment(route->receiver());
 	}
 
-	//! controllers/"Name" if no other LFO in the rack has the name, else controllers/<n>
-	QString controllerPath(const LfoController* lfo) const
+	//! controllers/"Name" if no other LFO or Macro in the rack has the name, else controllers/<n>
+	QString controllerPath(const Controller* controller) const
 	{
-		const auto lfos = rackLfos();
-		const auto same = std::count_if(lfos.begin(), lfos.end(),
-			[&](const LfoController* l) { return l->name() == lfo->name(); });
-		if (same == 1) { return "controllers/" + quote(lfo->name()); }
-		const auto index = std::find(lfos.begin(), lfos.end(), lfo) - lfos.begin();
+		const auto controllers = rackControllers();
+		const auto same = std::count_if(controllers.begin(), controllers.end(),
+			[&](const Controller* c) { return c->name() == controller->name(); });
+		if (same == 1) { return "controllers/" + quote(controller->name()); }
+		const auto index = std::find(controllers.begin(), controllers.end(), controller) - controllers.begin();
 		return QString("controllers/%1").arg(index);
 	}
 
-	//! The path of a track, a mixer channel, an effect or an LFO controller
+	//! The path of a track, a mixer channel, an effect or a rack controller
 	QString path(const Owner& owner) const
 	{
 		if (owner.controller) { return controllerPath(owner.controller); }
@@ -1015,13 +1039,13 @@ public:
 		return target.owner.channel;
 	}
 
-	//! An LFO controller of the Controller Rack
-	LfoController* controller(const QString& param, const QString& address) const
+	//! An LFO or a Macro of the Controller Rack
+	Controller* controller(const QString& param, const QString& address) const
 	{
 		const auto target = resolve(param, address);
 		if (!target.isOwner() || !target.owner.controller)
 		{
-			raiseParam(param, QString("Param '%1' must address an LFO controller.").arg(param),
+			raiseParam(param, QString("Param '%1' must address an LFO or a Macro of the rack.").arg(param),
 				{{"reason", "wrong_object"}});
 		}
 		return target.owner.controller;
@@ -1107,9 +1131,9 @@ private:
 		}
 		else if (kind == "controller")
 		{
-			auto* lfo = dynamic_cast<LfoController*>(object);
-			if (!lfo) { stale(param, handle, "wrong_kind", "This handle is not an LFO controller."); }
-			if (isInRack(lfo)) { target.owner.controller = lfo; }
+			if (!isRackKind(object)) { stale(param, handle, "wrong_kind", "This handle is not a rack controller."); }
+			auto* controller = dynamic_cast<Controller*>(object);
+			if (isInRack(controller)) { target.owner.controller = controller; }
 		}
 		else if (kind == "channel")
 		{
@@ -1201,16 +1225,16 @@ private:
 		return chain->effects()[select(param, segment, "effect", candidates)];
 	}
 
-	LfoController* selectController(const QString& param, const Segment& segment) const
+	Controller* selectController(const QString& param, const Segment& segment) const
 	{
-		const auto lfos = rackLfos();
+		const auto controllers = rackControllers();
 		auto candidates = std::vector<Candidate>{};
-		for (auto* lfo : lfos)
+		for (auto* controller : controllers)
 		{
-			candidates.push_back({static_cast<int>(candidates.size()), lfo->name(),
-				m_addressing.handle(Owner{.controller = lfo})});
+			candidates.push_back({static_cast<int>(candidates.size()), controller->name(),
+				m_addressing.handle(Owner{.controller = controller})});
 		}
-		return lfos[select(param, segment, "controller", candidates)];
+		return controllers[select(param, segment, "controller", candidates)];
 	}
 
 	Target resolvePath(const QString& param, const QString& path) const
@@ -1444,9 +1468,9 @@ std::vector<AutomatableModel*> allKnobs()
 		add(chain->enabledModel());
 		for (auto* effect : chain->effects()) { addBelow(effect); }
 	}
-	for (auto* lfo : rackLfos())
+	for (auto* controller : rackControllers())
 	{
-		for (auto* knob : lfoKnobs(lfo)) { add(knob); }
+		for (auto* knob : rackKnobs(controller)) { add(knob); }
 	}
 	return out;
 }
@@ -1541,19 +1565,20 @@ QString controllerKind(const Controller* controller)
 		case Controller::ControllerType::Peak: return "peak";
 		case Controller::ControllerType::Midi: return "midi";
 		case Controller::ControllerType::Lfo: return "lfo";
+		case Controller::ControllerType::Macro: return "macro";
 		default: return "none";
 	}
 }
 
-//! The "controller" object of a knob. Only a Peak Controller and an LFO
-//! controller of the rack have a handle and a path.
+//! The "controller" object of a knob. Only a Peak Controller and an LFO or a
+//! Macro of the rack have a handle and a path.
 QJsonObject controllerObject(const Addressing& addressing, Controller* controller)
 {
 	auto out = QJsonObject{{"kind", controllerKind(controller)}};
-	if (auto* lfo = dynamic_cast<LfoController*>(controller); lfo && isInRack(lfo))
+	if (isRackKind(controller) && isInRack(controller))
 	{
-		const auto owner = Owner{.controller = lfo};
-		out["name"] = lfo->name();
+		const auto owner = Owner{.controller = controller};
+		out["name"] = controller->name();
 		out["handle"] = addressing.handle(owner);
 		out["path"] = addressing.path(owner);
 	}
@@ -1640,8 +1665,8 @@ SyncHolder syncHolder(TempoSyncKnobModel* knob)
 {
 	if (auto* lfo = dynamic_cast<LfoController*>(knob->parent()))
 	{
-		// See lfoKnobs() for the order of the knobs
-		const auto knobs = lfoKnobs(lfo);
+		// See rackKnobs() for the order of the knobs
+		const auto knobs = rackKnobs(lfo);
 		if (knobs.size() == 6 && knobs[1] == knob) { return {lfo, knobs[5]}; }
 	}
 	if (auto* parameters = dynamic_cast<EnvelopeAndLfoParameters*>(knob->parent());
@@ -2000,23 +2025,24 @@ PeakControllerEffect* livePeak(int effectId)
 	return nullptr;
 }
 
-//! The LFO controller of the rack with a journal ID, or nullptr
-LfoController* liveLfo(jo_id_t id)
+//! The LFO or Macro of the rack with a journal ID, or nullptr
+Controller* liveRackController(jo_id_t id)
 {
-	auto* lfo = dynamic_cast<LfoController*>(Engine::projectJournal()->journallingObject(id));
-	return lfo && isInRack(lfo) ? lfo : nullptr;
+	auto* object = Engine::projectJournal()->journallingObject(id);
+	auto* controller = isRackKind(object) ? dynamic_cast<Controller*>(object) : nullptr;
+	return controller && isInRack(controller) ? controller : nullptr;
 }
 
 //! The controller of a link, or nullptr if it is not there now
 Controller* liveController(const ControllerLink& link)
 {
-	if (link.lfoId) { return liveLfo(link.lfoId); }
+	if (link.rackId) { return liveRackController(link.rackId); }
 	auto* effect = livePeak(link.effectId);
 	return effect ? effect->controller() : nullptr;
 }
 
-//! The links of the Peak Controllers in the shown chains and of the LFO
-//! controllers of the rack. With only, the links of one Peak Controller effect.
+//! The links of the Peak Controllers in the shown chains and of the LFOs and
+//! Macros of the rack. With only, the links of one Peak Controller effect.
 std::vector<ControllerLink> controllerLinks(const std::vector<AutomatableModel*>& knobs,
 	const PeakControllerEffect* only = nullptr)
 {
@@ -2032,9 +2058,9 @@ std::vector<ControllerLink> controllerLinks(const std::vector<AutomatableModel*>
 			if (only && effect != only) { continue; }
 			link.effectId = effect->m_effectId;
 		}
-		else if (auto* lfo = dynamic_cast<LfoController*>(controller); lfo && !only && isInRack(lfo))
+		else if (!only && isRackKind(controller) && isInRack(controller))
 		{
-			link.lfoId = lfo->id();
+			link.rackId = controller->id();
 		}
 		else { continue; }
 		if (const auto key = knobKey(knob))
@@ -2096,7 +2122,7 @@ struct MidiLinkRanges
 	}
 };
 
-//! The connections of the knobs that have a Peak Controller or an LFO controller
+//! The connections of the knobs that have a Peak Controller or an LFO or a Macro
 //! of the rack. An undo or a redo can load a knob again: then LMMS gives the knob
 //! a new connection and does not delete the old one (AutomatableModel::loadSettings).
 struct HeldConnections
@@ -2110,7 +2136,8 @@ struct HeldConnections
 			auto* connection = knob->controllerConnection();
 			if (!connection) { continue; }
 			const auto type = connection->getController()->type();
-			if (type == Controller::ControllerType::Peak || type == Controller::ControllerType::Lfo)
+			if (type == Controller::ControllerType::Peak || type == Controller::ControllerType::Lfo
+				|| type == Controller::ControllerType::Macro)
 			{
 				connections.emplace_back(knob, connection);
 			}
@@ -2209,9 +2236,8 @@ void restoreLinks(const std::vector<ControllerLink>& before, ControllerLinkStore
 		if (!connection) { continue; }
 		auto* controller = connection->getController();
 		const auto type = controller->type();
-		auto* lfo = dynamic_cast<LfoController*>(controller);
 		if ((type == Controller::ControllerType::Peak || type == Controller::ControllerType::Dummy
-			|| (lfo && isInRack(lfo))) && !made.contains({knob, controller}))
+			|| (isRackKind(controller) && isInRack(controller))) && !made.contains({knob, controller}))
 		{
 			unlinkController(knob, connection);
 		}
@@ -2431,10 +2457,11 @@ QJsonObject getProjectSummary(const QJsonObject& raw, const Context& context)
 	}
 
 	auto controllers = QJsonArray{};
-	for (auto* lfo : rackLfos())
+	for (auto* controller : rackControllers())
 	{
-		auto entry = addressing.ref(Owner{.controller = lfo});
-		entry["name"] = lfo->name();
+		auto entry = addressing.ref(Owner{.controller = controller});
+		entry["name"] = controller->name();
+		entry["kind"] = rackKind(controller);
 		controllers.append(entry);
 	}
 
@@ -5036,20 +5063,24 @@ QJsonObject setAutomationTargets(const QJsonObject& raw, const Context& context)
 }
 
 //! The controller that holds a knob: the controller of a Peak Controller effect,
-//! or an LFO controller of the rack. Nullptr for other knobs.
+//! or an LFO or a Macro of the rack. Nullptr for other knobs.
 Controller* controllerHolding(const AutomatableModel* knob)
 {
 	if (auto* peak = peakHolding(knob)) { return peak->controller(); }
 	for (auto* o = knob->parent(); o; o = o->parent())
 	{
-		if (auto* lfo = dynamic_cast<LfoController*>(o)) { return isInRack(lfo) ? lfo : nullptr; }
+		if (isRackKind(o))
+		{
+			auto* controller = dynamic_cast<Controller*>(o);
+			return isInRack(controller) ? controller : nullptr;
+		}
 	}
 	return nullptr;
 }
 
 //! True if a link from a controller to a knob makes a loop: the knob is one of
 //! the controller, or the controller of the knob controls the source through
-//! other Peak Controllers and LFO controllers. Controller::hasModel does not see
+//! other Peak Controllers, LFOs and Macros. Controller::hasModel does not see
 //! this, because the knobs of a Peak Controller belong to the effect and not to
 //! its controller. A knob that is linked to a controlled knob counts as
 //! controlled, as in set_param. The chain can be of any length.
@@ -5417,7 +5448,7 @@ QJsonObject setMidiController(const QJsonObject& raw, const Context& context)
 // Controller Rack
 // ---------------------------------------------------------------------------
 
-//! The value of an LFO knob in list_controllers: the option name for a knob
+//! The value of a rack knob in list_controllers: the option name for a knob
 //! with names for its values, else the number
 QJsonValue lfoKnobValue(const AutomatableModel* knob)
 {
@@ -5431,45 +5462,62 @@ QJsonValue lfoKnobValue(const AutomatableModel* knob)
 	return cleanFloat(knob->value<float>());
 }
 
-//! One entry of list_controllers
-QJsonObject controllerEntry(const Addressing& addressing, LfoController* lfo)
+//! The "midi" object of a Macro in list_controllers: its MIDI input, or null
+QJsonValue macroMidiInput(const MacroController* macro)
 {
-	const auto lfos = rackLfos();
-	auto entry = addressing.ref(Owner{.controller = lfo});
-	entry["index"] = static_cast<int>(std::find(lfos.begin(), lfos.end(), lfo) - lfos.begin());
-	entry["name"] = lfo->name();
+	if (!macro->hasMidiInput()) { return QJsonValue::Null; }
+	return QJsonObject{
+		{"cc", macro->midiCc()},
+		{"channel", macro->midiChannel()},
+		{"inputs", QJsonArray::fromStringList(macro->midiInputs())},
+	};
+}
+
+//! One entry of list_controllers
+QJsonObject controllerEntry(const Addressing& addressing, Controller* controller)
+{
+	const auto controllers = rackControllers();
+	auto entry = addressing.ref(Owner{.controller = controller});
+	entry["index"] = static_cast<int>(std::find(controllers.begin(), controllers.end(), controller) - controllers.begin());
+	entry["name"] = controller->name();
+	entry["kind"] = rackKind(controller);
 	auto knobs = QJsonObject{};
-	for (const auto& node : knobTree(Owner{.controller = lfo}).children)
+	for (const auto& node : knobTree(Owner{.controller = controller}).children)
 	{
 		knobs[node->name] = lfoKnobValue(node->knob);
 	}
 	entry["knobs"] = knobs;
-	entry["targets"] = controllerTargets(addressing, lfo);
+	entry["targets"] = controllerTargets(addressing, controller);
+	if (const auto* macro = dynamic_cast<const MacroController*>(controller))
+	{
+		entry["midi"] = macroMidiInput(macro);
+	}
 	return entry;
 }
 
-//! Lists the LFO controllers of the Controller Rack in rack order, or one of them
+//! Lists the LFOs and the Macros of the Controller Rack in rack order, or one of them
 QJsonObject listControllers(const QJsonObject& raw, const Context& context)
 {
 	const auto params = Params(raw, {"controller"});
 	const auto addressing = Addressing{context.gen};
-	LfoController* only = nullptr;
+	Controller* only = nullptr;
 	if (params.has("controller"))
 	{
 		only = Resolver(context.gen, addressing).controller("controller", params.string("controller"));
 	}
 
 	auto list = QJsonArray{};
-	for (auto* lfo : rackLfos())
+	for (auto* controller : rackControllers())
 	{
-		if (!only || lfo == only) { list.append(controllerEntry(addressing, lfo)); }
+		if (!only || controller == only) { list.append(controllerEntry(addressing, controller)); }
 	}
 	return {{"controllers", list}};
 }
 
 //! The values of the knobs param of add_controller, checked with the rules of
-//! set_param. An error names the knob and changes nothing.
-std::vector<std::pair<AutomatableModel*, float>> lfoKnobValues(const Params& params, LfoController* lfo)
+//! set_param and against the knobs of the kind. An error names the knob and
+//! changes nothing.
+std::vector<std::pair<AutomatableModel*, float>> rackKnobValues(const Params& params, Controller* controller)
 {
 	auto out = std::vector<std::pair<AutomatableModel*, float>>{};
 	if (!params.has("knobs")) { return out; }
@@ -5478,7 +5526,7 @@ std::vector<std::pair<AutomatableModel*, float>> lfoKnobValues(const Params& par
 	{
 		raiseParam("knobs", "Param 'knobs' must be an object from knob name to value.", {{"reason", "bad_value"}});
 	}
-	const auto tree = knobTree(Owner{.controller = lfo});
+	const auto tree = knobTree(Owner{.controller = controller});
 	auto names = QStringList{};
 	for (const auto& node : tree.children) { names << node->name; }
 	const auto values = input.toObject();
@@ -5487,7 +5535,8 @@ std::vector<std::pair<AutomatableModel*, float>> lfoKnobValues(const Params& par
 		const auto index = names.indexOf(it.key());
 		if (index < 0)
 		{
-			raiseParam("knobs", QString("'%1' is not a knob of an LFO controller.").arg(it.key()),
+			const auto kind = controller->type() == Controller::ControllerType::Macro ? "a Macro" : "an LFO controller";
+			raiseParam("knobs", QString("'%1' is not a knob of %2.").arg(it.key(), kind),
 				{{"reason", "unknown_knob"}, {"knob", it.key()}, {"names", QJsonArray::fromStringList(names)}});
 		}
 		auto* knob = tree.children[index]->knob;
@@ -5507,51 +5556,60 @@ std::vector<std::pair<AutomatableModel*, float>> lfoKnobValues(const Params& par
 	return out;
 }
 
-//! Adds an LFO controller at the end of the Controller Rack. The knobs get their
-//! values before the LFO goes into the rack, so the LFO never runs with the
-//! default values. A wrong value adds nothing. Cannot be undone.
+//! Adds an LFO or a Macro at the end of the Controller Rack. The knobs get their
+//! values before the controller goes into the rack, so the controller never runs
+//! with the default values. A wrong value adds nothing. Cannot be undone.
 QJsonObject addController(const QJsonObject& raw, const Context& context)
 {
-	const auto params = Params(raw, {"name", "knobs"});
+	const auto params = Params(raw, {"name", "kind", "knobs"});
 	// A repeated name is allowed. Then the paths use the numbers.
 	const auto name = channelName(params);
-
-	auto lfo = std::make_unique<LfoController>(Engine::getSong());
-	const auto values = lfoKnobValues(params, lfo.get());
+	static const auto kinds = QStringList{"lfo", "macro"};
+	const auto kind = params.has("kind") ? params.string("kind") : QString("lfo");
+	if (!kinds.contains(kind))
 	{
-		// The knobs of a new LFO add no undo steps
+		raiseParam("kind", QString("'%1' is not a kind of rack controller.").arg(kind),
+			{{"reason", "unknown_kind"}, {"kinds", QJsonArray::fromStringList(kinds)}});
+	}
+
+	auto controller = kind == "macro"
+		? std::unique_ptr<Controller>{std::make_unique<MacroController>(Engine::getSong())}
+		: std::unique_ptr<Controller>{std::make_unique<LfoController>(Engine::getSong())};
+	const auto values = rackKnobValues(params, controller.get());
+	{
+		// The knobs of a new controller add no undo steps
 		const auto paused = pauseJournalling();
-		lfo->setName(name);
+		controller->setName(name);
 		for (const auto& [knob, value] : values) { knob->setValue(value); }
 	}
-	auto* added = lfo.release();
+	auto* added = controller.release();
 	Engine::getSong()->addController(added);
 	return controllerEntry(Addressing{context.gen}, added);
 }
 
-//! Renames an LFO controller. Cannot be undone, so the result gives the old name.
+//! Renames an LFO or a Macro. Cannot be undone, so the result gives the old name.
 QJsonObject renameController(const QJsonObject& raw, const Context& context)
 {
 	const auto params = Params(raw, {"controller", "name"});
 	const auto addressing = Addressing{context.gen};
-	auto* lfo = Resolver(context.gen, addressing).controller("controller", params.string("controller"));
+	auto* controller = Resolver(context.gen, addressing).controller("controller", params.string("controller"));
 	const auto name = channelName(params);
 
-	const auto oldName = lfo->name();
+	const auto oldName = controller->name();
 	if (name != oldName)
 	{
-		lfo->setName(name);
+		controller->setName(name);
 		Engine::getSong()->setModified();
 	}
-	auto entry = controllerEntry(addressing, lfo);
+	auto entry = controllerEntry(addressing, controller);
 	entry["old_name"] = oldName;
 	return entry;
 }
 
-//! The automation clips on shown tracks that control a knob of an LFO controller
-QJsonArray automationOfLfo(const Addressing& addressing, const LfoController* lfo)
+//! The automation clips on shown tracks that control a knob of a rack controller
+QJsonArray automationOfRackController(const Addressing& addressing, const Controller* controller)
 {
-	const auto knobs = lfoKnobs(lfo);
+	const auto knobs = rackKnobs(controller);
 	auto list = QJsonArray{};
 	for (const auto& tracks : {songTracks(), patternRows()})
 	{
@@ -5574,25 +5632,25 @@ QJsonArray automationOfLfo(const Addressing& addressing, const LfoController* lf
 	return list;
 }
 
-//! Removes an LFO controller from the Controller Rack. All its links are cut.
+//! Removes an LFO or a Macro from the Controller Rack. All its links are cut.
 //! An automation clip of one of its knobs keeps its points, but controls
 //! nothing now: the result lists these clips. Cannot be undone.
 QJsonObject removeController(const QJsonObject& raw, const Context& context)
 {
 	const auto params = Params(raw, {"controller"});
 	const auto addressing = Addressing{context.gen};
-	auto* lfo = Resolver(context.gen, addressing).controller("controller", params.string("controller"));
+	auto* controller = Resolver(context.gen, addressing).controller("controller", params.string("controller"));
 
 	// Read everything before the removal
-	auto removed = addressing.ref(Owner{.controller = lfo});
-	removed["name"] = lfo->name();
-	const auto targets = controllerTargets(addressing, lfo);
-	const auto automation = automationOfLfo(addressing, lfo);
+	auto removed = addressing.ref(Owner{.controller = controller});
+	removed["name"] = controller->name();
+	const auto targets = controllerTargets(addressing, controller);
+	const auto automation = automationOfRackController(addressing, controller);
 	{
 		// The audio thread reads the connections of the knobs and the knobs of
 		// the automation clips with no lock
 		const auto guard = Engine::audioEngine()->requestChangesGuard();
-		Engine::getSong()->removeController(lfo);
+		Engine::getSong()->removeController(controller);
 	}
 	return {{"removed", removed}, {"targets", targets}, {"automation_to_check", automation}};
 }

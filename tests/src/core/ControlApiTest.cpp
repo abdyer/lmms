@@ -6791,7 +6791,7 @@ private slots:
 		QCOMPARE(ok("get_project_summary")["controllers"].toArray(), QJsonArray{});
 		const auto lfo = ok("add_controller", {{"name", "Wobble"}});
 		QCOMPARE(ok("get_project_summary")["controllers"].toArray(), (QJsonArray{QJsonObject{
-			{"handle", lfo["handle"]}, {"path", "controllers/\"Wobble\""}, {"name", "Wobble"}}}));
+			{"handle", lfo["handle"]}, {"path", "controllers/\"Wobble\""}, {"name", "Wobble"}, {"kind", "lfo"}}}));
 	}
 
 	//! The paths of the knobs that list_controllers gives as targets of an LFO
@@ -7265,6 +7265,35 @@ private slots:
 		const auto knob = ok("set_param", {{"knob", amount}, {"sync", 0.0625}});
 		QCOMPARE(knob["sync"].toDouble(), 0.0625);
 		QCOMPARE(knob["value"].toDouble(), 0.0078125);
+	}
+
+	//! add_controller with kind "macro" adds a Macro with one "Value" knob. The
+	//! rack lists the LFOs and the Macros in rack order, each with its kind.
+	void addMacroController()
+	{
+		const auto lfo = ok("add_controller", {{"name", "Wobble"}});
+		QCOMPARE(lfo["kind"].toString(), QString("lfo"));
+		const auto macro = ok("add_controller", {{"name", "Filter"}, {"kind", "macro"}});
+		QCOMPARE(macro["kind"].toString(), QString("macro"));
+		QCOMPARE(macro["name"].toString(), QString("Filter"));
+		QCOMPARE(macro["path"].toString(), QString("controllers/\"Filter\""));
+		QCOMPARE(macro["index"].toInt(), 1);
+		QVERIFY(macro["handle"].toString().contains(":controller:"));
+		QCOMPARE(macro["knobs"].toObject(), (QJsonObject{{"Value", 0.0}}));
+		QCOMPARE(macro["targets"].toArray(), QJsonArray{});
+		QVERIFY(macro["midi"].isNull());
+
+		const auto& controllers = Engine::getSong()->controllers();
+		QCOMPARE(controllers.size(), std::size_t{2});
+		QCOMPARE(controllers[1]->type(), Controller::ControllerType::Macro);
+		QCOMPARE(controllers[1]->name(), QString("Filter"));
+		QVERIFY(!Engine::projectJournal()->canUndo());
+
+		QCOMPARE(ok("list_controllers")["controllers"].toArray(), (QJsonArray{lfo, macro}));
+		QCOMPARE(ok("list_controllers", {{"controller", "controllers/1"}})["controllers"].toArray(), QJsonArray{macro});
+		QCOMPARE(ok("get_project_summary")["controllers"].toArray(), (QJsonArray{
+			QJsonObject{{"handle", lfo["handle"]}, {"path", lfo["path"]}, {"name", "Wobble"}, {"kind", "lfo"}},
+			QJsonObject{{"handle", macro["handle"]}, {"path", macro["path"]}, {"name", "Filter"}, {"kind", "macro"}}}));
 	}
 
 	void methodsListAllFiftyTwoMethods()
