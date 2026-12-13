@@ -516,26 +516,37 @@ float AutomatableModel::controllerValue( int frameOffset ) const
 {
 	assert(m_controllerConnection != nullptr);
 
-	float v = 0;
-	switch (m_scaleType)
-	{
-		case ScaleType::Linear:
-			v = minValue<float>() + ( range() * controllerConnection()->currentValue( frameOffset ) );
-			break;
-		case ScaleType::Logarithmic:
-			v = logToLinearScale(
-				controllerConnection()->currentValue( frameOffset ));
-			break;
-		default:
-			qFatal("AutomatableModel::controllerValue(int)"
-				"lacks implementation for a scale type");
-			break;
-	}
+	const float v = linkValue(controllerConnection()->currentValue(frameOffset), controllerConnection());
 	if (approximatelyEqual(m_step, 1) && m_hasStrictStepSize)
 	{
 		return std::round(v);
 	}
 	return v;
+}
+
+float AutomatableModel::linkValue(float controllerValue, const ControllerConnection* connection) const
+{
+	switch (m_scaleType)
+	{
+		case ScaleType::Linear:
+		{
+			// With no range, this is minValue + range * controllerValue
+			const float low = connection->rangeMin().value_or(minValue<float>());
+			const float high = connection->rangeMax().value_or(maxValue<float>());
+			return low + (high - low) * controllerValue;
+		}
+		case ScaleType::Logarithmic:
+		{
+			// Move in a straight line between the normalized (log) positions of the ends
+			const float low = connection->rangeMin() ? normValue(*connection->rangeMin()) : 0.f;
+			const float high = connection->rangeMax() ? normValue(*connection->rangeMax()) : 1.f;
+			return logToLinearScale(low + (high - low) * controllerValue);
+		}
+		default:
+			qFatal("AutomatableModel::linkValue()"
+				"lacks implementation for a scale type");
+			return 0;
+	}
 }
 
 ValueBuffer * AutomatableModel::valueBuffer()
@@ -563,24 +574,9 @@ ValueBuffer * AutomatableModel::valueBuffer()
 		{
 			float * values = vb->values();
 			float * nvalues = m_valueBuffer.values();
-			switch( m_scaleType )
+			for( int i = 0; i < m_valueBuffer.length(); i++ )
 			{
-			case ScaleType::Linear:
-				for( int i = 0; i < m_valueBuffer.length(); i++ )
-				{
-					nvalues[i] = minValue<float>() + ( range() * values[i] );
-				}
-				break;
-			case ScaleType::Logarithmic:
-				for( int i = 0; i < m_valueBuffer.length(); i++ )
-				{
-					nvalues[i] = logToLinearScale( values[i] );
-				}
-				break;
-			default:
-				qFatal("AutomatableModel::valueBuffer() "
-					"lacks implementation for a scale type");
-				break;
+				nvalues[i] = linkValue(values[i], m_controllerConnection);
 			}
 			m_lastUpdatedPeriod = s_periodCounter;
 			m_hasSampleExactData = true;
