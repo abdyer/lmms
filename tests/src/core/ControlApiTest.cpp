@@ -47,6 +47,7 @@
 #include "Controller.h"
 #include "ControllerConnection.h"
 #include "LfoController.h"
+#include "MacroController.h"
 #include "MidiController.h"
 #include "DataFile.h"
 #include "DummyEffect.h"
@@ -7374,6 +7375,74 @@ private slots:
 		const auto removed = ok("remove_controller", {{"controller", macro["path"]}});
 		QCOMPARE(removed["targets"].toArray().size(), 2);
 		QVERIFY(!bass->volumeModel()->controllerConnection());
+	}
+
+	//! set_midi_controller on the "Value" of a Macro sets the MIDI input of the
+	//! Macro and makes no link. A control change sets "Value" with no undo step.
+	void macroMidiInputSetsValue()
+	{
+		useFakeMidi();
+		addMidiTrack("Bass");
+		auto* bass = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks().front());
+		const auto apc = QString("APC Key 25:APC Key 25");
+		const auto macro = ok("add_controller", {{"name", "Filter"}, {"kind", "macro"}});
+		const auto value = QString("controllers/\"Filter\"/knobs/\"Value\"");
+		ok("set_controller_targets", {{"controller", macro["path"]}, {"add", QJsonArray{
+			QJsonObject{{"knob", "tracks/\"Bass\"/knobs/\"Volume\""}, {"min", 0}, {"max", 100}}}}});
+		auto* macroController = dynamic_cast<MacroController*>(Engine::getSong()->controllers()[0]);
+		QVERIFY(macroController);
+		Engine::projectJournal()->clearJournal();
+
+		auto error = fail("set_midi_controller", {{"knob", value}, {"cc", 48}, {"min", 0.2}});
+		QCOMPARE(reason(error), QString("no_range_on_macro_input"));
+		QCOMPARE(error.data["param"].toString(), QString("min"));
+		QCOMPARE(reason(fail("set_midi_controller", {{"knob", value}, {"cc", 48}, {"max", 1}})),
+			QString("no_range_on_macro_input"));
+
+		auto result = ok("set_midi_controller", {{"knob", value}, {"cc", 48}, {"channel", 1}, {"device", apc}});
+		QCOMPARE(result["via"].toString(), QString("macro_input"));
+		QCOMPARE(result["knob"].toObject()["path"].toString(), value);
+		QCOMPARE(result["controller"].toObject()["kind"].toString(), QString("macro"));
+		QCOMPARE(result["controller"].toObject()["path"], macro["path"]);
+		const auto midi = QJsonObject{{"cc", 48}, {"channel", 1}, {"inputs", QJsonArray{apc}}};
+		QCOMPARE(result["midi"].toObject(), midi);
+		QVERIFY(result["replaced"].isNull());
+		QCOMPARE(ok("list_controllers")["controllers"].toArray()[0].toObject()["midi"].toObject(), midi);
+		// No link on "Value", and set_param still works
+		QVERIFY(!macroController->valueModel().controllerConnection());
+		QVERIFY(knobController(value).isEmpty());
+
+		sendCc(apc, 1, 48, 127);
+		QCOMPARE(macroController->valueModel().value(), 1.f);
+		QCOMPARE(steadyValue(bass->volumeModel()), 100.f);
+		// Another CC and another channel do nothing
+		sendCc(apc, 1, 49, 0);
+		sendCc(apc, 2, 48, 0);
+		QCOMPARE(macroController->valueModel().value(), 1.f);
+		sendCc(apc, 1, 48, 0);
+		QCOMPARE(steadyValue(bass->volumeModel()), 0.f);
+		QVERIFY(!Engine::projectJournal()->canUndo());
+
+		// The last write wins
+		ok("set_param", {{"knob", value}, {"value", 0.5}});
+		QCOMPARE(steadyValue(bass->volumeModel()), 50.f);
+		sendCc(apc, 1, 48, 127);
+		QCOMPARE(steadyValue(bass->volumeModel()), 100.f);
+
+		// A new CC replaces the input, and a null CC removes it
+		result = ok("set_midi_controller", {{"knob", value}, {"cc", 50}});
+		QCOMPARE(result["replaced"].toObject(), midi);
+		QCOMPARE(result["midi"].toObject()["cc"].toInt(), 50);
+		QCOMPARE(result["midi"].toObject()["channel"].toInt(), 0);
+		error = fail("set_midi_controller", {{"knob", value}, {"cc", QJsonValue::Null}, {"min", 0}});
+		QCOMPARE(reason(error), QString("no_range_on_macro_input"));
+		result = ok("set_midi_controller", {{"knob", value}, {"cc", QJsonValue::Null}});
+		QCOMPARE(result["via"].toString(), QString("macro_input"));
+		QVERIFY(result["midi"].isNull());
+		QCOMPARE(result["replaced"].toObject()["cc"].toInt(), 50);
+		QVERIFY(ok("list_controllers")["controllers"].toArray()[0].toObject()["midi"].isNull());
+		sendCc(apc, 1, 50, 0);
+		QCOMPARE(steadyValue(bass->volumeModel()), 100.f);
 	}
 
 	void methodsListAllFiftyTwoMethods()

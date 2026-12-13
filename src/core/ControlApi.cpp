@@ -5294,7 +5294,92 @@ QJsonObject setControllerTargets(const QJsonObject& raw, const Context& context)
 	};
 }
 
+//! The "midi" object of a Macro in list_controllers: its MIDI input, or null
+QJsonValue macroMidiInput(const MacroController* macro)
+{
+	if (!macro->hasMidiInput()) { return QJsonValue::Null; }
+	return QJsonObject{
+		{"cc", macro->midiCc()},
+		{"channel", macro->midiChannel()},
+		{"inputs", QJsonArray::fromStringList(macro->midiInputs())},
+	};
+}
+
 void checkDeviceNames(const QStringList& names, const QStringList& devices, const QString& param);
+
+//! The input devices of a MIDI link or a Macro input: the "device" param, or all
+//! devices. A MIDI driver with no device list gives no devices: then the input
+//! receives from all MIDI inputs.
+QStringList midiInputDevices(const Params& params)
+{
+	auto* client = Engine::audioEngine()->midiClient();
+	auto devices = QStringList{};
+	if (params.has("device"))
+	{
+		if (client->isRaw())
+		{
+			raiseParam("device", QString("The MIDI driver '%1' has no device list. Leave out 'device': the link "
+				"then receives from all MIDI inputs.").arg(Engine::audioEngine()->midiClientName()),
+				{{"reason", "no_device_list"}});
+		}
+		devices << params.string("device");
+		checkDeviceNames(devices, client->readablePorts(), "device");
+	}
+	else if (!client->isRaw()) { devices = client->readablePorts(); }
+	return devices;
+}
+
+//! set_midi_controller on the "Value" of a Macro: sets or removes the MIDI input
+//! of the Macro. It makes no link, so "Value" keeps set_param and automation.
+//! A control change sets "Value" with no undo step. No range: the input always
+//! sets "Value" from 0 to 1.
+QJsonObject setMacroInput(const Params& params, const Addressing& addressing, MacroController* macro)
+{
+	for (const auto* name : {"min", "max"})
+	{
+		if (params.has(name))
+		{
+			raiseParam(name, QString("A MIDI input of a Macro has no range. Leave out '%1', and set the ranges on "
+				"the links of the Macro with set_controller_targets.").arg(name),
+				{{"reason", "no_range_on_macro_input"}});
+		}
+	}
+	const auto remove = params.value("cc").isNull();
+	if (remove)
+	{
+		for (const auto* name : {"channel", "device", "replace"})
+		{
+			if (params.has(name))
+			{
+				raiseParam(name, QString("Param '%1' is not used when 'cc' is null.").arg(name),
+					{{"reason", "conflicting_params"}});
+			}
+		}
+	}
+	const auto cc = remove ? 0 : params.integerInRange("cc", 0, 127);
+	const auto channel = params.has("channel") ? params.integerInRange("channel", 0, 16) : 0;
+	if (params.has("replace") && !params.value("replace").isBool())
+	{
+		raiseParam("replace", "Param 'replace' must be true or false.", {{"reason", "bad_value"}});
+	}
+	const auto devices = remove ? QStringList{} : midiInputDevices(params);
+
+	const auto replaced = macroMidiInput(macro);
+	{
+		// The render thread reads the port subscriptions
+		const auto guard = Engine::audioEngine()->requestChangesGuard();
+		if (remove) { macro->removeMidiInput(); }
+		else { macro->setMidiInput(cc, channel, devices); }
+	}
+	Engine::getSong()->setModified();
+	return {
+		{"knob", targetEntry(addressing, &macro->valueModel())},
+		{"via", "macro_input"},
+		{"controller", controllerObject(addressing, macro)},
+		{"midi", macroMidiInput(macro)},
+		{"replaced", replaced},
+	};
+}
 
 //! Links a knob to a MIDI control change (CC), as "Connect to controller" in the
 //! GUI does, or removes the MIDI link of a knob with a null "cc". The knob keeps
@@ -5310,6 +5395,10 @@ QJsonObject setMidiController(const QJsonObject& raw, const Context& context)
 	const auto resolver = Resolver{context.gen, addressing};
 	const auto ref = resolveKnob(addressing, resolver, "knob", params.string("knob"));
 	auto* knob = ref.knob;
+	if (auto* macro = dynamic_cast<MacroController*>(knob->parent()); macro && knob == &macro->valueModel())
+	{
+		return setMacroInput(params, addressing, macro);
+	}
 	const auto remove = params.value("cc").isNull();
 	const auto cc = remove ? 0 : params.integerInRange("cc", 0, 127);
 	auto replace = false;
@@ -5352,20 +5441,7 @@ QJsonObject setMidiController(const QJsonObject& raw, const Context& context)
 	}
 
 	const auto channel = params.has("channel") ? params.integerInRange("channel", 0, 16) : 0;
-	auto* client = Engine::audioEngine()->midiClient();
-	auto devices = QStringList{};
-	if (params.has("device"))
-	{
-		if (client->isRaw())
-		{
-			raiseParam("device", QString("The MIDI driver '%1' has no device list. Leave out 'device': the link "
-				"then receives from all MIDI inputs.").arg(Engine::audioEngine()->midiClientName()),
-				{{"reason", "no_device_list"}});
-		}
-		devices << params.string("device");
-		checkDeviceNames(devices, client->readablePorts(), "device");
-	}
-	else if (!client->isRaw()) { devices = client->readablePorts(); }
+	const auto devices = midiInputDevices(params);
 
 	if (dynamic_cast<MixerChannelLcdModel*>(knob))
 	{
@@ -5460,17 +5536,6 @@ QJsonValue lfoKnobValue(const AutomatableModel* knob)
 		return knob->value<int>();
 	}
 	return cleanFloat(knob->value<float>());
-}
-
-//! The "midi" object of a Macro in list_controllers: its MIDI input, or null
-QJsonValue macroMidiInput(const MacroController* macro)
-{
-	if (!macro->hasMidiInput()) { return QJsonValue::Null; }
-	return QJsonObject{
-		{"cc", macro->midiCc()},
-		{"channel", macro->midiChannel()},
-		{"inputs", QJsonArray::fromStringList(macro->midiInputs())},
-	};
 }
 
 //! One entry of list_controllers

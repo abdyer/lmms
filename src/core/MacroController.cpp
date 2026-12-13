@@ -30,6 +30,7 @@
 #include "Engine.h"
 #include "MidiController.h"
 #include "MidiEvent.h"
+#include "ProjectJournal.h"
 
 namespace lmms
 {
@@ -102,14 +103,16 @@ QStringList MacroController::midiInputs() const
 void MacroController::setMidiInput(int cc, int channel, const QStringList& devices)
 {
 	// The MIDI input makes no undo step
-	const auto journalling = m_midiPort.testAndSetJournalling(false);
+	auto* journal = Engine::projectJournal();
+	const auto journalling = journal->isJournalling();
+	journal->setJournalling(false);
 	m_midiPort.setInputController(cc);
 	m_midiPort.setInputChannel(channel);
 	for (const auto& device : m_midiPort.readablePorts().keys())
 	{
 		m_midiPort.subscribeReadablePort(device, devices.contains(device));
 	}
-	m_midiPort.setJournalling(journalling);
+	journal->setJournalling(journalling);
 }
 
 
