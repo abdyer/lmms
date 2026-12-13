@@ -62,6 +62,7 @@
 #include "EffectChain.h"
 #include "EffectControls.h"
 #include "Engine.h"
+#include "EnvelopeAndLfoParameters.h"
 #include "Instrument.h"
 #include "InstrumentTrack.h"
 #include "Ladspa2LMMS.h"
@@ -1586,6 +1587,44 @@ bool inKnobRange(const TempoSyncKnobModel* knob, double value)
 	return value >= knob->minValue() - tolerance && value <= knob->maxValue() + tolerance;
 }
 
+//! The object that holds a tempo-sync knob and its multiplier. The sync math
+//! ignores the multiplier, so a synced knob is on the beat only at x1.
+struct SyncHolder
+{
+	//! The object that takes the checkpoint of a sync edit: the LFO, or the knob itself
+	JournallingObject* checkpoint = nullptr;
+	//! The "Frequency Multiplier" of a rack LFO or the "LFO frequency x 100" of an
+	//! instrument LFO, or nullptr. Its value 0 is x1.
+	AutomatableModel* multiplier = nullptr;
+};
+
+SyncHolder syncHolder(TempoSyncKnobModel* knob)
+{
+	if (auto* lfo = dynamic_cast<LfoController*>(knob->parent()))
+	{
+		// See lfoKnobs() for the order of the knobs
+		const auto knobs = lfoKnobs(lfo);
+		if (knobs.size() == 6 && knobs[1] == knob) { return {lfo, knobs[5]}; }
+	}
+	if (auto* parameters = dynamic_cast<EnvelopeAndLfoParameters*>(knob->parent());
+		parameters && &parameters->getLfoSpeedModel() == knob)
+	{
+		return {parameters, const_cast<BoolModel*>(&parameters->getX100Model())};
+	}
+	return {knob, nullptr};
+}
+
+//! Why a synced knob is not on the beat now, or an empty string if it is
+QString syncOffBeat(const TempoSyncKnobModel* knob)
+{
+	const auto beats = syncBeats(knob);
+	if (!beats) { return {}; }
+	if (!inKnobRange(knob, syncedValue(knob, *beats, Engine::getSong()->getTempo()))) { return "clamped"; }
+	const auto* multiplier = syncHolder(const_cast<TempoSyncKnobModel*>(knob)).multiplier;
+	if (multiplier && multiplier->value<float>() != 0) { return "multiplier"; }
+	return {};
+}
+
 //! Adds the sync fields of a tempo-sync knob to its entry. Other knobs get no field.
 void addSyncFields(QJsonObject& entry, const AutomatableModel* knob)
 {
@@ -1593,6 +1632,7 @@ void addSyncFields(QJsonObject& entry, const AutomatableModel* knob)
 	if (!sync) { return; }
 	const auto beats = syncBeats(sync);
 	entry["sync"] = beats ? QJsonValue{*beats} : QJsonValue{QJsonValue::Null};
+	if (const auto offBeat = syncOffBeat(sync); !offBeat.isEmpty()) { entry["sync_off_beat"] = offBeat; }
 }
 
 QJsonObject knobEntry(const Addressing& addressing, const KnobRef& ref)
@@ -3423,10 +3463,15 @@ QJsonObject setSync(const KnobRef& ref, const QJsonValue& value, const Addressin
 				{{"reason", "out_of_range"}, {"min_beats", round(minBeats)}, {"max_beats", round(maxBeats)}});
 		}
 	}
-	if (!target.isOn(knob))
+	// A sync sets the multiplier to x1, in the same undo step
+	const auto holder = syncHolder(knob);
+	const auto resetMultiplier = target.mode != SyncMode::None && holder.multiplier
+		&& holder.multiplier->value<float>() != 0;
+	if (!target.isOn(knob) || resetMultiplier)
 	{
-		knob->addJournalCheckPoint();
+		holder.checkpoint->addJournalCheckPoint();
 		const auto paused = pauseJournalling();
+		if (resetMultiplier) { holder.multiplier->setValue(0); }
 		if (target.mode == SyncMode::Custom)
 		{
 			auto& meter = knob->getCustomMeterModel();
@@ -3435,7 +3480,9 @@ QJsonObject setSync(const KnobRef& ref, const QJsonValue& value, const Addressin
 		}
 		knob->setTempoSync(target.mode);
 	}
-	return knobEntry(addressing, ref);
+	auto result = knobEntry(addressing, ref);
+	if (resetMultiplier) { result["multiplier_reset"] = true; }
+	return result;
 }
 
 QJsonObject setParam(const QJsonObject& raw, const Context& context)

@@ -6713,6 +6713,81 @@ private slots:
 		QVERIFY(!Engine::projectJournal()->canUndo());
 	}
 
+	void setParamSyncResetsTheRackLfoMultiplier()
+	{
+		auto* speed = dynamic_cast<TempoSyncKnobModel*>(wobbleKnob("Oscillator speed"));
+		auto* multiplier = wobbleKnob("Frequency Multiplier");
+		Engine::getSong()->setTempo(120);
+		ok("set_param", {{"knob", WobbleMultiplier}, {"value", 2}});
+		Engine::projectJournal()->clearJournal();
+
+		auto knob = ok("set_param", {{"knob", WobbleSpeed}, {"sync", 1}});
+		QCOMPARE(knob["multiplier_reset"].toBool(), true);
+		QVERIFY(!knob.contains("sync_off_beat"));
+		QCOMPARE(multiplier->value<int>(), 0);
+		knob = ok("set_param", {{"knob", WobbleSpeed}, {"sync", 2}});
+		QVERIFY(!knob.contains("multiplier_reset"));
+
+		// A later multiplier change keeps sync, and the knob is off the beat
+		ok("set_param", {{"knob", WobbleMultiplier}, {"value", 1}});
+		knob = listedKnob(WobbleSpeed);
+		QCOMPARE(knob["sync"].toDouble(), 2.0);
+		QCOMPARE(knob["sync_off_beat"].toString(), QString("multiplier"));
+
+		// One undo step for each edit, and the first brings back the multiplier with no sync
+		ok("undo");
+		ok("undo");
+		QCOMPARE(speed->syncMode(), TempoSyncKnobModel::SyncMode::QuarterNote);
+		ok("undo");
+		QCOMPARE(speed->syncMode(), TempoSyncKnobModel::SyncMode::None);
+		QCOMPARE(multiplier->value<int>(), 2);
+		QVERIFY(!Engine::projectJournal()->canUndo());
+	}
+
+	void setParamSyncResetsTheInstrumentLfoMultiplier()
+	{
+		auto* track = addInstrumentTrack("Bass");
+		if (!hasTripleOscillator(track)) { QSKIP("TripleOscillator cannot load in this test executable"); }
+		Engine::getSong()->setTempo(120);
+		const auto volume = QString("tracks/\"Bass\"/knobs/\"Envelopes/LFOs\"/\"Volume\"/");
+		const auto speed = volume + "\"LFO frequency\"";
+		const auto x100 = volume + "\"LFO frequency x 100\"";
+		ok("set_param", {{"knob", x100}, {"value", true}});
+		Engine::projectJournal()->clearJournal();
+
+		// The LFO period is 20 s x value, so 1 beat at 120 BPM is 0.025
+		auto knob = ok("set_param", {{"knob", speed}, {"sync", 1}});
+		QCOMPARE(knob["multiplier_reset"].toBool(), true);
+		QCOMPARE(knob["value"].toDouble(), 0.025);
+		QCOMPARE(knob["time_ms"].toDouble(), 500.0);
+		QCOMPARE(listedKnob(x100)["value"].toBool(), false);
+
+		ok("set_param", {{"knob", x100}, {"value", true}});
+		QCOMPARE(listedKnob(speed)["sync_off_beat"].toString(), QString("multiplier"));
+		ok("undo");
+		ok("undo");
+		QCOMPARE(listedKnob(x100)["value"].toBool(), true);
+		QVERIFY(listedKnob(speed)["sync"].isNull());
+		QVERIFY(!Engine::projectJournal()->canUndo());
+	}
+
+	void syncedKnobThatATempoClampsIsOffTheBeat()
+	{
+		addInstrumentTrack("Bass");
+		const auto arpTime = QString("tracks/\"Bass\"/knobs/\"Arpeggio\"/\"Arpeggio time\"");
+		Engine::getSong()->setTempo(120);
+		ok("set_param", {{"knob", arpTime}, {"sync", 4}});
+		QVERIFY(!listedKnob(arpTime).contains("sync_off_beat"));
+
+		// 4 beats at 60 BPM is 4000 ms, but the knob stops at 2000 ms
+		Engine::getSong()->setTempo(60);
+		const auto knob = listedKnob(arpTime);
+		QCOMPARE(knob["sync"].toDouble(), 4.0);
+		QCOMPARE(knob["value"].toDouble(), 2000.0);
+		QCOMPARE(knob["sync_off_beat"].toString(), QString("clamped"));
+		Engine::getSong()->setTempo(120);
+	}
+
 	void methodsListAllFiftyTwoMethods()
 	{
 		const auto methods = ControlApi::methods();
