@@ -5830,6 +5830,281 @@ private slots:
 		QCOMPARE(ok("list_controllers", {{"controller", "controllers/0"}})["controllers"].toArray(), list);
 	}
 
+	void listParamsOfController()
+	{
+		const auto lfo = ok("add_controller", {{"name", "Wobble"}});
+		const auto listed = ok("list_params", {{"target", "controllers/\"Wobble\""}});
+		QCOMPARE(listed["target"].toObject()["path"].toString(), QString("controllers/\"Wobble\""));
+		QCOMPARE(listed["target"].toObject()["handle"], lfo["handle"]);
+		QCOMPARE(listed["groups"].toArray(), QJsonArray{});
+		auto paths = QStringList{};
+		for (const auto& knob : listed["knobs"].toArray()) { paths << knob.toObject()["path"].toString(); }
+		QCOMPARE(paths, (QStringList{
+			"controllers/\"Wobble\"/knobs/\"Base value\"",
+			"controllers/\"Wobble\"/knobs/\"Oscillator speed\"",
+			"controllers/\"Wobble\"/knobs/\"Oscillator amount\"",
+			"controllers/\"Wobble\"/knobs/\"Oscillator phase\"",
+			"controllers/\"Wobble\"/knobs/\"Oscillator waveform\"",
+			"controllers/\"Wobble\"/knobs/\"Frequency Multiplier\"",
+		}));
+		QCOMPARE(ok("list_params", {{"target", lfo["handle"]}})["knobs"].toArray(), listed["knobs"].toArray());
+
+		const auto knob = [&](const QString& name) {
+			return ok("list_params", {{"target", QString("controllers/\"Wobble\"/knobs/\"%1\"").arg(name)}})
+				["knobs"].toArray()[0].toObject();
+		};
+		const auto speed = knob("Oscillator speed");
+		QCOMPARE(speed["unit"].toString(), QString("s"));
+		QVERIFY(speed["description"].toString().contains("not its frequency"));
+		QCOMPARE(knob("Oscillator waveform")["options"].toArray(), (QJsonArray{"Sine", "Triangle", "Saw", "Square",
+			"Moog saw", "Exponential", "White noise"}));
+		QCOMPARE(knob("Frequency Multiplier")["options"].toArray(), (QJsonArray{"1x", "100x", "1/100x"}));
+	}
+
+	void setParamOnLfoKnobByPathAndHandle()
+	{
+		auto* lfo = dynamic_cast<LfoController*>(Controller::create(Controller::ControllerType::Lfo, Engine::getSong()));
+		Engine::getSong()->addController(lfo);
+		lfo->setName("Wobble");
+		Engine::projectJournal()->clearJournal();
+		const auto speedPath = QString("controllers/\"Wobble\"/knobs/\"Oscillator speed\"");
+
+		auto result = ok("set_param", {{"knob", speedPath}, {"value", 0.5}});
+		QCOMPARE(result["path"].toString(), speedPath);
+		QCOMPARE(result["value"].toDouble(), 0.5);
+		// A knob change of an LFO is one undo step, as in the GUI
+		QVERIFY(Engine::projectJournal()->canUndo());
+
+		result = ok("set_param", {{"knob", result["handle"]}, {"value", 4}});
+		QCOMPARE(result["path"].toString(), speedPath);
+		QCOMPARE(result["value"].toDouble(), 4.0);
+
+		// The waveform and the multiplier take their option names
+		const auto wave = QString("controllers/\"Wobble\"/knobs/\"Oscillator waveform\"");
+		QCOMPARE(ok("set_param", {{"knob", wave}, {"value", "square"}})["value"].toInt(), 3);
+		QCOMPARE(ok("set_param", {{"knob", wave}, {"value", 6}})["value"].toInt(), 6);
+		// "User-defined" needs a wave file, which the socket cannot load
+		for (const auto& value : {QJsonValue{7}, QJsonValue{8}})
+		{
+			const auto error = fail("set_param", {{"knob", wave}, {"value", value}});
+			QCOMPARE(error.data["reason"].toString(), QString("out_of_range"));
+			QCOMPARE(error.data["max"].toDouble(), 6.0);
+		}
+		const auto multiplier = QString("controllers/\"Wobble\"/knobs/\"Frequency Multiplier\"");
+		QCOMPARE(ok("set_param", {{"knob", multiplier}, {"value", "100x"}})["value"].toInt(), 1);
+
+		const auto entry = ok("list_controllers")["controllers"].toArray()[0].toObject();
+		QCOMPARE(entry["knobs"].toObject()["Oscillator speed"].toDouble(), 4.0);
+		QCOMPARE(entry["knobs"].toObject()["Oscillator waveform"].toString(), QString("White noise"));
+		QCOMPARE(entry["knobs"].toObject()["Frequency Multiplier"].toString(), QString("100x"));
+	}
+
+	void automationOfLfoKnobByPathAndHandle()
+	{
+		ok("add_controller", {{"name", "Wobble"}});
+		const auto amount = QString("controllers/\"Wobble\"/knobs/\"Oscillator amount\"");
+		const auto phase = QString("controllers/\"Wobble\"/knobs/\"Oscillator phase\"");
+		const auto phaseHandle = ok("list_params", {{"target", phase}})["knobs"].toArray()[0].toObject()["handle"]
+			.toString();
+		addAutomationClip(addAutomationTrack("Auto"), 0);
+		addAutomationClip(addAutomationTrack("Auto 2"), 0);
+
+		auto result = ok("set_automation_targets", {{"clip", "tracks/0/clips/0"}, {"add", QJsonArray{amount}}});
+		QCOMPARE(result["targets"].toArray().size(), 1);
+		QCOMPARE(result["targets"].toArray()[0].toObject()["path"].toString(), amount);
+		result = ok("set_automation_targets", {{"clip", "tracks/1/clips/0"}, {"add", QJsonArray{phaseHandle}}});
+		QCOMPARE(result["targets"].toArray()[0].toObject()["path"].toString(), phase);
+		QCOMPARE(result["targets"].toArray()[0].toObject()["handle"], phaseHandle);
+
+		const auto knob = ok("list_params", {{"target", amount}})["knobs"].toArray()[0].toObject();
+		QVERIFY(knob["automated"].toBool());
+		QCOMPARE(ok("get_automation", {{"clip", "tracks/0/clips/0"}})["targets"].toArray()[0].toObject()["path"]
+			.toString(), amount);
+	}
+
+	void midiLinkOfLfoKnobByPathAndHandle()
+	{
+		useFakeMidi();
+		ok("add_controller", {{"name", "Wobble"}});
+		const auto speed = QString("controllers/\"Wobble\"/knobs/\"Oscillator speed\"");
+		const auto base = QString("controllers/\"Wobble\"/knobs/\"Base value\"");
+		const auto baseHandle = ok("list_params", {{"target", base}})["knobs"].toArray()[0].toObject()["handle"]
+			.toString();
+
+		auto result = ok("set_midi_controller", {{"knob", speed}, {"cc", 48}, {"device", "APC Key 25:APC Key 25"}});
+		QCOMPARE(result["knob"].toObject()["path"].toString(), speed);
+		QCOMPARE(result["controller"].toObject()["cc"].toInt(), 48);
+		result = ok("set_midi_controller", {{"knob", baseHandle}, {"cc", 49}});
+		QCOMPARE(result["knob"].toObject()["path"].toString(), base);
+
+		const auto knob = ok("list_params", {{"target", speed}})["knobs"].toArray()[0].toObject();
+		QVERIFY(knob["controlled"].toBool());
+		QCOMPARE(knob["controller"].toObject()["kind"].toString(), QString("midi"));
+
+		// The LFO takes its MIDI links with it
+		ok("remove_controller", {{"controller", "controllers/\"Wobble\""}});
+		QCOMPARE(ok("list_controllers")["controllers"].toArray(), QJsonArray{});
+	}
+
+	void repeatedControllerNamesUseIndexPaths()
+	{
+		const auto first = ok("add_controller", {{"name", "Wobble"}});
+		// A Peak Controller is also in the rack, but not in controllers/
+		if (hasEffects())
+		{
+			addInstrumentTrack("Kick");
+			addPeak("tracks/\"Kick\"");
+		}
+		const auto second = ok("add_controller", {{"name", "Wobble"}});
+		QCOMPARE(second["index"].toInt(), 1);
+		QCOMPARE(second["path"].toString(), QString("controllers/1"));
+		QCOMPARE(ok("list_controllers", {{"controller", first["handle"]}})["controllers"].toArray()[0].toObject()
+			["path"].toString(), QString("controllers/0"));
+
+		auto error = fail("list_controllers", {{"controller", "controllers/\"Wobble\""}});
+		QCOMPARE(error.data["reason"].toString(), QString("ambiguous_path"));
+		QVERIFY(error.message.contains("More than one controller is named \"Wobble\""));
+		QCOMPARE(error.data["matches"].toArray().size(), 2);
+		QCOMPARE(ok("set_param", {{"knob", "controllers/1/knobs/\"Base value\""}, {"value", 0.25}})["path"].toString(),
+			QString("controllers/1/knobs/\"Base value\""));
+
+		error = fail("list_controllers", {{"controller", "controllers/2"}});
+		QCOMPARE(error.data["reason"].toString(), QString("path_not_found"));
+		QCOMPARE(error.data["names"].toArray(), (QJsonArray{"Wobble", "Wobble"}));
+		for (const auto* path : {"controllers/0/effects/0", "controllers/0/clips/0", "controllers/\"Wobble\"#1",
+			"controllers"})
+		{
+			QCOMPARE(fail("list_controllers", {{"controller", path}}).data["reason"].toString(), QString("bad_address"));
+		}
+		QCOMPARE(fail("list_controllers", {{"controller", "controllers/0/knobs/\"Base value\""}}).data["reason"]
+			.toString(), QString("wrong_object"));
+
+		// A handle of another kind is not a controller
+		addInstrumentTrack("Bass");
+		const auto track = ok("list_tracks", {{"track", "tracks/\"Bass\""}})["tracks"].toArray()[0].toObject();
+		QCOMPARE(fail("list_controllers", {{"controller", track["handle"]}}).data["reason"].toString(),
+			QString("wrong_object"));
+		const auto wrongKind = track["handle"].toString().replace(":track:", ":controller:");
+		QCOMPARE(fail("list_controllers", {{"controller", wrongKind}}).data["reason"].toString(), QString("wrong_kind"));
+	}
+
+	void addControllerWithKnobs()
+	{
+		const auto added = ok("add_controller", {{"name", "Wobble"}, {"knobs", QJsonObject{
+			{"Oscillator speed", 0.25}, {"Oscillator waveform", "Saw"}, {"Frequency Multiplier", 2}, {"Base value", 0}}}});
+		auto knobs = defaultLfoKnobs();
+		knobs["Oscillator speed"] = 0.25;
+		knobs["Oscillator waveform"] = "Saw";
+		knobs["Frequency Multiplier"] = "1/100x";
+		knobs["Base value"] = 0.0;
+		QCOMPARE(added["knobs"].toObject(), knobs);
+		QVERIFY(!Engine::projectJournal()->canUndo());
+
+		// A wrong value adds nothing
+		const auto failAdd = [&](const QJsonValue& values) {
+			const auto error = fail("add_controller", {{"name", "Bad"}, {"knobs", values}});
+			[&] { QCOMPARE(Engine::getSong()->controllers().size(), std::size_t{1}); }();
+			[&] { QCOMPARE(error.data["param"].toString(), QString("knobs")); }();
+			return error;
+		};
+		auto error = failAdd(QJsonObject{{"Oscillator speed", 0.5}, {"Oscillator amount", 5}});
+		QCOMPARE(error.data["reason"].toString(), QString("out_of_range"));
+		QCOMPARE(error.data["knob"].toString(), QString("Oscillator amount"));
+		QVERIFY(error.message.startsWith("knobs[\"Oscillator amount\"]: "));
+		error = failAdd(QJsonObject{{"Oscillator waveform", "User-defined"}});
+		QCOMPARE(error.data["reason"].toString(), QString("unknown_option"));
+		error = failAdd(QJsonObject{{"Speed", 1}});
+		QCOMPARE(error.data["reason"].toString(), QString("unknown_knob"));
+		QCOMPARE(error.data["names"].toArray().size(), 6);
+		QCOMPARE(failAdd(QJsonArray{}).data["reason"].toString(), QString("bad_value"));
+		for (const auto& name : {QJsonValue{""}, QJsonValue{" "}, QJsonValue{3}})
+		{
+			fail("add_controller", {{"name", name}});
+		}
+		fail("add_controller", {});
+		QCOMPARE(Engine::getSong()->controllers().size(), std::size_t{1});
+	}
+
+	void renameController()
+	{
+		const auto added = ok("add_controller", {{"name", "Wobble"}});
+		Engine::projectJournal()->clearJournal();
+		const auto renamed = ok("rename_controller", {{"controller", "controllers/\"Wobble\""}, {"name", "Sweep"}});
+		QCOMPARE(renamed["old_name"].toString(), QString("Wobble"));
+		QCOMPARE(renamed["name"].toString(), QString("Sweep"));
+		QCOMPARE(renamed["path"].toString(), QString("controllers/\"Sweep\""));
+		QCOMPARE(renamed["handle"], added["handle"]);
+		QCOMPARE(Engine::getSong()->controllers()[0]->name(), QString("Sweep"));
+		QVERIFY(!Engine::projectJournal()->canUndo());
+
+		QCOMPARE(fail("rename_controller", {{"controller", "controllers/0"}, {"name", " "}}).data["reason"].toString(),
+			QString("bad_value"));
+		QCOMPARE(fail("rename_controller", {{"controller", "controllers/\"Wobble\""}, {"name", "X"}}).data["reason"]
+			.toString(), QString("path_not_found"));
+	}
+
+	void linkedKnobNamesItsLfo()
+	{
+		auto* bass = addInstrumentTrack("Bass");
+		const auto lfo = ok("add_controller", {{"name", "Wobble"}});
+		linkInLmms(bass->volumeModel(), Engine::getSong()->controllers()[0]);
+		const auto expected = QJsonObject{{"kind", "lfo"}, {"name", "Wobble"}, {"handle", lfo["handle"]},
+			{"path", "controllers/\"Wobble\""}};
+
+		const auto knob = ok("list_params", {{"target", "tracks/\"Bass\"/knobs/\"Volume\""}})["knobs"].toArray()[0]
+			.toObject();
+		QCOMPARE(knob["controller"].toObject(), expected);
+		const auto error = fail("set_param", {{"knob", "tracks/\"Bass\"/knobs/\"Volume\""}, {"value", 50}});
+		QCOMPARE(error.data["controller"].toObject(), expected);
+
+		const auto targets = ok("list_controllers")["controllers"].toArray()[0].toObject()["targets"].toArray();
+		QCOMPARE(targets.size(), 1);
+		QCOMPARE(targets[0].toObject()["path"].toString(), QString("tracks/\"Bass\"/knobs/\"Volume\""));
+	}
+
+	void removeControllerCutsLinksAndListsAutomation()
+	{
+		auto* bass = addInstrumentTrack("Bass");
+		const auto lfo = ok("add_controller", {{"name", "Wobble"}});
+		ok("add_controller", {{"name", "Other"}});
+		auto* controller = Engine::getSong()->controllers()[0];
+		linkInLmms(bass->volumeModel(), controller);
+		linkInLmms(bass->panningModel(), controller);
+		auto* clip = addAutomationClip(addAutomationTrack("Auto"), 0);
+		ok("set_automation_targets", {{"clip", "tracks/1/clips/0"},
+			{"add", QJsonArray{"controllers/\"Wobble\"/knobs/\"Oscillator speed\""}}});
+		addAutomationClip(addAutomationTrack("Auto 2"), 0);
+		Engine::projectJournal()->clearJournal();
+
+		const auto result = ok("remove_controller", {{"controller", lfo["handle"]}});
+		QCOMPARE(result["removed"].toObject(), (QJsonObject{{"handle", lfo["handle"]},
+			{"path", "controllers/\"Wobble\""}, {"name", "Wobble"}}));
+		auto targets = QStringList{};
+		for (const auto& target : result["targets"].toArray()) { targets << target.toObject()["path"].toString(); }
+		QCOMPARE(targets, (QStringList{"tracks/\"Bass\"/knobs/\"Panning\"", "tracks/\"Bass\"/knobs/\"Volume\""}));
+		QCOMPARE(result["automation_to_check"].toArray().size(), 1);
+		QCOMPARE(result["automation_to_check"].toArray()[0].toObject()["path"].toString(),
+			QString("tracks/\"Auto\"/clips/0"));
+
+		QCOMPARE(Engine::getSong()->controllers().size(), std::size_t{1});
+		QVERIFY(!bass->volumeModel()->controllerConnection());
+		QVERIFY(!bass->panningModel()->controllerConnection());
+		QVERIFY(clip->objects().empty());
+		QVERIFY(!Engine::projectJournal()->canUndo());
+		QCOMPARE(fail("list_controllers", {{"controller", lfo["handle"]}}).data["reason"].toString(),
+			QString("not_found"));
+		// The other LFO is now controllers/0
+		QCOMPARE(ok("list_controllers")["controllers"].toArray()[0].toObject()["index"].toInt(), 0);
+	}
+
+	void summaryListsControllers()
+	{
+		QCOMPARE(ok("get_project_summary")["controllers"].toArray(), QJsonArray{});
+		const auto lfo = ok("add_controller", {{"name", "Wobble"}});
+		QCOMPARE(ok("get_project_summary")["controllers"].toArray(), (QJsonArray{QJsonObject{
+			{"handle", lfo["handle"]}, {"path", "controllers/\"Wobble\""}, {"name", "Wobble"}}}));
+	}
+
 	void methodsListAllFiftyOneMethods()
 	{
 		const auto methods = ControlApi::methods();

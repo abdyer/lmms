@@ -2147,6 +2147,14 @@ QJsonObject getProjectSummary(const QJsonObject& raw, const Context& context)
 		tracks.append(entry);
 	}
 
+	auto controllers = QJsonArray{};
+	for (auto* lfo : rackLfos())
+	{
+		auto entry = addressing.ref(Owner{.controller = lfo});
+		entry["name"] = lfo->name();
+		controllers.append(entry);
+	}
+
 	const auto& timeline = song->getTimeline(Song::PlayMode::Song);
 	return {
 		{"gen", gen},
@@ -2160,6 +2168,7 @@ QJsonObject getProjectSummary(const QJsonObject& raw, const Context& context)
 		{"transport", transportEntry(song)},
 		{"loop", loopEntry(timeline)},
 		{"tracks", tracks},
+		{"controllers", controllers},
 	};
 }
 
