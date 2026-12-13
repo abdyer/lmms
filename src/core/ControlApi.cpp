@@ -138,6 +138,9 @@ struct ControllerLink
 	//! The journal ID of the LFO controller, or 0 for a link from a Peak Controller effect
 	jo_id_t lfoId = 0;
 	KnobKey knob;
+	//! The range of the link (see ControllerConnection). Not part of the identity of the link.
+	std::optional<float> rangeMin;
+	std::optional<float> rangeMax;
 
 	bool operator==(const ControllerLink& other) const
 	{
@@ -2037,11 +2040,61 @@ std::vector<ControllerLink> controllerLinks(const std::vector<AutomatableModel*>
 		if (const auto key = knobKey(knob))
 		{
 			link.knob = *key;
+			link.rangeMin = connection->rangeMin();
+			link.rangeMax = connection->rangeMax();
 			out.push_back(link);
 		}
 	}
 	return out;
 }
+
+//! The ranges of the MIDI links. An undo or a redo can load a knob again from a
+//! state before a range change, because a range change makes no undo step.
+struct MidiLinkRanges
+{
+	struct Entry
+	{
+		KnobKey knob;
+		int cc = 0;
+		int channel = 0;
+		std::optional<float> min;
+		std::optional<float> max;
+	};
+	std::vector<Entry> entries;
+
+	MidiLinkRanges()
+	{
+		for (auto* knob : allKnobs())
+		{
+			auto* connection = knob->controllerConnection();
+			if (!connection || connection->getController()->type() != Controller::ControllerType::Midi) { continue; }
+			const auto key = knobKey(knob);
+			if (!key) { continue; }
+			auto& port = static_cast<MidiController*>(connection->getController())->midiPort();
+			entries.push_back({*key, port.inputController(), port.inputChannel(), connection->rangeMin(),
+				connection->rangeMax()});
+		}
+	}
+
+	//! Sets the ranges again on the knobs that have the same MIDI link now
+	void restore() const
+	{
+		const auto knobList = allKnobs();
+		const auto knobs = QSet<AutomatableModel*>(knobList.begin(), knobList.end());
+		const auto guard = Engine::audioEngine()->requestChangesGuard();
+		for (const auto& entry : entries)
+		{
+			auto* knob = findByKey(entry.knob, knobs, true);
+			auto* connection = knob ? knob->controllerConnection() : nullptr;
+			if (!connection || connection->getController()->type() != Controller::ControllerType::Midi) { continue; }
+			auto& port = static_cast<MidiController*>(connection->getController())->midiPort();
+			if (port.inputController() == entry.cc && port.inputChannel() == entry.channel)
+			{
+				connection->setRange(entry.min, entry.max);
+			}
+		}
+	}
+};
 
 //! The connections of the knobs that have a Peak Controller or an LFO controller
 //! of the rack. An undo or a redo can load a knob again: then LMMS gives the knob
@@ -2125,6 +2178,8 @@ void restoreLinks(const std::vector<ControllerLink>& before, ControllerLinkStore
 		auto* connection = knob->controllerConnection();
 		if (connection && connection->getController() == controller)
 		{
+			// The knob can come from a state before a range change, which makes no undo step
+			connection->setRange(link.rangeMin, link.rangeMax);
 			made.insert({knob, controller});
 			return;
 		}
@@ -2139,7 +2194,9 @@ void restoreLinks(const std::vector<ControllerLink>& before, ControllerLinkStore
 			delete connection;
 			knob->setControllerConnection(nullptr);
 		}
-		knob->setControllerConnection(new ControllerConnection(controller));
+		auto* newConnection = new ControllerConnection(controller);
+		newConnection->setRange(link.rangeMin, link.rangeMax);
+		knob->setControllerConnection(newConnection);
 		made.insert({knob, controller});
 	};
 	for (const auto& link : before) { relink(link, false); }
@@ -5659,9 +5716,11 @@ QJsonObject undo(const QJsonObject& raw, const Context& context)
 	const auto solo = muteAndSolo();
 	const auto links = controllerLinks(allKnobs());
 	const auto held = HeldConnections{};
+	const auto midiRanges = MidiLinkRanges{};
 	journal->undo();
 	relinkAutomation();
 	restoreLinks(links, context.links);
+	midiRanges.restore();
 	held.deleteLost();
 	updateSoloAfterUndo(solo, context);
 	return {};
@@ -5678,9 +5737,11 @@ QJsonObject redo(const QJsonObject& raw, const Context& context)
 	const auto solo = muteAndSolo();
 	const auto links = controllerLinks(allKnobs());
 	const auto held = HeldConnections{};
+	const auto midiRanges = MidiLinkRanges{};
 	journal->redo();
 	relinkAutomation();
 	restoreLinks(links, context.links);
+	midiRanges.restore();
 	held.deleteLost();
 	updateSoloAfterUndo(solo, context);
 	return {};

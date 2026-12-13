@@ -5756,6 +5756,47 @@ private slots:
 		QCOMPARE(steadyValue(pad->volumeModel()), 80.f);
 	}
 
+	//! A range change makes no undo step. An undo or a redo over the socket, of an
+	//! unrelated edit or of an older edit that loads the knob again, keeps it.
+	void linkRangeStaysAfterSocketUndo()
+	{
+		useFakeMidi();
+		addMidiTrack("Bass");
+		addMidiTrack("Lead");
+		constantWobble(0.25f);
+		auto* bass = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks().front());
+		const auto volume = QString("tracks/0/knobs/\"Volume\"");
+		const auto panning = QString("tracks/0/knobs/\"Panning\"");
+		ok("set_controller_targets", {{"controller", "controllers/\"Wobble\""}, {"add", QJsonArray{volume}}});
+		ok("set_midi_controller", {{"knob", panning}, {"cc", 48}});
+		Engine::projectJournal()->clearJournal();
+
+		// The step saves the track with links over the full range
+		ok("rename_track", {{"track", "tracks/0"}, {"name", "Bass 2"}});
+		ok("set_controller_targets", {{"controller", "controllers/\"Wobble\""},
+			{"add", QJsonArray{QJsonObject{{"knob", volume}, {"min", 150}, {"max", 50}}}}});
+		ok("set_midi_controller", {{"knob", panning}, {"cc", 48}, {"min", 50}, {"max", -50}});
+		const auto expectedVolume = QJsonObject{{"min", 150}, {"max", 50}};
+		const auto expectedPanning = QJsonObject{{"min", 50}, {"max", -50}};
+
+		// An unrelated edit and its undo
+		ok("set_param", {{"knob", "tracks/1/knobs/\"Volume\""}, {"value", 70}});
+		ok("undo");
+		QCOMPARE(linkRange(volume), expectedVolume);
+		QCOMPARE(linkRange(panning), expectedPanning);
+
+		// The undo of the rename loads the track again from the state before the ranges
+		ok("undo");
+		QCOMPARE(bass->name(), QString("Bass"));
+		QCOMPARE(linkRange(volume), expectedVolume);
+		QCOMPARE(linkRange(panning), expectedPanning);
+		QCOMPARE(steadyValue(bass->volumeModel()), 125.f);
+		ok("redo");
+		QCOMPARE(bass->name(), QString("Bass 2"));
+		QCOMPARE(linkRange(volume), expectedVolume);
+		QCOMPARE(linkRange(panning), expectedPanning);
+	}
+
 	//! A knob of the instrument track by its display name
 	static AutomatableModel* listedKnobModel(InstrumentTrack* track, const QString& name)
 	{
