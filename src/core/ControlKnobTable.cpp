@@ -274,7 +274,8 @@ std::vector<Entry> makeTable()
 		{.plugin = "delay", .text = "Delay samples", .unit = "s"},
 		{.plugin = "delay", .text = "LFO frequency", .unit = "s",
 			.description = "This is the period of the LFO, not its frequency."},
-		{.plugin = "delay", .text = "LFO amount", .unit = "s"},
+		{.plugin = "delay", .text = "LFO amount", .unit = "s",
+			.description = "Sync sets the depth to a note length."},
 		{.plugin = "delay", .text = "Output gain", .unit = "dB"},
 
 		{.plugin = "dispersion", .text = "Frequency", .unit = "Hz"},

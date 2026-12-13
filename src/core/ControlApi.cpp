@@ -62,6 +62,7 @@
 #include "EffectChain.h"
 #include "EffectControls.h"
 #include "Engine.h"
+#include "EnvelopeAndLfoParameters.h"
 #include "Instrument.h"
 #include "InstrumentTrack.h"
 #include "Ladspa2LMMS.h"
@@ -88,6 +89,7 @@
 #include "SampleDecoder.h"
 #include "SampleTrack.h"
 #include "Song.h"
+#include "TempoSyncKnobModel.h"
 #include "Timeline.h"
 #include "Track.h"
 #include "volume.h"
@@ -1540,6 +1542,99 @@ QJsonObject controllerObject(const Addressing& addressing, Controller* controlle
 	return out;
 }
 
+// ---------------------------------------------------------------------------
+// Tempo sync
+// ---------------------------------------------------------------------------
+
+using SyncMode = TempoSyncKnobModel::SyncMode;
+
+//! The fixed sync modes and their lengths in beats. "1 bar" is 4 beats in every
+//! time signature.
+constexpr auto FixedSyncModes = std::array<std::pair<SyncMode, double>, 7>{{
+	{SyncMode::DoubleWholeNote, 8.}, {SyncMode::WholeNote, 4.}, {SyncMode::HalfNote, 2.},
+	{SyncMode::QuarterNote, 1.}, {SyncMode::EighthNote, 0.5}, {SyncMode::SixteenthNote, 0.25},
+	{SyncMode::ThirtysecondNote, 0.125}}};
+
+//! The sync length of a tempo-sync knob in beats, or no value when sync is off.
+//! Custom n/d is n/d of a beat.
+std::optional<double> syncBeats(const TempoSyncKnobModel* knob)
+{
+	const auto mode = knob->syncMode();
+	if (mode == SyncMode::None) { return std::nullopt; }
+	if (mode == SyncMode::Custom)
+	{
+		const auto& meter = knob->getCustomMeterModel();
+		return static_cast<double>(meter.getNumerator()) / meter.getDenominator();
+	}
+	for (const auto& [fixed, beats] : FixedSyncModes)
+	{
+		if (fixed == mode) { return beats; }
+	}
+	return std::nullopt;
+}
+
+//! The value that a sync length gives at a tempo, before the knob clamps it. This
+//! is the formula of TempoSyncKnobModel::calculateTempoSyncTime().
+double syncedValue(const TempoSyncKnobModel* knob, double beats, double bpm)
+{
+	return 60000. * beats / (bpm * knob->scale()) * knob->maxValue();
+}
+
+//! True if the knob range holds a value. A small tolerance allows for float values.
+bool inKnobRange(const TempoSyncKnobModel* knob, double value)
+{
+	const auto tolerance = 1e-5 * std::max(std::abs(knob->maxValue()), 1.f);
+	return value >= knob->minValue() - tolerance && value <= knob->maxValue() + tolerance;
+}
+
+//! The object that holds a tempo-sync knob and its multiplier. The sync math
+//! ignores the multiplier, so a synced knob is on the beat only at x1.
+struct SyncHolder
+{
+	//! The object that takes the checkpoint of a sync edit: the LFO, or the knob itself
+	JournallingObject* checkpoint = nullptr;
+	//! The "Frequency Multiplier" of a rack LFO or the "LFO frequency x 100" of an
+	//! instrument LFO, or nullptr. Its value 0 is x1.
+	AutomatableModel* multiplier = nullptr;
+};
+
+SyncHolder syncHolder(TempoSyncKnobModel* knob)
+{
+	if (auto* lfo = dynamic_cast<LfoController*>(knob->parent()))
+	{
+		// See lfoKnobs() for the order of the knobs
+		const auto knobs = lfoKnobs(lfo);
+		if (knobs.size() == 6 && knobs[1] == knob) { return {lfo, knobs[5]}; }
+	}
+	if (auto* parameters = dynamic_cast<EnvelopeAndLfoParameters*>(knob->parent());
+		parameters && &parameters->getLfoSpeedModel() == knob)
+	{
+		return {parameters, const_cast<BoolModel*>(&parameters->getX100Model())};
+	}
+	return {knob, nullptr};
+}
+
+//! Why a synced knob is not on the beat now, or an empty string if it is
+QString syncOffBeat(const TempoSyncKnobModel* knob)
+{
+	const auto beats = syncBeats(knob);
+	if (!beats) { return {}; }
+	if (!inKnobRange(knob, syncedValue(knob, *beats, Engine::getSong()->getTempo()))) { return "clamped"; }
+	const auto* multiplier = syncHolder(const_cast<TempoSyncKnobModel*>(knob)).multiplier;
+	if (multiplier && multiplier->value<float>() != 0) { return "multiplier"; }
+	return {};
+}
+
+//! Adds the sync fields of a tempo-sync knob to its entry. Other knobs get no field.
+void addSyncFields(QJsonObject& entry, const AutomatableModel* knob)
+{
+	const auto* sync = dynamic_cast<const TempoSyncKnobModel*>(knob);
+	if (!sync) { return; }
+	const auto beats = syncBeats(sync);
+	entry["sync"] = beats ? QJsonValue{*beats} : QJsonValue{QJsonValue::Null};
+	if (const auto offBeat = syncOffBeat(sync); !offBeat.isEmpty()) { entry["sync_off_beat"] = offBeat; }
+}
+
 QJsonObject knobEntry(const Addressing& addressing, const KnobRef& ref)
 {
 	auto* knob = ref.knob;
@@ -1594,6 +1689,7 @@ QJsonObject knobEntry(const Addressing& addressing, const KnobRef& ref)
 	entry["controlled"] = connection != nullptr;
 	if (connection) { entry["controller"] = controllerObject(addressing, connection->getController()); }
 	addKnobData(entry, knob);
+	addSyncFields(entry, knob);
 	return entry;
 }
 
@@ -3287,9 +3383,111 @@ void updateSoloAfterUndo(const std::vector<std::pair<bool, bool>>& before, const
 	}
 }
 
+//! A sync mode and, for Custom, its n/d
+struct SyncTarget
+{
+	SyncMode mode = SyncMode::None;
+	int numerator = 0;
+	int denominator = 0;
+
+	bool isOn(const TempoSyncKnobModel* knob) const
+	{
+		if (knob->syncMode() != mode) { return false; }
+		if (mode != SyncMode::Custom) { return true; }
+		const auto& meter = knob->getCustomMeterModel();
+		return meter.getNumerator() == numerator && meter.getDenominator() == denominator;
+	}
+};
+
+//! The sync mode for a length in beats: a fixed mode, or Custom with the nearest
+//! n/d (n and d each 1 to 32) within 0.0005 beat. With no fraction that close, an error.
+SyncTarget syncTarget(const QJsonValue& value)
+{
+	if (value.isNull()) { return {}; }
+	if (!value.isDouble()) { raiseParam("sync", "Param 'sync' must be a number of beats or null.", {{"reason", "bad_value"}}); }
+	const auto beats = value.toDouble();
+	auto best = SyncTarget{SyncMode::Custom};
+	auto bestDistance = 0.0005;
+	for (auto denominator = 1; denominator <= 32; ++denominator)
+	{
+		for (auto numerator = 1; numerator <= 32; ++numerator)
+		{
+			const auto distance = std::abs(beats - static_cast<double>(numerator) / denominator);
+			// The smallest denominator wins, so 2/6 gives 1/3
+			if (distance < bestDistance - 1e-12)
+			{
+				best.numerator = numerator;
+				best.denominator = denominator;
+				bestDistance = distance;
+			}
+		}
+	}
+	if (!best.numerator)
+	{
+		raiseParam("sync", "The sync length must be a note length from 1/32 to 32 beats, such as 1, 0.75 or 0.3333.",
+			{{"reason", "not_a_note_length"}});
+	}
+	const auto exact = static_cast<double>(best.numerator) / best.denominator;
+	for (const auto& [mode, length] : FixedSyncModes)
+	{
+		if (length == exact) { return {mode}; }
+	}
+	return best;
+}
+
+//! Sets the sync of a tempo-sync knob as one undo step. null stops sync and keeps the value.
+QJsonObject setSync(const KnobRef& ref, const QJsonValue& value, const Addressing& addressing)
+{
+	auto* knob = dynamic_cast<TempoSyncKnobModel*>(ref.knob);
+	if (!knob)
+	{
+		raiseParam("sync", "This knob cannot sync to the tempo.", {{"reason", "not_tempo_sync"}});
+	}
+	const auto target = syncTarget(value);
+	if (target.mode != SyncMode::None)
+	{
+		const auto beats = static_cast<double>(target.numerator) / std::max(target.denominator, 1);
+		const auto length = target.mode == SyncMode::Custom ? beats
+			: std::find_if(FixedSyncModes.begin(), FixedSyncModes.end(),
+				[&](const auto& fixed) { return fixed.first == target.mode; })->second;
+		const auto bpm = static_cast<double>(Engine::getSong()->getTempo());
+		if (!inKnobRange(knob, syncedValue(knob, length, bpm)))
+		{
+			// The value is proportional to the length
+			const auto perBeat = syncedValue(knob, 1., bpm);
+			const auto round = [](double x) { return QString::number(x, 'g', 6).toDouble(); };
+			const auto minBeats = std::max(knob->minValue() / perBeat, 1. / 32.);
+			const auto maxBeats = std::min(knob->maxValue() / perBeat, 32.);
+			raiseParam("sync", QString("At this tempo the sync length must be from %1 to %2 beats.")
+				.arg(round(minBeats)).arg(round(maxBeats)),
+				{{"reason", "out_of_range"}, {"min_beats", round(minBeats)}, {"max_beats", round(maxBeats)}});
+		}
+	}
+	// A sync sets the multiplier to x1, in the same undo step
+	const auto holder = syncHolder(knob);
+	const auto resetMultiplier = target.mode != SyncMode::None && holder.multiplier
+		&& holder.multiplier->value<float>() != 0;
+	if (!target.isOn(knob) || resetMultiplier)
+	{
+		holder.checkpoint->addJournalCheckPoint();
+		const auto paused = pauseJournalling();
+		if (resetMultiplier) { holder.multiplier->setValue(0); }
+		if (target.mode == SyncMode::Custom)
+		{
+			auto& meter = knob->getCustomMeterModel();
+			meter.numeratorModel().setValue(target.numerator);
+			meter.denominatorModel().setValue(target.denominator);
+		}
+		knob->setTempoSync(target.mode);
+	}
+	auto result = knobEntry(addressing, ref);
+	if (resetMultiplier) { result["multiplier_reset"] = true; }
+	return result;
+}
+
 QJsonObject setParam(const QJsonObject& raw, const Context& context)
 {
-	const auto params = Params(raw, {"knob", "value"});
+	const auto params = Params(raw, {"knob", "value", "sync"});
 	const auto addressing = Addressing{context.gen};
 	const auto resolver = Resolver{context.gen, addressing};
 	const auto ref = resolveKnob(addressing, resolver, "knob", params.string("knob"));
@@ -3303,6 +3501,15 @@ QJsonObject setParam(const QJsonObject& raw, const Context& context)
 			: QString("A controller controls this knob, so a new value has no effect. Remove the controller first.");
 		raiseParam("knob", message, {{"reason", "controlled"}, {"controller", controller}});
 	}
+	if (params.has("sync") && params.has("value"))
+	{
+		raise(ControlError::InvalidParams, "Give 'value' or 'sync', not both.", {{"reason", "conflicting_params"}});
+	}
+	if (!params.has("sync") && !params.has("value"))
+	{
+		raise(ControlError::InvalidParams, "Give 'value' or 'sync'.", {{"reason", "no_params"}});
+	}
+	if (params.has("sync")) { return setSync(ref, params.value("sync"), addressing); }
 	// The "Mixer channel" knob of a track also takes the path or the handle of a channel
 	const auto input = params.value("value");
 	const auto value = dynamic_cast<MixerChannelLcdModel*>(ref.knob) && input.isString()
@@ -3311,6 +3518,20 @@ QJsonObject setParam(const QJsonObject& raw, const Context& context)
 	for (auto* channel : mixerChannels())
 	{
 		if (ref.knob == &channel->m_soloModel) { return setSolo(ref, channel, value, context); }
+	}
+
+	// A value stops sync, as a drag of the knob in the GUI does. The checkpoint
+	// of the knob holds the value and the sync, so one undo brings back both.
+	auto* sync = dynamic_cast<TempoSyncKnobModel*>(ref.knob);
+	if (const auto beats = sync ? syncBeats(sync) : std::nullopt)
+	{
+		sync->addJournalCheckPoint();
+		const auto paused = pauseJournalling();
+		sync->disableSync();
+		sync->setValue(value);
+		auto result = knobEntry(addressing, ref);
+		result["sync_stopped"] = *beats;
+		return result;
 	}
 
 	// setValue takes one checkpoint, and none if the value does not change
@@ -5066,7 +5287,7 @@ QJsonObject removeController(const QJsonObject& raw, const Context& context)
 	return {{"removed", removed}, {"targets", targets}, {"automation_to_check", automation}};
 }
 
-QJsonObject setTempo(const QJsonObject& raw, const Context&)
+QJsonObject setTempo(const QJsonObject& raw, const Context& context)
 {
 	const auto params = Params(raw, {"bpm"});
 	auto& tempo = Engine::getSong()->tempoModel();
@@ -5082,7 +5303,17 @@ QJsonObject setTempo(const QJsonObject& raw, const Context&)
 
 	// setValue takes one checkpoint, and none if the tempo does not change
 	tempo.setValue(static_cast<float>(bpm));
-	return {{"tempo", tempo.value()}};
+
+	// The synced knobs that the new tempo puts off the beat, by path
+	const auto addressing = Addressing{context.gen};
+	auto offBeat = QJsonArray{};
+	for (auto* knob : allKnobs())
+	{
+		const auto* sync = dynamic_cast<const TempoSyncKnobModel*>(knob);
+		if (!sync || syncOffBeat(sync).isEmpty()) { continue; }
+		if (const auto ref = findKnob(addressing, knob)) { offBeat.append(ref->path); }
+	}
+	return {{"tempo", tempo.value()}, {"off_beat_syncs", offBeat}};
 }
 
 //! Plays, pauses, stops or seeks the Song Editor. Each action is idempotent.
