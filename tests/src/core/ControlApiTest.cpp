@@ -70,6 +70,7 @@
 #include "SampleClip.h"
 #include "SampleTrack.h"
 #include "Song.h"
+#include "TempoSyncKnobModel.h"
 #include "Timeline.h"
 
 using namespace lmms;
@@ -553,6 +554,29 @@ private:
 	{
 		knob->setControllerConnection(new ControllerConnection(controller));
 	}
+
+	//! The knob of the rack LFO "Wobble" with this name. Adds the LFO first if it is not there.
+	AutomatableModel* wobbleKnob(const QString& name)
+	{
+		if (!m_api->call("list_controllers", {}).result["controllers"].toArray().size())
+		{
+			ok("add_controller", {{"name", "Wobble"}});
+		}
+		auto* lfo = dynamic_cast<LfoController*>(Engine::getSong()->controllers().back());
+		for (auto* knob : lfo->findChildren<AutomatableModel*>(Qt::FindDirectChildrenOnly))
+		{
+			if (knob->displayName() == name) { return knob; }
+		}
+		return nullptr;
+	}
+
+	QJsonObject listedKnob(const QString& path)
+	{
+		return ok("list_params", {{"target", path}})["knobs"].toArray()[0].toObject();
+	}
+
+	static constexpr auto WobbleSpeed = "controllers/\"Wobble\"/knobs/\"Oscillator speed\"";
+	static constexpr auto WobbleMultiplier = "controllers/\"Wobble\"/knobs/\"Frequency Multiplier\"";
 
 private slots:
 	void initTestCase()
@@ -6522,6 +6546,146 @@ private slots:
 		ok("undo");
 		QCOMPARE(controllerPath(knob), QString("controllers/\"Master LFO\""));
 		QCOMPARE(masterLfo->connectionCount(), 1);
+	}
+
+	void listParamsGivesSyncInBeats()
+	{
+		auto* speed = dynamic_cast<TempoSyncKnobModel*>(wobbleKnob("Oscillator speed"));
+		QVERIFY(speed);
+		auto knob = listedKnob(WobbleSpeed);
+		QVERIFY(knob.contains("sync"));
+		QVERIFY(knob["sync"].isNull());
+		QVERIFY(!listedKnob("controllers/\"Wobble\"/knobs/\"Base value\"").contains("sync"));
+
+		speed->setSyncMode(TempoSyncKnobModel::SyncMode::QuarterNote);
+		QCOMPARE(listedKnob(WobbleSpeed)["sync"].toDouble(), 1.0);
+		speed->setSyncMode(TempoSyncKnobModel::SyncMode::DoubleWholeNote);
+		QCOMPARE(listedKnob(WobbleSpeed)["sync"].toDouble(), 8.0);
+		speed->setSyncMode(TempoSyncKnobModel::SyncMode::ThirtysecondNote);
+		QCOMPARE(listedKnob(WobbleSpeed)["sync"].toDouble(), 0.125);
+		speed->getCustomMeterModel().setNumerator(3);
+		speed->getCustomMeterModel().setDenominator(16);
+		speed->setSyncMode(TempoSyncKnobModel::SyncMode::Custom);
+		QCOMPARE(listedKnob(WobbleSpeed)["sync"].toDouble(), 0.1875);
+	}
+
+	void setParamSyncSetsANoteLength()
+	{
+		auto* speed = dynamic_cast<TempoSyncKnobModel*>(wobbleKnob("Oscillator speed"));
+		Engine::getSong()->setTempo(120);
+		Engine::projectJournal()->clearJournal();
+
+		// 1 beat at 120 BPM is 0.5 s
+		auto knob = ok("set_param", {{"knob", WobbleSpeed}, {"sync", 1}});
+		QCOMPARE(knob["sync"].toDouble(), 1.0);
+		QCOMPARE(knob["value"].toDouble(), 0.5);
+		QCOMPARE(knob["path"].toString(), QString(WobbleSpeed));
+		QCOMPARE(speed->syncMode(), TempoSyncKnobModel::SyncMode::QuarterNote);
+
+		knob = ok("set_param", {{"knob", WobbleSpeed}, {"sync", 4}});
+		QCOMPARE(speed->syncMode(), TempoSyncKnobModel::SyncMode::WholeNote);
+		QCOMPARE(knob["value"].toDouble(), 2.0);
+
+		// A length that is not a fixed mode is Custom n/d of a beat
+		knob = ok("set_param", {{"knob", WobbleSpeed}, {"sync", 0.1875}});
+		QCOMPARE(speed->syncMode(), TempoSyncKnobModel::SyncMode::Custom);
+		QCOMPARE(speed->getCustomMeterModel().getNumerator(), 3);
+		QCOMPARE(speed->getCustomMeterModel().getDenominator(), 16);
+		QCOMPARE(knob["sync"].toDouble(), 0.1875);
+		QCOMPARE(knob["value"].toDouble(), 0.09375);
+
+		knob = ok("set_param", {{"knob", WobbleSpeed}, {"sync", 0.3333}});
+		QCOMPARE(speed->getCustomMeterModel().getNumerator(), 1);
+		QCOMPARE(speed->getCustomMeterModel().getDenominator(), 3);
+		QCOMPARE(knob["sync"].toDouble(), 1. / 3.);
+
+		knob = ok("set_param", {{"knob", WobbleSpeed}, {"sync", 32}});
+		QCOMPARE(speed->getCustomMeterModel().getNumerator(), 32);
+		QCOMPARE(speed->getCustomMeterModel().getDenominator(), 1);
+		QCOMPARE(knob["value"].toDouble(), 16.0);
+
+		// null stops sync and keeps the value
+		knob = ok("set_param", {{"knob", WobbleSpeed}, {"sync", QJsonValue::Null}});
+		QVERIFY(knob["sync"].isNull());
+		QCOMPARE(speed->syncMode(), TempoSyncKnobModel::SyncMode::None);
+		QCOMPARE(knob["value"].toDouble(), 16.0);
+		QVERIFY(!knob.contains("sync_stopped"));
+
+		// Each edit is one undo step
+		ok("undo");
+		QCOMPARE(speed->syncMode(), TempoSyncKnobModel::SyncMode::Custom);
+		QCOMPARE(speed->getCustomMeterModel().getNumerator(), 32);
+		ok("undo");
+		QCOMPARE(speed->syncMode(), TempoSyncKnobModel::SyncMode::Custom);
+		QCOMPARE(speed->getCustomMeterModel().getNumerator(), 1);
+		QCOMPARE(speed->getCustomMeterModel().getDenominator(), 3);
+		ok("undo");
+		QCOMPARE(speed->getCustomMeterModel().getNumerator(), 3);
+		QCOMPARE(speed->getCustomMeterModel().getDenominator(), 16);
+		ok("undo");
+		QCOMPARE(speed->syncMode(), TempoSyncKnobModel::SyncMode::WholeNote);
+		QCOMPARE(speed->value(), 2.f);
+		ok("undo");
+		QCOMPARE(speed->syncMode(), TempoSyncKnobModel::SyncMode::QuarterNote);
+		ok("undo");
+		QCOMPARE(speed->syncMode(), TempoSyncKnobModel::SyncMode::None);
+		QCOMPARE(speed->value(), 2.f);
+		QVERIFY(!Engine::projectJournal()->canUndo());
+	}
+
+	void setParamSyncNoChangeTakesNoCheckpoint()
+	{
+		wobbleKnob("Oscillator speed");
+		ok("set_param", {{"knob", WobbleSpeed}, {"sync", 0.75}});
+		Engine::projectJournal()->clearJournal();
+		ok("set_param", {{"knob", WobbleSpeed}, {"sync", 0.75}});
+		QVERIFY(!Engine::projectJournal()->canUndo());
+		ok("set_param", {{"knob", WobbleSpeed}, {"sync", QJsonValue::Null}});
+		Engine::projectJournal()->clearJournal();
+		ok("set_param", {{"knob", WobbleSpeed}, {"sync", QJsonValue::Null}});
+		QVERIFY(!Engine::projectJournal()->canUndo());
+	}
+
+	void setParamSyncErrorsChangeNothing()
+	{
+		addInstrumentTrack("Bass");
+		wobbleKnob("Oscillator speed");
+		Engine::getSong()->setTempo(120);
+		const auto arpTime = QString("tracks/\"Bass\"/knobs/\"Arpeggio\"/\"Arpeggio time\"");
+		Engine::projectJournal()->clearJournal();
+		const auto reason = [&](const QJsonObject& params) {
+			const auto error = fail("set_param", params);
+			[&] { QCOMPARE(error.code, int{ControlError::InvalidParams}); }();
+			return error.data["reason"].toString();
+		};
+
+		QCOMPARE(reason({{"knob", "tracks/\"Bass\"/knobs/\"Volume\""}, {"sync", 1}}), QString("not_tempo_sync"));
+		QCOMPARE(reason({{"knob", arpTime}, {"sync", 0.01}}), QString("not_a_note_length"));
+		QCOMPARE(reason({{"knob", arpTime}, {"sync", 31.5}}), QString("not_a_note_length"));
+		QCOMPARE(reason({{"knob", arpTime}, {"sync", 33}}), QString("not_a_note_length"));
+		QCOMPARE(reason({{"knob", arpTime}, {"sync", 0}}), QString("not_a_note_length"));
+		QCOMPARE(reason({{"knob", arpTime}, {"sync", "1/4"}}), QString("bad_value"));
+		QCOMPARE(reason({{"knob", arpTime}, {"sync", 1}, {"value", 200}}), QString("conflicting_params"));
+		QCOMPARE(reason({{"knob", arpTime}}), QString("no_params"));
+
+		// The arpeggio time is 25 to 2000 ms, and 1 beat is 500 ms at 120 BPM
+		const auto error = fail("set_param", {{"knob", arpTime}, {"sync", 8}});
+		QCOMPARE(error.data["reason"].toString(), QString("out_of_range"));
+		QCOMPARE(error.data["param"].toString(), QString("sync"));
+		QCOMPARE(error.data["min_beats"].toDouble(), 0.05);
+		QCOMPARE(error.data["max_beats"].toDouble(), 4.0);
+		ok("set_param", {{"knob", arpTime}, {"sync", 4}});
+		Engine::projectJournal()->clearJournal();
+
+		// A linked knob keeps its sync, and a new sync is an error
+		ok("set_controller_targets", {{"controller", "controllers/\"Wobble\""}, {"add", QJsonArray{arpTime}}});
+		Engine::projectJournal()->clearJournal();
+		QCOMPARE(reason({{"knob", arpTime}, {"sync", 1}}), QString("controlled"));
+		QCOMPARE(reason({{"knob", arpTime}, {"sync", QJsonValue::Null}}), QString("controlled"));
+		const auto knob = listedKnob(arpTime);
+		QVERIFY(knob["controlled"].toBool());
+		QCOMPARE(knob["sync"].toDouble(), 4.0);
+		QVERIFY(!Engine::projectJournal()->canUndo());
 	}
 
 	void methodsListAllFiftyTwoMethods()
