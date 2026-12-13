@@ -65,6 +65,7 @@
 #include "Hardware.h"
 #include "ImportFilter.h"
 #include "MainWindow.h"
+#include "MidiApple.h"
 #include "MixHelpers.h"
 #include "OutputSettings.h"
 #include "ProjectRenderer.h"
@@ -260,6 +261,11 @@ int main( int argc, char * * argv )
 {
 	using namespace lmms;
 
+#ifdef LMMS_BUILD_APPLE
+	// MidiApple starts LMMS with this argument before its first CoreMIDI call
+	if (argc == 2 && QString{argv[1]} == MidiApple::HelperArgument) { return MidiApple::helperMain(); }
+#endif
+
 	bool coreOnly = false;
 	bool fullscreen = true;
 	bool exitAfterImport = false;
@@ -396,6 +402,10 @@ int main( int argc, char * * argv )
 	QCoreApplication * app = coreOnly ?
 			new QCoreApplication( argc, argv ) :
 					new gui::MainApplication(argc, argv);
+
+#ifdef LMMS_BUILD_APPLE
+	MidiApple::setHelperProgram(QCoreApplication::applicationFilePath());
+#endif
 
 	if (controlSocketFlag)
 	{

@@ -6386,6 +6386,26 @@ private slots:
 		QCOMPARE(inputs[2].toObject(), (QJsonObject{{"name", "Synth, Port 1"}, {"automatic", false}}));
 		QCOMPARE(list["outputs"].toArray(), (QJsonArray{QJsonObject{{"name", "APC Key 25:APC Key 25"}},
 			QJsonObject{{"name", "IAC Driver:Bus 1"}}}));
+		QVERIFY(list["driver_error"].isNull());
+	}
+
+	void listMidiDevicesGivesDriverError()
+	{
+		//! A driver that has no connection to the MIDI server of the system
+		class BrokenMidiClient : public FakeMidiClient
+		{
+		public:
+			BrokenMidiClient()
+				: FakeMidiClient({}, {})
+			{
+				setDriverError("No MIDI server. Restart LMMS.");
+			}
+		};
+		m_midi = new BrokenMidiClient;
+		Engine::audioEngine()->setMidiClient(m_midi, "Fake MIDI");
+		const auto list = ok("list_midi_devices");
+		QCOMPARE(list["driver_error"].toString(), QString("No MIDI server. Restart LMMS."));
+		QCOMPARE(list["inputs"].toArray(), QJsonArray{});
 	}
 
 	void listMidiDevicesOfRawDriver()

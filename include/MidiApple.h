@@ -33,6 +33,7 @@
 #include "MidiClient.h"
 #include "MidiPort.h"
 #include <CoreMIDI/CoreMIDI.h>
+#include <functional>
 #include <mutex>
 
 
@@ -48,7 +49,35 @@ class MidiApple : public QObject, public MidiClient
 {
 	Q_OBJECT
 public:
+	//! Makes the CoreMIDI client. It gives the status of CoreMIDI, and puts the
+	//! client into its argument.
+	using CreateClient = std::function<OSStatus(MIDIClientRef*)>;
+
 	explicit MidiApple(AudioEngine& audioEngine);
+	//! For tests: uses createClient in place of MIDIClientCreate
+	MidiApple(AudioEngine& audioEngine, CreateClient createClient);
+
+	//! The argument that starts LMMS as the CoreMIDI helper (see runHelper)
+	static constexpr const char* HelperArgument = "--coremidi-helper";
+
+	//! Sets the program that MidiApple starts as the helper before it makes its
+	//! client. main() gives the LMMS executable. Empty (the default): no helper.
+	static void setHelperProgram(const QString& program);
+
+	//! Starts program with HelperArgument and waits until it exits, but not longer
+	//! than timeoutMs: then it stops the program. Returns true if the program
+	//! exits with status 0.
+	//!
+	//! Why: the MIDI server of macOS does its idle exit about 5 s after its last
+	//! client. If the first CoreMIDI call of a process falls on that exit, all
+	//! CoreMIDI calls of the process fail. A helper process that connects first
+	//! either restarts the idle time of the server, or takes the failure itself.
+	//! In both cases the next process connects without the error.
+	static bool runHelper(const QString& program, int timeoutMs);
+
+	//! The work of the helper process: makes a CoreMIDI client and returns the
+	//! exit status (0: CoreMIDI connected).
+	static int helperMain();
 	virtual ~MidiApple();
 
 	inline static QString probeDevice()
@@ -142,10 +171,12 @@ private:
 	//! the audio engine.
 	void stopCallbacks();
 
+	//! Makes the CoreMIDI client if there is none. On an error, sets the driver
+	//! error and returns false.
+	bool openClient();
 	void openDevices();
 	void closeDevices();
 	void openMidiReference( MIDIEndpointRef reference, QString refName,bool isIn );
-	MIDIClientRef getMidiClientRef();
 	void midiInClose( MIDIEndpointRef reference );
 	static void NotifyCallback( const MIDINotification *message, void *refCon );
 	static void ReadCallback( const MIDIPacketList *pktlist, void *readProcRefCon, void *srcConnRefCon );
@@ -159,6 +190,7 @@ private:
 	//! it is already null when the engine deletes its MIDI client.
 	AudioEngine& m_audioEngine;
 	CallbackGate* const m_callbackGate;
+	const CreateClient m_createClient;
 
 	MIDIClientRef mClient = 0;
 	QMap<QString, MIDIEndpointRef> m_inputDevices;
