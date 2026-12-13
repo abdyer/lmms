@@ -5797,6 +5797,22 @@ private slots:
 		QCOMPARE(linkRange(panning), expectedPanning);
 	}
 
+	//! On a switch, min 1 and max 0 turn a MIDI link upside down
+	void midiLinkRangeInvertsSwitch()
+	{
+		useFakeMidi();
+		const auto track = addMidiTrack("Bass");
+		auto* bass = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks().front());
+		const auto mute = track + "/knobs/\"Mute\"";
+		const auto apc = QString("APC Key 25:APC Key 25");
+		ok("set_midi_controller", {{"knob", mute}, {"cc", 51}, {"min", true}, {"max", 0}});
+		QCOMPARE(linkRange(mute), (QJsonObject{{"min", 1}, {"max", 0}}));
+		sendCc(apc, 1, 51, 0);
+		QCOMPARE(settledValue(bass->getMutedModel()), 1.f);
+		sendCc(apc, 1, 51, 127);
+		QCOMPARE(settledValue(bass->getMutedModel()), 0.f);
+	}
+
 	//! A knob of the instrument track by its display name
 	static AutomatableModel* listedKnobModel(InstrumentTrack* track, const QString& name)
 	{
