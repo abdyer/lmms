@@ -28,6 +28,7 @@
 
 #include <map>
 #include <QDomDocument>
+#include <QStringList>
 #include <vector>
 
 #include "lmms_export.h"
@@ -60,10 +61,16 @@ public:
 	} ;
 
 	DataFile( const QString& fileName );
+	//! Reads a file. When @p quiet is true, no message box opens: the messages
+	//! go to messages(). The document is empty if the file cannot be read or parsed.
+	DataFile(const QString& fileName, bool quiet);
 	DataFile( const QByteArray& data );
 	DataFile( Type type );
 
 	virtual ~DataFile() = default;
+
+	//! The messages of a quiet read, in place of message boxes
+	const QStringList& messages() const { return m_messages; }
 
 	//! @brief Performs basic validation, compared to file extension
 	bool validate( QString extension );
@@ -178,6 +185,9 @@ private:
 	QDomElement m_head;
 	Type m_type;
 	unsigned int m_fileVersion;
+	//! True if the read shows no message box. See messages().
+	bool m_quiet = false;
+	QStringList m_messages;
 } ;
 
 

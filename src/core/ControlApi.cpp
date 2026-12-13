@@ -57,6 +57,7 @@
 #include "Controller.h"
 #include "ControllerConnection.h"
 #include "ControlKnobTable.h"
+#include "DataFile.h"
 #include "DummyEffect.h"
 #include "Effect.h"
 #include "EffectChain.h"
@@ -2293,6 +2294,10 @@ struct Context
 	ControlApi::MixerViewHooks mixerHooks;
 	//! The links that undo, redo and remove_effect cut
 	ControllerLinkStore* links = nullptr;
+	//! Empty without a GUI
+	ControlApi::SessionHooks sessionHooks;
+	//! The generation now. It changes during a project load, after 'gen' was copied.
+	const QString* currentGen = nullptr;
 
 	//! True if the mixer window connects the solo knobs to Mixer::toggledSolo()
 	bool soloIsConnected() const { return static_cast<bool>(mixerHooks.refresh); }
@@ -6344,6 +6349,111 @@ QJsonObject saveProject(const QJsonObject& raw, const Context&)
 	return {{"file", song->projectFileName()}, {"modified", song->isModified()}};
 }
 
+//! Gives the song file that open_project loads, or raises an error. It reads the
+//! file with no message box and changes nothing.
+QString openTarget(const Params& params)
+{
+	auto path = params.string("path");
+	if (!QDir::isAbsolutePath(path))
+	{
+		raiseParam("path", "Param 'path' must be an absolute path.", {{"reason", "not_absolute"}});
+	}
+	path = QDir::cleanPath(path);
+	const auto suffix = QFileInfo(path).suffix();
+	if (suffix != "mmp" && suffix != "mmpz")
+	{
+		raiseParam("path", "The file must end in .mmp or .mmpz.",
+			{{"reason", "bad_extension"}, {"valid", QJsonArray{"mmp", "mmpz"}}});
+	}
+
+	const auto info = QFileInfo(path);
+	if (info.isSymLink())
+	{
+		raise(ControlError::NotAllowed, "The file is a symbolic link. The control socket does not open links.",
+			{{"reason", "symlink"}, {"file", path}});
+	}
+	if (!info.exists())
+	{
+		raiseParam("path", "The file does not exist.", {{"reason", "file_not_found"}});
+	}
+	if (!info.isFile())
+	{
+		raiseParam("path", "The path is not a file.", {{"reason", "not_a_file"}});
+	}
+	if (QFile file(path); !file.open(QIODevice::ReadOnly))
+	{
+		raise(ControlError::NotAllowed, "LMMS cannot read this file.", {{"reason", "not_readable"}, {"file", path}});
+	}
+
+	// A quiet read: DataFile(const QString&) shows a message box when the file
+	// does not open or parse
+	auto dataFile = DataFile(path, true);
+	if (dataFile.documentElement().isNull())
+	{
+		raise(ControlError::NotAllowed, "The file is not an LMMS project (it does not parse as XML).",
+			{{"reason", "not_a_project"}, {"file", path}});
+	}
+	if (dataFile.type() != DataFile::Type::SongProject)
+	{
+		raise(ControlError::NotAllowed, "The file is not an LMMS song.", {{"reason", "not_a_song"}, {"file", path}});
+	}
+	if (dataFile.head().isNull())
+	{
+		raise(ControlError::NotAllowed, "The file is not an LMMS project (it has no head).",
+			{{"reason", "not_a_project"}, {"file", path}});
+	}
+	if (dataFile.hasLocalPlugins())
+	{
+		raise(ControlError::NotAllowed,
+			"The project contains local paths to plugins, which could run harmful code. LMMS does not open it.",
+			{{"reason", "local_plugins"}, {"file", path}});
+	}
+	return path;
+}
+
+//! Opens a song file in place of the current song, with no dialog. It refuses a
+//! song with unsaved changes unless 'discard' is true. The load clears the undo
+//! steps and changes the gen, so all old handles become stale.
+QJsonObject openProject(const QJsonObject& raw, const Context& ctx)
+{
+	const auto params = Params(raw, {"path", "discard"});
+	if (params.has("discard") && !params.value("discard").isBool())
+	{
+		raiseParam("discard", "Param 'discard' must be true or false.");
+	}
+	const auto discard = params.has("discard") && params.value("discard").toBool();
+
+	// Check the file before anything changes
+	const auto file = openTarget(params);
+
+	auto* song = Engine::getSong();
+	const auto modified = song->isModified();
+	const auto recovered = ctx.sessionHooks.isRecovered && ctx.sessionHooks.isRecovered();
+	if ((modified || recovered) && !discard)
+	{
+		raise(ControlError::NotAllowed, recovered
+				? "The song was recovered after a crash and is not saved. Save it with save_project, "
+					"or set 'discard' to true to lose it."
+				: "The song has unsaved changes. Save it with save_project, or set 'discard' to true to lose them.",
+			{{"reason", "unsaved_changes"}, {"modified", modified}, {"recovered", recovered}});
+	}
+
+	song->stop();
+	if (recovered && ctx.sessionHooks.discardRecovery) { ctx.sessionHooks.discardRecovery(); }
+	song->loadProject(file, true);
+	if (song->projectFileName() != file)
+	{
+		// The checks above make this improbable. The load leaves the old song.
+		raise(ControlError::NotAllowed, "LMMS could not load the file.", {{"reason", "load_failed"}, {"file", file}});
+	}
+	qInfo().noquote() << "Control socket: opened the project" << file;
+	return {
+		{"file", song->projectFileName()},
+		{"gen", *ctx.currentGen},
+		{"load_errors", QJsonArray::fromStringList(song->errorList())},
+	};
+}
+
 const std::map<QString, Method>& methodTable()
 {
 	static const auto table = std::map<QString, Method>{
@@ -6399,6 +6509,7 @@ const std::map<QString, Method>& methodTable()
 		{"undo", undo},
 		{"redo", redo},
 		{"save_project", saveProject},
+		{"open_project", openProject},
 	};
 	return table;
 }
@@ -6433,7 +6544,8 @@ ControlApi::Reply ControlApi::call(const QString& method, const QJsonObject& par
 
 	try
 	{
-		reply.result = it->second(params, Context{m_gen, m_trackViewRemover, m_mixerViewHooks, m_links.get()});
+		reply.result = it->second(params,
+			Context{m_gen, m_trackViewRemover, m_mixerViewHooks, m_links.get(), m_sessionHooks, &m_gen});
 		reply.ok = true;
 	}
 	catch (const ControlException& e)

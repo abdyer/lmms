@@ -619,6 +619,7 @@ private slots:
 	void init()
 	{
 		Engine::getSong()->clearProject();
+		m_api->setSessionHooks({});
 	}
 
 	void cleanup()
@@ -2242,6 +2243,321 @@ private slots:
 		QCOMPARE(error.data["reason"].toString(), QString("symlink"));
 		QCOMPARE(QFileInfo(real).size(), 0);
 #endif
+	}
+
+	// -----------------------------------------------------------------------
+	// open_project
+	// -----------------------------------------------------------------------
+
+	//! Saves a song with the tracks "Bass" and "Lead" to @p file and makes an
+	//! unmodified current song in the same folder. See currentSong().
+	QString saveSongAndMakeAnother(const QString& file)
+	{
+		addInstrumentTrack("Bass");
+		addInstrumentTrack("Lead");
+		ok("save_project", {{"path", file}});
+		return currentSong(QFileInfo(file).dir().filePath("current.mmp"));
+	}
+
+	//! Makes the current song: one track "Current", saved to @p file, so it is
+	//! not modified, and no undo steps. Gives @p file.
+	QString currentSong(const QString& file)
+	{
+		auto* song = Engine::getSong();
+		song->clearProject();
+		auto* track = Track::create(Track::Type::Instrument, song);
+		track->setName("Current");
+		ok("save_project", {{"path", file}, {"overwrite", true}});
+		Engine::projectJournal()->clearJournal();
+		[&] { QVERIFY(!song->isModified()); }();
+		return file;
+	}
+
+	QStringList trackNames()
+	{
+		auto names = QStringList{};
+		for (const auto& track : ok("list_tracks")["tracks"].toArray())
+		{
+			names << track.toObject()["name"].toString();
+		}
+		return names;
+	}
+
+	//! Reads the saved song @p file, lets @p edit change it and writes it back
+	static void editSavedSong(const QString& file, const std::function<void(QDomDocument&)>& edit)
+	{
+		auto doc = QDomDocument{};
+		{
+			QFile in(file);
+			[&] { QVERIFY(in.open(QIODevice::ReadOnly)); }();
+			[&] { QVERIFY(bool(doc.setContent(&in))); }();
+		}
+		edit(doc);
+		QFile out(file);
+		[&] { QVERIFY(out.open(QIODevice::WriteOnly | QIODevice::Truncate)); }();
+		out.write(doc.toByteArray());
+	}
+
+	static void writeBytes(const QString& file, const QByteArray& bytes)
+	{
+		QFile out(file);
+		[&] { QVERIFY(out.open(QIODevice::WriteOnly)); }();
+		out.write(bytes);
+	}
+
+	void methodsListOpenProject()
+	{
+		QVERIFY(ControlApi::methods().contains("open_project"));
+	}
+
+	//! open_project loads a saved song in place of the current song, with no
+	//! undo step, and stops the playback
+	void openProjectLoadsSavedSong()
+	{
+		QTemporaryDir dir;
+		const auto file = dir.filePath("song.mmp");
+		saveSongAndMakeAnother(file);
+		auto* song = Engine::getSong();
+		QCOMPARE(trackNames(), QStringList{"Current"});
+		const auto oldGen = m_api->gen();
+		song->playSong();
+		QVERIFY(song->isPlaying());
+
+		const auto result = ok("open_project", {{"path", file}});
+		QCOMPARE(result["file"].toString(), file);
+		QCOMPARE(result["gen"].toString(), m_api->gen());
+		QVERIFY(m_api->gen() != oldGen);
+		QCOMPARE(result["load_errors"].toArray(), QJsonArray{});
+		QCOMPARE(result.size(), 3);
+
+		QCOMPARE(trackNames(), (QStringList{"Bass", "Lead"}));
+		QCOMPARE(song->projectFileName(), file);
+		QCOMPARE(ok("get_project_summary")["file"].toString(), file);
+		QVERIFY(!song->isModified());
+		QVERIFY(!song->isPlaying());
+		QVERIFY(!Engine::projectJournal()->canUndo());
+	}
+
+	void openProjectLoadsCompressedSong()
+	{
+		QTemporaryDir dir;
+		const auto file = dir.filePath("song.mmpz");
+		saveSongAndMakeAnother(file);
+		QCOMPARE(ok("open_project", {{"path", file}})["file"].toString(), file);
+		QCOMPARE(trackNames(), (QStringList{"Bass", "Lead"}));
+	}
+
+	//! The handles of the old song are stale after the open
+	void openProjectMakesOldHandlesStale()
+	{
+		QTemporaryDir dir;
+		const auto file = dir.filePath("song.mmp");
+		saveSongAndMakeAnother(file);
+		const auto handle = ok("list_tracks")["tracks"].toArray()[0].toObject()["handle"].toString();
+
+		const auto gen = ok("open_project", {{"path", file}})["gen"].toString();
+		const auto error = fail("list_tracks", {{"track", handle}});
+		QCOMPARE(error.code, int{ControlError::NotFound});
+		QCOMPARE(error.data["reason"].toString(), QString("project_replaced"));
+		// The handles of the new song have the new gen
+		QVERIFY(ok("list_tracks")["tracks"].toArray()[0].toObject()["handle"].toString().startsWith(gen + ":"));
+	}
+
+	//! A modified song is not replaced unless the call sets 'discard'
+	void openProjectRefusesUnsavedChanges()
+	{
+		QTemporaryDir dir;
+		const auto file = dir.filePath("song.mmp");
+		saveSongAndMakeAnother(file);
+		auto* song = Engine::getSong();
+		song->setModified();
+		const auto gen = m_api->gen();
+
+		auto error = fail("open_project", {{"path", file}});
+		QCOMPARE(error.code, int{ControlError::NotAllowed});
+		QCOMPARE(error.data["reason"].toString(), QString("unsaved_changes"));
+		QCOMPARE(error.data["modified"].toBool(), true);
+		QCOMPARE(error.data["recovered"].toBool(), false);
+		error = fail("open_project", {{"path", file}, {"discard", false}});
+		QCOMPARE(error.data["reason"].toString(), QString("unsaved_changes"));
+		QCOMPARE(trackNames(), QStringList{"Current"});
+		QVERIFY(song->isModified());
+		QCOMPARE(m_api->gen(), gen);
+
+		error = fail("open_project", {{"path", file}, {"discard", "yes"}});
+		QCOMPARE(error.code, int{ControlError::InvalidParams});
+		QCOMPARE(error.data["param"].toString(), QString("discard"));
+
+		ok("open_project", {{"path", file}, {"discard", true}});
+		QCOMPARE(trackNames(), (QStringList{"Bass", "Lead"}));
+		QVERIFY(!song->isModified());
+	}
+
+	//! A song from a recovered session is not saved, so it counts as an unsaved
+	//! change. A discard ends the recovered session.
+	void openProjectRefusesRecoveredSession()
+	{
+		QTemporaryDir dir;
+		const auto file = dir.filePath("song.mmp");
+		saveSongAndMakeAnother(file);
+		auto recovered = true;
+		m_api->setSessionHooks({[&] { return recovered; }, [&] { recovered = false; }});
+
+		const auto error = fail("open_project", {{"path", file}});
+		QCOMPARE(error.code, int{ControlError::NotAllowed});
+		QCOMPARE(error.data["reason"].toString(), QString("unsaved_changes"));
+		QCOMPARE(error.data["modified"].toBool(), false);
+		QCOMPARE(error.data["recovered"].toBool(), true);
+		QCOMPARE(trackNames(), QStringList{"Current"});
+		QVERIFY(recovered);
+
+		ok("open_project", {{"path", file}, {"discard", true}});
+		QCOMPARE(trackNames(), (QStringList{"Bass", "Lead"}));
+		QVERIFY(!recovered);
+		m_api->setSessionHooks({});
+	}
+
+	void openProjectBadFiles_data()
+	{
+		QTest::addColumn<QString>("name");
+		QTest::addColumn<int>("code");
+		QTest::addColumn<QString>("reason");
+		const auto param = int{ControlError::InvalidParams};
+		const auto notAllowed = int{ControlError::NotAllowed};
+		QTest::newRow("relative") << "relative" << param << "not_absolute";
+		QTest::newRow("no extension") << "song" << param << "bad_extension";
+		QTest::newRow("other extension") << "song.txt" << param << "bad_extension";
+		QTest::newRow("template") << "song.mpt" << param << "bad_extension";
+		QTest::newRow("missing file") << "missing.mmp" << param << "file_not_found";
+		QTest::newRow("folder") << "sub.mmp" << param << "not_a_file";
+		QTest::newRow("symbolic link") << "link.mmp" << notAllowed << "symlink";
+		QTest::newRow("not readable") << "locked.mmp" << notAllowed << "not_readable";
+		QTest::newRow("not XML") << "text.mmp" << notAllowed << "not_a_project";
+		QTest::newRow("not XML, compressed") << "text.mmpz" << notAllowed << "not_a_project";
+		QTest::newRow("instrument preset") << "preset.mmp" << notAllowed << "not_a_song";
+		QTest::newRow("local plugin path") << "local.mmp" << notAllowed << "local_plugins";
+	}
+
+	//! A file that cannot open as a song gives an error and changes nothing,
+	//! also when the call sets 'discard'
+	void openProjectBadFiles()
+	{
+		QFETCH(QString, name);
+		QFETCH(int, code);
+		QFETCH(QString, reason);
+		QTemporaryDir dir;
+		const auto good = dir.filePath("good.mmp");
+		addInstrumentTrack("Bass");
+		ok("save_project", {{"path", good}});
+		QVERIFY(QDir(dir.path()).mkdir("sub.mmp"));
+		writeBytes(dir.filePath("text.mmp"), "This is not a song.");
+		writeBytes(dir.filePath("text.mmpz"), qCompress(QByteArray("This is not a song.")));
+		QVERIFY(QFile::copy(good, dir.filePath("locked.mmp")));
+		QVERIFY(QFile::setPermissions(dir.filePath("locked.mmp"), QFileDevice::Permissions{}));
+		QVERIFY(QFile::copy(good, dir.filePath("preset.mmp")));
+		editSavedSong(dir.filePath("preset.mmp"), [](QDomDocument& doc) {
+			doc.documentElement().setAttribute("type", "instrumenttracksettings");
+		});
+		QVERIFY(QFile::copy(good, dir.filePath("local.mmp")));
+		editSavedSong(dir.filePath("local.mmp"), [](QDomDocument& doc) {
+			doc.elementsByTagName("instrument").at(0).toElement().setAttribute("plugin", "local:evil.so");
+		});
+#ifndef LMMS_BUILD_WIN32
+		QVERIFY(QFile::link(good, dir.filePath("link.mmp")));
+#endif
+		if (name == "link.mmp" && !QFileInfo(dir.filePath(name)).isSymLink()) { QSKIP("No symbolic link"); }
+		if (name == "locked.mmp" && QFileInfo(dir.filePath(name)).isReadable()) { QSKIP("The file stays readable"); }
+
+		const auto current = currentSong(dir.filePath("current.mmp"));
+		auto* song = Engine::getSong();
+		song->setModified();
+		const auto gen = m_api->gen();
+		const auto path = name == "relative" ? QString("song.mmp") : dir.filePath(name);
+		const auto error = fail("open_project", {{"path", path}, {"discard", true}});
+		QCOMPARE(error.code, code);
+		QCOMPARE(error.data["reason"].toString(), reason);
+		if (code == ControlError::InvalidParams) { QCOMPARE(error.data["param"].toString(), QString("path")); }
+		else { QCOMPARE(error.data["file"].toString(), path); }
+
+		QCOMPARE(trackNames(), QStringList{"Current"});
+		QCOMPARE(song->projectFileName(), current);
+		QVERIFY(song->isModified());
+		QCOMPARE(m_api->gen(), gen);
+		QFile::setPermissions(dir.filePath("locked.mmp"), QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+	}
+
+	//! A missing plugin does not stop the load. It shows no message box and
+	//! the reply gives it in 'load_errors'.
+	void openProjectGivesMissingPluginInLoadErrors()
+	{
+		QTemporaryDir dir;
+		const auto file = dir.filePath("song.mmp");
+		saveSongAndMakeAnother(file);
+		editSavedSong(file, [](QDomDocument& doc) {
+			auto instrument = doc.elementsByTagName("instrument").at(0).toElement();
+			instrument.setAttribute("name", "nosuchsynth");
+			instrument.firstChildElement().setTagName("nosuchsynth");
+		});
+
+		const auto errors = ok("open_project", {{"path", file}})["load_errors"].toArray();
+		QCOMPARE(errors.size(), 1);
+		QVERIFY2(errors[0].toString().contains("nosuchsynth"), qPrintable(errors[0].toString()));
+		QCOMPARE(trackNames(), (QStringList{"Bass", "Lead"}));
+		QCOMPARE(Engine::getSong()->projectFileName(), file);
+	}
+
+	//! The warning about old LADSPA controls goes to 'load_errors', not to a message box
+	void openProjectGivesLadspaWarningInLoadErrors()
+	{
+		QTemporaryDir dir;
+		const auto file = dir.filePath("song.mmp");
+		saveSongAndMakeAnother(file);
+		editSavedSong(file, [](QDomDocument& doc) {
+			// The file version before the LADSPA check, so that the check runs
+			doc.documentElement().setAttribute("version", 29);
+			auto effect = doc.createElement("ladspacontrols");
+			effect.setAttribute("ports", 1);
+			effect.setAttribute("port00", 0.5);
+			doc.documentElement().appendChild(doc.createElement("oldeffect")).appendChild(effect);
+		});
+
+		const auto errors = ok("open_project", {{"path", file}})["load_errors"].toArray();
+		QCOMPARE(errors.size(), 1);
+		QVERIFY2(errors[0].toString().contains("LADSPA"), qPrintable(errors[0].toString()));
+		QCOMPARE(trackNames(), (QStringList{"Bass", "Lead"}));
+	}
+
+	//! A Macro with a ranged link and its MIDI input, and a tempo sync, stay
+	//! after save_project and open_project
+	void openProjectKeepsMacroLinksAndSync()
+	{
+		QTemporaryDir dir;
+		const auto file = dir.filePath("macro.mmp");
+		saveMacroSong(file);
+		ok("add_controller", {{"name", "Wobble"}});
+		ok("set_param", {{"knob", WobbleSpeed}, {"sync", 0.5}});
+		ok("save_project");
+		currentSong(dir.filePath("current.mmp"));
+
+		ok("open_project", {{"path", file}});
+		const auto apc = QString("APC Key 25:APC Key 25");
+		const auto controllers = ok("list_controllers")["controllers"].toArray();
+		QCOMPARE(controllers.size(), 2);
+		const auto macro = controllers[0].toObject();
+		QCOMPARE(macro["kind"].toString(), QString("macro"));
+		QCOMPARE(macro["name"].toString(), QString("Filter"));
+		QCOMPARE(macro["knobs"].toObject(), (QJsonObject{{"Value", 0.75}}));
+		QCOMPARE(macro["midi"].toObject(), (QJsonObject{{"cc", 48}, {"channel", 1}, {"inputs", QJsonArray{apc}}}));
+		const auto targets = macro["targets"].toArray();
+		QCOMPARE(targets.size(), 1);
+		QCOMPARE(targets[0].toObject()["min"].toInt(), 40);
+		QCOMPARE(targets[0].toObject()["max"].toInt(), 120);
+		QCOMPARE(listedKnob(WobbleSpeed)["sync"].toDouble(), 0.5);
+
+		auto* bass = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks().front());
+		QCOMPARE(steadyValue(bass->volumeModel()), 100.f);
+		sendCc(apc, 1, 48, 0);
+		QCOMPARE(steadyValue(bass->volumeModel()), 40.f);
 	}
 
 	// -----------------------------------------------------------------------
@@ -7626,11 +7942,12 @@ private slots:
 		QVERIFY(!bass->volumeModel()->controllerConnection());
 	}
 
-	void methodsListAllFiftyTwoMethods()
+	void methodsListAllFiftyThreeMethods()
 	{
 		const auto methods = ControlApi::methods();
-		QCOMPARE(methods.size(), 52);
-		for (const auto* name : {"set_tempo", "transport", "set_loop", "undo", "redo", "save_project", "load_file",
+		QCOMPARE(methods.size(), 53);
+		for (const auto* name : {"set_tempo", "transport", "set_loop", "undo", "redo", "save_project", "open_project",
+			"load_file",
 			"find_files", "add_pattern_track", "add_pattern_clip", "list_patterns", "set_steps",
 			"add_automation_track", "add_automation_clip", "get_automation", "set_automation",
 			"set_automation_targets", "find_effects", "list_effects", "add_effect", "remove_effect", "move_effect",
