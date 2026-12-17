@@ -32,6 +32,7 @@
 #include <algorithm>
 
 #include "AutomationClip.h"
+#include "AutomationTrack.h"
 #include "embed.h"
 #include "TrackContainer.h"
 #include "PatternClip.h"
@@ -306,6 +307,13 @@ AutomatedValueMap TrackContainer::automatedValuesFromTracks(const TrackList &tra
 		{
 			if (! p->hasAutomation()) {
 				continue;
+			}
+			if (!p->isInPattern() && time >= p->endPosition())
+			{
+				// A clip on a track with "Hold after clip end" off gives no value
+				// after its end. Song then gives its knobs back to their controllers.
+				auto* track = dynamic_cast<AutomationTrack*>(p->getTrack());
+				if (track && !track->holdAfterClipEnd()) { continue; }
 			}
 			TimePos relTime = time - p->startPosition() - p->startTimeOffset();
 			if (!p->isInPattern()) {

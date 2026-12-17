@@ -22,6 +22,7 @@
  *
  */
 
+#include <QDomDocument>
 #include <QtTest>
 
 
@@ -146,6 +147,132 @@ private slots:
 		QCOMPARE(song->automatedValuesAt(  0)[&model], 0.0f);
 		QCOMPARE(song->automatedValuesAt( 50)[&model], 0.5f);
 		QCOMPARE(song->automatedValuesAt(100)[&model], 0.5f);
+	}
+
+	void testHoldAfterClipEndOff()
+	{
+		using namespace lmms;
+
+		FloatModel model;
+
+		auto song = Engine::getSong();
+		AutomationTrack track(song);
+		track.setHoldAfterClipEnd(false);
+
+		// Clip 1 from 0 to 50, clip 2 from 100 to 150, a gap from 50 to 100
+		AutomationClip c1(&track);
+		c1.setProgressionType(AutomationClip::ProgressionType::Linear);
+		c1.putValue(0, 0.0, false);
+		c1.putValue(50, 1.0, false);
+		c1.setAutoResize(false);
+		c1.changeLength(50);
+		c1.movePosition(0);
+		c1.addObject(&model);
+
+		AutomationClip c2(&track);
+		c2.setProgressionType(AutomationClip::ProgressionType::Discrete);
+		c2.putValue(0, 0.25, false);
+		c2.setAutoResize(false);
+		c2.changeLength(50);
+		c2.movePosition(100);
+		c2.addObject(&model);
+
+		QCOMPARE(song->automatedValuesAt( 0)[&model], 0.0f);
+		QCOMPARE(song->automatedValuesAt(25)[&model], 0.5f);
+		// The clip end and the gap give no value: the knob goes back to its controller
+		QVERIFY(!song->automatedValuesAt( 50).contains(&model));
+		QVERIFY(!song->automatedValuesAt( 75).contains(&model));
+		// The next clip gives its value again
+		QCOMPARE(song->automatedValuesAt(100)[&model], 0.25f);
+		QCOMPARE(song->automatedValuesAt(149)[&model], 0.25f);
+		// After the last clip: no value
+		QVERIFY(!song->automatedValuesAt(150).contains(&model));
+		QVERIFY(!song->automatedValuesAt(1000).contains(&model));
+	}
+
+	void testHoldAfterClipEndOn()
+	{
+		using namespace lmms;
+
+		FloatModel model;
+
+		auto song = Engine::getSong();
+		AutomationTrack track(song);
+		QVERIFY(track.holdAfterClipEnd());
+
+		AutomationClip c1(&track);
+		c1.setProgressionType(AutomationClip::ProgressionType::Linear);
+		c1.putValue(0, 0.0, false);
+		c1.putValue(50, 1.0, false);
+		c1.setAutoResize(false);
+		c1.changeLength(50);
+		c1.movePosition(0);
+		c1.addObject(&model);
+
+		// The last value holds after the clip end, as before
+		QCOMPARE(song->automatedValuesAt(25)[&model], 0.5f);
+		QCOMPARE(song->automatedValuesAt(75)[&model], 1.0f);
+		QCOMPARE(song->automatedValuesAt(1000)[&model], 1.0f);
+	}
+
+	void testHoldAfterClipEndOffKeepsOtherTracks()
+	{
+		using namespace lmms;
+
+		FloatModel model;
+
+		auto song = Engine::getSong();
+		AutomationTrack holding(song);
+		AutomationTrack releasing(song);
+		releasing.setHoldAfterClipEnd(false);
+
+		AutomationClip held(&holding);
+		held.setProgressionType(AutomationClip::ProgressionType::Discrete);
+		held.putValue(0, 0.75, false);
+		held.setAutoResize(false);
+		held.changeLength(10);
+		held.movePosition(0);
+		held.addObject(&model);
+
+		AutomationClip released(&releasing);
+		released.setProgressionType(AutomationClip::ProgressionType::Discrete);
+		released.putValue(0, 0.25, false);
+		released.setAutoResize(false);
+		released.changeLength(10);
+		released.movePosition(20);
+		released.addObject(&model);
+
+		// After the released clip ends, the clip on the holding track still holds the knob
+		QCOMPARE(song->automatedValuesAt(25)[&model], 0.25f);
+		QCOMPARE(song->automatedValuesAt(50)[&model], 0.75f);
+	}
+
+	void testHoldAfterClipEndSaveLoad()
+	{
+		using namespace lmms;
+
+		auto song = Engine::getSong();
+		QDomDocument doc;
+
+		AutomationTrack on(song);
+		auto onElement = doc.createElement("track");
+		on.saveSettings(doc, onElement);
+		// No attribute when on, so that old songs and old LMMS builds do not change
+		QVERIFY(!onElement.firstChildElement("automationtrack").hasAttribute("hold"));
+
+		AutomationTrack off(song);
+		off.setHoldAfterClipEnd(false);
+		auto offElement = doc.createElement("track");
+		off.saveSettings(doc, offElement);
+		QCOMPARE(offElement.firstChildElement("automationtrack").attribute("hold"), QString("0"));
+
+		AutomationTrack loaded(song);
+		loaded.loadSettings(offElement);
+		QVERIFY(!loaded.holdAfterClipEnd());
+
+		// A track with no attribute is on: undo of a change to off restores on
+		loaded.loadSettings(onElement);
+		QVERIFY(loaded.holdAfterClipEnd());
 	}
 
 	void testInlineAutomation()

@@ -26,6 +26,8 @@
 
 #include "AutomationTrack.h"
 
+#include <QDomElement>
+
 #include "AutomationTrackView.h"
 #include "AutomationClip.h"
 
@@ -66,8 +68,18 @@ Clip* AutomationTrack::createClip(const TimePos & pos)
 
 
 
+void AutomationTrack::setHoldAfterClipEnd(bool hold)
+{
+	m_holdAfterClipEnd = hold;
+}
+
+
+
+
 void AutomationTrack::saveTrackSpecificSettings(QDomDocument& doc, QDomElement& _this, bool presetMode)
 {
+	// No attribute when on, so that old songs and old LMMS builds do not change
+	if (!m_holdAfterClipEnd) { _this.setAttribute("hold", 0); }
 }
 
 
@@ -75,6 +87,9 @@ void AutomationTrack::saveTrackSpecificSettings(QDomDocument& doc, QDomElement& 
 
 void AutomationTrack::loadTrackSpecificSettings( const QDomElement & _this )
 {
+	// No attribute is on. Undo also loads the track, so set the switch each time.
+	m_holdAfterClipEnd = _this.attribute("hold", "1").toInt() != 0;
+
 	// just in case something somehow wrent wrong...
 	if( type() == Type::HiddenAutomation )
 	{

@@ -53,7 +53,17 @@ public:
 	void saveTrackSpecificSettings(QDomDocument& doc, QDomElement& parent, bool presetMode) override;
 	void loadTrackSpecificSettings( const QDomElement & _this ) override;
 
+	//! On (the default): a clip holds its last value after its end, until
+	//! the next clip on the track or the end of the song.
+	//! Off: only the clip under the playhead gives values. In a gap, the
+	//! knobs go back to their controllers and to their live input.
+	//! Clips in the Pattern Editor always hold.
+	bool holdAfterClipEnd() const { return m_holdAfterClipEnd; }
+	void setHoldAfterClipEnd(bool hold);
+
 private:
+	bool m_holdAfterClipEnd = true;
+
 	friend class AutomationTrackView;
 
 } ;
