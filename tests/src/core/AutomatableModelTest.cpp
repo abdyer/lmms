@@ -116,6 +116,19 @@ private slots: // tests
 		QVERIFY(!m3.value());
 		QVERIFY(m1.countLinks() == 2);
 	}
+
+	//! An automation clip marks the knob that it holds also when the knob has no
+	//! controller link, so that a Macro can see that a clip holds its "Value"
+	void UseControllerValueWithNoLink()
+	{
+		using namespace lmms;
+		FloatModel model;
+		QVERIFY(model.useControllerValue());
+		model.setUseControllerValue(false);
+		QVERIFY(!model.useControllerValue());
+		model.setUseControllerValue(true);
+		QVERIFY(model.useControllerValue());
+	}
 };
 
 QTEST_GUILESS_MAIN(AutomatableModelTest)

@@ -2558,6 +2558,9 @@ private slots:
 
 		auto* bass = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks().front());
 		QCOMPARE(steadyValue(bass->volumeModel()), 100.f);
+		// After a load the pickup is armed: the knob must pass the value 0.75 first
+		sendCc(apc, 1, 48, 127);
+		QCOMPARE(steadyValue(bass->volumeModel()), 100.f);
 		sendCc(apc, 1, 48, 0);
 		QCOMPARE(steadyValue(bass->volumeModel()), 40.f);
 	}
@@ -7851,8 +7854,10 @@ private slots:
 		QCOMPARE(steadyValue(bass->volumeModel()), 0.f);
 		QVERIFY(!Engine::projectJournal()->canUndo());
 
-		// The last write wins
+		// set_param arms the pickup: a CC must pass the value first
 		ok("set_param", {{"knob", value}, {"value", 0.5}});
+		QCOMPARE(steadyValue(bass->volumeModel()), 50.f);
+		sendCc(apc, 1, 48, 10);
 		QCOMPARE(steadyValue(bass->volumeModel()), 50.f);
 		sendCc(apc, 1, 48, 127);
 		QCOMPARE(steadyValue(bass->volumeModel()), 100.f);
@@ -7871,6 +7876,140 @@ private slots:
 		QVERIFY(ok("list_controllers")["controllers"].toArray()[0].toObject()["midi"].isNull());
 		sendCc(apc, 1, 50, 0);
 		QCOMPARE(steadyValue(bass->volumeModel()), 100.f);
+	}
+
+	//! A Macro "Filter" with the MIDI input CC 48 on channel 1 of the APC. The
+	//! value and the knob are at the CC @p cc, and the pickup is released.
+	MacroController* macroOnApc(int cc)
+	{
+		useFakeMidi();
+		ok("add_controller", {{"name", "Filter"}, {"kind", "macro"}});
+		ok("set_midi_controller", {{"knob", "controllers/\"Filter\"/knobs/\"Value\""}, {"cc", 48}, {"channel", 1},
+			{"device", "APC Key 25:APC Key 25"}});
+		auto* macro = dynamic_cast<MacroController*>(Engine::getSong()->controllers()[0]);
+		[&] { QVERIFY(macro); }();
+		sendCc("APC Key 25:APC Key 25", 1, 48, cc);
+		[&] { QCOMPARE(macro->valueModel().value(), cc / 127.f); }();
+		return macro;
+	}
+
+	//! Does what Song::processAutomations does while a clip gives @p value to @p knob
+	static void holdByClip(AutomatableModel& knob, float value)
+	{
+		knob.setUseControllerValue(false);
+		knob.setValue(value, true);
+	}
+
+	//! While an automation clip holds the "Value" of a Macro, a CC does not write
+	//! it, not even for one period
+	void macroIgnoresMidiWhileClipHolds()
+	{
+		auto* macro = macroOnApc(64);
+		auto& value = macro->valueModel();
+		holdByClip(value, 0.3f);
+		QVERIFY(!value.useControllerValue());
+		for (const auto cc : {127, 0, 38, 64})
+		{
+			sendCc("APC Key 25:APC Key 25", 1, 48, cc);
+			QCOMPARE(value.value(), 0.3f);
+		}
+	}
+
+	//! After a clip ends, the Macro keeps the clip value. A CC on one side of the
+	//! value does not write. A CC that passes the value writes it and releases
+	//! the pickup.
+	void macroPicksUpAfterClipEnds()
+	{
+		const auto apc = QString("APC Key 25:APC Key 25");
+		auto* macro = macroOnApc(127);
+		auto& value = macro->valueModel();
+		holdByClip(value, 0.3f);
+		value.setUseControllerValue(true);
+
+		sendCc(apc, 1, 48, 100);
+		QCOMPARE(value.value(), 0.3f);
+		sendCc(apc, 1, 48, 60);
+		QCOMPARE(value.value(), 0.3f);
+		// 20 is on the other side of 0.3 (38.1)
+		sendCc(apc, 1, 48, 20);
+		QCOMPARE(value.value(), 20 / 127.f);
+		// Released: each CC writes
+		sendCc(apc, 1, 48, 90);
+		QCOMPARE(value.value(), 90 / 127.f);
+	}
+
+	//! A CC that lands on the value within one CC step releases the pickup
+	void macroPicksUpOnTheValue()
+	{
+		const auto apc = QString("APC Key 25:APC Key 25");
+		auto* macro = macroOnApc(127);
+		auto& value = macro->valueModel();
+		ok("set_param", {{"knob", "controllers/\"Filter\"/knobs/\"Value\""}, {"value", 0.5}});
+		sendCc(apc, 1, 48, 66);
+		QCOMPARE(value.value(), 0.5f);
+		sendCc(apc, 1, 48, 64);
+		QCOMPARE(value.value(), 64 / 127.f);
+		sendCc(apc, 1, 48, 66);
+		QCOMPARE(value.value(), 66 / 127.f);
+	}
+
+	//! A CC while a clip holds the value arms the pickup, also when the clip
+	//! value is the same as the value before
+	void macroCcWhileHeldArmsPickup()
+	{
+		const auto apc = QString("APC Key 25:APC Key 25");
+		auto* macro = macroOnApc(64);
+		auto& value = macro->valueModel();
+		holdByClip(value, 64 / 127.f);
+		sendCc(apc, 1, 48, 127);
+		value.setUseControllerValue(true);
+		sendCc(apc, 1, 48, 120);
+		QCOMPARE(value.value(), 64 / 127.f);
+	}
+
+	//! Each write that does not come from the MIDI input of the Macro arms the
+	//! pickup: set_param, a GUI knob move and undo
+	void macroWritesArmPickup()
+	{
+		const auto apc = QString("APC Key 25:APC Key 25");
+		const auto knob = QString("controllers/\"Filter\"/knobs/\"Value\"");
+		auto* macro = macroOnApc(127);
+		auto& value = macro->valueModel();
+
+		ok("set_param", {{"knob", knob}, {"value", 0.5}});
+		sendCc(apc, 1, 48, 127);
+		QCOMPARE(value.value(), 0.5f);
+		sendCc(apc, 1, 48, 0);
+		QCOMPARE(value.value(), 0.f);
+
+		// A GUI knob move
+		value.setValue(0.25f);
+		sendCc(apc, 1, 48, 10);
+		QCOMPARE(value.value(), 0.25f);
+		sendCc(apc, 1, 48, 50);
+		QCOMPARE(value.value(), 50 / 127.f);
+
+		// Undo of the GUI move gives 0 again
+		ok("undo");
+		QCOMPARE(value.value(), 0.f);
+		sendCc(apc, 1, 48, 50);
+		QCOMPARE(value.value(), 0.f);
+	}
+
+	//! A Macro has its pickup armed after a load
+	void macroPickupArmedAfterLoad()
+	{
+		QTemporaryDir dir;
+		const auto file = dir.filePath("macro.mmp");
+		saveMacroSong(file);
+		Engine::getSong()->createNewProject();
+		Engine::getSong()->loadProject(file);
+		auto* macro = dynamic_cast<MacroController*>(Engine::getSong()->controllers()[0]);
+		QVERIFY(macro);
+		sendCc("APC Key 25:APC Key 25", 1, 48, 0);
+		QCOMPARE(macro->valueModel().value(), 0.75f);
+		sendCc("APC Key 25:APC Key 25", 1, 48, 127);
+		QCOMPARE(macro->valueModel().value(), 1.f);
 	}
 
 	//! A Macro "Filter" at 0.75 that controls the "Bass" volume from 40 to 120,
@@ -7935,6 +8074,9 @@ private slots:
 		QCOMPARE(entry["targets"].toArray()[0].toObject()["min"].toInt(), 40);
 		QCOMPARE(entry["targets"].toArray()[0].toObject()["max"].toInt(), 120);
 		auto* bass = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks().front());
+		QCOMPARE(steadyValue(bass->volumeModel()), 100.f);
+		// After a load the pickup is armed: the knob must pass the value 0.75 first
+		sendCc(apc, 1, 48, 127);
 		QCOMPARE(steadyValue(bass->volumeModel()), 100.f);
 		sendCc(apc, 1, 48, 0);
 		QCOMPARE(steadyValue(bass->volumeModel()), 40.f);
@@ -8007,6 +8149,8 @@ private slots:
 		QCOMPARE(listedMacroMidi(), (QJsonObject{{"cc", 48}, {"channel", 1}, {"inputs", QJsonArray{apc}},
 			{"missing", QJsonArray{}}}));
 		auto* bass = dynamic_cast<InstrumentTrack*>(Engine::getSong()->tracks().front());
+		// The pickup is armed after the load: the knob passes 0.75 first
+		sendCc(apc, 1, 48, 127);
 		sendCc(apc, 1, 48, 0);
 		QCOMPARE(steadyValue(bass->volumeModel()), 40.f);
 		QCOMPARE(savedMacroInputs(again), apc);

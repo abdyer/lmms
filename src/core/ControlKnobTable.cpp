@@ -374,7 +374,9 @@ std::vector<Entry> makeTable()
 		{.plugin = "macrocontroller", .text = "Value",
 			.description = "The value of the Macro, from 0 to 1. Its targets follow it over their link ranges. "
 				"set_param, an automation clip and the MIDI input of the Macro (set_midi_controller on this knob) "
-				"can move it. The last write wins."},
+				"can move it. While an automation clip holds it, the MIDI input does not move it. After any other "
+				"write (automation, set_param, the GUI, undo, load), the MIDI input takes it only when the hardware "
+				"knob passes the value (pickup)."},
 	};
 }
 

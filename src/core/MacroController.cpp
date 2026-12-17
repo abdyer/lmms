@@ -24,6 +24,9 @@
 
 #include "MacroController.h"
 
+#include <algorithm>
+#include <cmath>
+
 #include <QDomElement>
 
 #include "AudioEngine.h"
@@ -46,6 +49,20 @@ bool isInSavedList(const QString& devices, const QString& device)
 	return QString(',' + devices + ',').contains(',' + device + ',');
 }
 
+//! The Macro whose MIDI input writes "Value" on this thread now, if any. A write
+//! of "Value" from another source arms the pickup.
+thread_local const MacroController* t_midiWriter = nullptr;
+
+//! -1 if @p cc (0 to 127) is below @p value (0 to 1), 1 if above, and 0 if it is
+//! on the value within one step
+int sideOf(int cc, float value)
+{
+	const auto difference = static_cast<float>(cc) - value * 127.f;
+	// A small tolerance for the float value of a control change
+	if (std::abs(difference) <= 1.f + 1e-3f) { return 0; }
+	return difference < 0.f ? -1 : 1;
+}
+
 } // namespace
 
 
@@ -58,6 +75,11 @@ MacroController::MacroController(Model* parent) :
 	setSampleExact(true);
 	// A new MIDI port has no device. Thus the Macro has no MIDI input yet.
 	m_midiPort.setInputController(MidiController::NONE);
+
+	// Any write of "Value" that does not come from the MIDI input arms the pickup.
+	// The writer can be on the audio thread, so the slot runs on its thread.
+	connect(&m_valueModel, &FloatModel::dataChanged, this,
+		[this] { if (t_midiWriter != this) { armPickup(); } }, Qt::DirectConnection);
 
 	// The MIDI port connected first, so it has the new device list when this slot runs
 	auto* client = Engine::audioEngine()->midiClient();
@@ -136,6 +158,8 @@ void MacroController::setMidiInput(int cc, int channel, const QString& chosenInp
 	m_midiPort.setInputController(cc);
 	m_midiPort.setInputChannel(channel);
 	m_chosenInputs = chosenInputs;
+	// The position of the new hardware knob is not known
+	m_lastCc = -1;
 	connectChosenDevices();
 	journal->setJournalling(journalling);
 }
@@ -169,10 +193,48 @@ void MacroController::processInEvent(const MidiEvent& event, const TimePos&, f_c
 	// The MIDI port lets through only the events of the input channel
 	if (event.type() != MidiControlChange || !hasMidiInput() || event.controllerNumber() != midiCc()) { return; }
 
+	const auto cc = std::clamp(static_cast<int>(event.controllerValue()), 0, 127);
+	if (!pickUp(cc)) { return; }
+
 	// A hardware knob makes no undo step
 	const auto journalling = m_valueModel.testAndSetJournalling(false);
-	m_valueModel.setValue(static_cast<float>(event.controllerValue()) / 127.f);
+	t_midiWriter = this;
+	m_valueModel.setValue(static_cast<float>(cc) / 127.f);
+	t_midiWriter = nullptr;
 	m_valueModel.setJournalling(journalling);
+}
+
+
+
+
+void MacroController::armPickup()
+{
+	m_pickupArmed = true;
+}
+
+
+
+
+bool MacroController::pickUp(int cc)
+{
+	const auto lastCc = m_lastCc.exchange(cc);
+	// An automation clip holds the value. Song::processAutomations writes it in
+	// each period, so a write here would sound for one period as a scratch.
+	if (!m_valueModel.useControllerValue())
+	{
+		armPickup();
+		return false;
+	}
+	if (!m_pickupArmed) { return true; }
+
+	const auto value = m_valueModel.value();
+	const auto side = sideOf(cc, value);
+	// The knob passes the value when it lands on it, when it moves away from a
+	// place on the value, or when it changes side of the value
+	const auto passes = side == 0 || (lastCc >= 0 && sideOf(lastCc, value) != side);
+	if (!passes) { return false; }
+	m_pickupArmed = false;
+	return true;
 }
 
 
@@ -227,6 +289,8 @@ void MacroController::loadSettings(const QDomElement& element)
 	setName(element.attribute("name"));
 	m_valueModel.loadSettings(element, "base");
 	m_lastValue = m_valueModel.value();
+	// The pickup state is not saved. The position of the hardware knob is not known.
+	armPickup();
 
 	const auto guard = Engine::audioEngine()->requestChangesGuard();
 	if (!element.hasAttribute("midi_cc"))

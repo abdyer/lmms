@@ -25,6 +25,8 @@
 #ifndef LMMS_MACRO_CONTROLLER_H
 #define LMMS_MACRO_CONTROLLER_H
 
+#include <atomic>
+
 #include <QStringList>
 
 #include "AutomatableModel.h"
@@ -36,8 +38,15 @@ namespace lmms
 {
 
 //! A controller of the Controller Rack that holds one value, the "Value" knob
-//! (0 to 1). Its targets follow this value. set_param, an automation clip and
-//! its own MIDI input (a hardware knob) can move the value. The last write wins.
+//! (0 to 1). Its targets follow this value. set_param, an automation clip, the
+//! GUI and its own MIDI input (a hardware knob) can move the value.
+//!
+//! Pickup: while an automation clip holds "Value", the MIDI input does not write
+//! it. Each write that does not come from the MIDI input arms the pickup. While
+//! the pickup is armed, a control change does not write the value. The pickup
+//! releases when the hardware knob passes the value: the control change changes
+//! side of the value, or lands on it within one step (1/127). Thus the knob
+//! takes the value with no jump.
 //!
 //! The Macro saves as a constant LFO controller with the marker macro="1". Thus
 //! old builds and upstream LMMS read it as an LFO that holds the Macro value.
@@ -93,12 +102,24 @@ protected:
 	void updateValueBuffer() override;
 
 private:
+	//! Arms the pickup. Any thread can call this.
+	void armPickup();
+	//! True if a control change with the value @p cc (0 to 127) can write "Value".
+	//! Releases the pickup when the knob passes the value. Only for the MIDI thread.
+	bool pickUp(int cc);
+
 	FloatModel m_valueModel;
 	MidiPort m_midiPort;
 	//! All chosen input devices, connected or not, in the saved form: the names
 	//! with commas between them
 	QString m_chosenInputs;
 	float m_lastValue = 0.f;
+	//! True while a control change must pass the value before it can write it.
+	//! The MIDI thread, the audio thread and the GUI thread use it.
+	std::atomic<bool> m_pickupArmed = false;
+	//! The value of the last control change (0 to 127), or -1 if unknown. Only the
+	//! MIDI thread writes it, and a change of the MIDI input while no event comes.
+	std::atomic<int> m_lastCc = -1;
 };
 
 } // namespace lmms

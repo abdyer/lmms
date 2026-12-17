@@ -752,7 +752,9 @@ void AutomatableModel::setUseControllerValue(bool b)
 		m_useControllerValue = true;
 		emit dataChanged();
 	}
-	else if (m_controllerConnection && m_useControllerValue)
+	// Also with no controller link: a MacroController reads this flag to see
+	// that an automation clip holds its "Value"
+	else if (m_useControllerValue)
 	{
 		m_useControllerValue = false;
 		emit dataChanged();

@@ -25,6 +25,7 @@
 #ifndef LMMS_AUTOMATABLE_MODEL_H
 #define LMMS_AUTOMATABLE_MODEL_H
 
+#include <atomic>
 #include <cmath>
 #include <QMap>
 #include <QMutex>
@@ -440,7 +441,8 @@ private:
 	// prevent several threads from attempting to write the same vb at the same time
 	QMutex m_valueBufferMutex;
 
-	bool m_useControllerValue;
+	//! False while an automation clip holds the value. Other threads read it.
+	std::atomic<bool> m_useControllerValue;
 
 signals:
 	void initValueChanged( float val );
