@@ -41,6 +41,7 @@
 #include "AudioEngine.h"
 #include "AutomatableModel.h"
 #include "AutomationClip.h"
+#include "AutomationTrack.h"
 #include "ConfigManager.h"
 #include "ControlApi.h"
 #include "ControlKnobTable.h"
@@ -1214,7 +1215,7 @@ private slots:
 	void methodsListTheEditMethods()
 	{
 		const auto methods = ControlApi::methods();
-		for (const auto* name : {"add_instrument_track", "remove_track", "rename_track", "add_midi_clip", "edit_clip",
+		for (const auto* name : {"add_instrument_track", "remove_track", "rename_track", "edit_track", "add_midi_clip", "edit_clip",
 			"remove_clip", "set_notes", "set_param"})
 		{
 			QVERIFY2(methods.contains(name), name);
@@ -3437,6 +3438,96 @@ private slots:
 		QVERIFY(ok("add_automation_track")["handle"].toString().startsWith(m_api->gen() + ":track:"));
 		QCOMPARE(fail("add_automation_track", {{"name", "  "}}).data["reason"].toString(), QString("bad_value"));
 		QCOMPARE(Engine::getSong()->tracks().size(), std::size_t{2});
+	}
+
+	void addAutomationTrackHold()
+	{
+		auto track = ok("add_automation_track", {{"name", "K1"}});
+		QCOMPARE(track["hold"].toBool(), true);
+		QVERIFY(dynamic_cast<AutomationTrack*>(Engine::getSong()->tracks().back())->holdAfterClipEnd());
+
+		track = ok("add_automation_track", {{"name", "K2"}, {"hold", false}});
+		QCOMPARE(track["hold"].toBool(), false);
+		QVERIFY(!dynamic_cast<AutomationTrack*>(Engine::getSong()->tracks().back())->holdAfterClipEnd());
+
+		// A bad value adds no track
+		for (const auto& value : {QJsonValue{"no"}, QJsonValue{0}})
+		{
+			const auto error = fail("add_automation_track", {{"hold", value}});
+			QCOMPARE(error.code, int{ControlError::InvalidParams});
+			QCOMPARE(error.data["param"].toString(), QString("hold"));
+		}
+		QCOMPARE(Engine::getSong()->tracks().size(), std::size_t{2});
+	}
+
+	void listTracksShowsHold()
+	{
+		addInstrumentTrack("Bass");
+		auto* track = dynamic_cast<AutomationTrack*>(addAutomationTrack("K1"));
+		track->setHoldAfterClipEnd(false);
+		addAutomationTrack("K2");
+
+		const auto tracks = ok("list_tracks")["tracks"].toArray();
+		QVERIFY(!tracks[0].toObject().contains("hold"));
+		QCOMPARE(tracks[1].toObject()["hold"], QJsonValue{false});
+		QCOMPARE(tracks[2].toObject()["hold"], QJsonValue{true});
+	}
+
+	void editTrackHold()
+	{
+		auto* track = dynamic_cast<AutomationTrack*>(addAutomationTrack("K1"));
+		QTemporaryDir dir;
+		ok("save_project", {{"path", dir.filePath("song.mmp")}});
+		Engine::projectJournal()->clearJournal();
+
+		const auto entry = ok("edit_track", {{"track", "tracks/\"K1\""}, {"hold", false}});
+		QCOMPARE(entry["hold"], QJsonValue{false});
+		QCOMPARE(entry["path"].toString(), QString("tracks/\"K1\""));
+		QVERIFY(!track->holdAfterClipEnd());
+		QVERIFY(Engine::getSong()->isModified());
+
+		// The same value is a no-op with no checkpoint
+		ok("edit_track", {{"track", "tracks/0"}, {"hold", false}});
+
+		// One undo step
+		Engine::projectJournal()->undo();
+		QVERIFY(track->holdAfterClipEnd());
+		QVERIFY(!Engine::projectJournal()->canUndo());
+	}
+
+	void editTrackBadParams()
+	{
+		addInstrumentTrack("Bass");
+		addAutomationTrack("K1");
+		Engine::projectJournal()->clearJournal();
+
+		auto error = fail("edit_track", {{"track", "tracks/1"}});
+		QCOMPARE(error.code, int{ControlError::InvalidParams});
+		QCOMPARE(error.data["reason"].toString(), QString("no_params"));
+
+		for (const auto& value : {QJsonValue{"no"}, QJsonValue{1}})
+		{
+			error = fail("edit_track", {{"track", "tracks/1"}, {"hold", value}});
+			QCOMPARE(error.code, int{ControlError::InvalidParams});
+			QCOMPARE(error.data["param"].toString(), QString("hold"));
+		}
+
+		error = fail("edit_track", {{"track", "tracks/0"}, {"hold", false}});
+		QCOMPARE(error.data["param"].toString(), QString("track"));
+		QCOMPARE(error.data["reason"].toString(), QString("wrong_track_type"));
+
+		error = fail("edit_track", {{"track", "tracks/1"}, {"color", "red"}});
+		QCOMPARE(error.data["param"].toString(), QString("color"));
+
+		QVERIFY(dynamic_cast<AutomationTrack*>(Engine::getSong()->tracks().back())->holdAfterClipEnd());
+		QVERIFY(!Engine::projectJournal()->canUndo());
+	}
+
+	void editTrackRejectsAPatternEditorRow()
+	{
+		addAutomationTrack("Row", Engine::patternStore());
+		const auto error = fail("edit_track", {{"track", "pattern_editor/\"Row\""}, {"hold", false}});
+		QCOMPARE(error.data["param"].toString(), QString("track"));
 	}
 
 	void addAutomationClip()
@@ -8070,10 +8161,10 @@ private slots:
 		QVERIFY(!bass->volumeModel()->controllerConnection());
 	}
 
-	void methodsListAllFiftyThreeMethods()
+	void methodsListAllFiftyFourMethods()
 	{
 		const auto methods = ControlApi::methods();
-		QCOMPARE(methods.size(), 53);
+		QCOMPARE(methods.size(), 54);
 		for (const auto* name : {"set_tempo", "transport", "set_loop", "undo", "redo", "save_project", "open_project",
 			"load_file",
 			"find_files", "add_pattern_track", "add_pattern_clip", "list_patterns", "set_steps",
@@ -8082,7 +8173,7 @@ private slots:
 			"list_mixer_channels", "add_mixer_channel", "rename_mixer_channel", "move_mixer_channel",
 			"remove_mixer_channel", "add_send", "remove_send", "set_controller_targets", "list_midi_devices",
 			"set_midi_devices", "set_midi_controller", "list_controllers", "add_controller", "rename_controller",
-			"remove_controller", "duplicate_clip"})
+			"remove_controller", "duplicate_clip", "edit_track"})
 		{
 			QVERIFY2(methods.contains(name), name);
 		}
