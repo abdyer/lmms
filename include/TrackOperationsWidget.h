@@ -79,6 +79,7 @@ private slots:
 	void toggleRecording(bool on);
 	void recordingOn();
 	void recordingOff();
+	void setHoldAfterClipEnd(bool hold);
 	void clearTrack(); //!< Clears all Clips from the track
 
 private:
