@@ -51,6 +51,7 @@
 #include "AudioEngine.h"
 #include "AutomatableModel.h"
 #include "AutomationClip.h"
+#include "AutomationTrack.h"
 #include "Clip.h"
 #include "ComboBoxModel.h"
 #include "ConfigManager.h"
@@ -1351,6 +1352,11 @@ QJsonObject trackEntry(const Addressing& addressing, Track* track, int index)
 	entry["clip_count"] = track->numOfClips();
 	entry["container"] = isPatternRow(track) ? "pattern_editor" : "song";
 	if (auto* pt = dynamic_cast<PatternTrack*>(track)) { entry["pattern"] = pt->patternIndex(); }
+	// Clips in the Pattern Editor always hold: a Pattern Editor row has no "hold"
+	if (auto* at = dynamic_cast<AutomationTrack*>(track); at && !isPatternRow(track))
+	{
+		entry["hold"] = at->holdAfterClipEnd();
+	}
 	if (auto* it = dynamic_cast<InstrumentTrack*>(track))
 	{
 		auto instrument = QJsonObject{};
@@ -2720,6 +2726,53 @@ QJsonObject renameTrack(const QJsonObject& raw, const Context& context)
 	{
 		track->addJournalCheckPoint();
 		track->setName(name);
+	}
+
+	return trackEntry(addressing, track, trackIndex(track));
+}
+
+//! Reads an optional true or false param
+std::optional<bool> optionalBool(const Params& params, const QString& name)
+{
+	if (!params.has(name)) { return std::nullopt; }
+	if (!params.value(name).isBool())
+	{
+		raiseParam(name, QString("Param '%1' must be true or false.").arg(name));
+	}
+	return params.value(name).toBool();
+}
+
+//! Changes the settings of a track. Now only "hold" ("Hold after clip end")
+//! of a Song Editor automation track. One undo step.
+QJsonObject editTrack(const QJsonObject& raw, const Context& context)
+{
+	const auto params = Params(raw, {"track", "hold"});
+	const auto addressing = Addressing{context.gen};
+	auto* track = Resolver(context.gen, addressing).track("track", params.string("track"));
+	if (raw.size() == 1)
+	{
+		raise(ControlError::InvalidParams, "Give 'hold'.", {{"reason", "no_params"}});
+	}
+
+	// Check everything first: an error changes nothing
+	const auto hold = optionalBool(params, "hold");
+	auto* automationTrack = dynamic_cast<AutomationTrack*>(track);
+	if (hold && (!automationTrack || track->type() != Track::Type::Automation))
+	{
+		raiseParam("track", "Only an automation track has 'hold'.",
+			{{"reason", "wrong_track_type"}, {"type", trackType(track)}});
+	}
+	if (hold && isPatternRow(track))
+	{
+		fixedClip("track", "Clips in the Pattern Editor always hold. Use a Song Editor automation track.");
+	}
+
+	// One checkpoint on the track, as the GUI takes. No change: no checkpoint.
+	if (hold && *hold != automationTrack->holdAfterClipEnd())
+	{
+		track->addJournalCheckPoint();
+		automationTrack->setHoldAfterClipEnd(*hold);
+		Engine::getSong()->setModified();
 	}
 
 	return trackEntry(addressing, track, trackIndex(track));
@@ -4579,15 +4632,17 @@ QJsonObject getAutomation(const QJsonObject& raw, const Context& context)
 //! Adds an automation track to the Song Editor. Cannot be undone, the same as in the GUI.
 QJsonObject addAutomationTrack(const QJsonObject& raw, const Context& context)
 {
-	const auto params = Params(raw, {"name"});
+	const auto params = Params(raw, {"name", "hold"});
 	const auto name = params.has("name") ? std::optional<QString>{params.string("name")} : std::nullopt;
 	if (name && name->trimmed().isEmpty())
 	{
 		raiseParam("name", "The name must contain a character that is not a space.", {{"reason", "bad_value"}});
 	}
+	const auto hold = optionalBool(params, "hold").value_or(true);
 
 	auto* track = Track::create(Track::Type::Automation, Engine::getSong());
 	if (name) { track->setName(*name); }
+	static_cast<AutomationTrack*>(track)->setHoldAfterClipEnd(hold);
 	Engine::getSong()->setModified();
 	return trackEntry(Addressing{context.gen}, track, trackIndex(track));
 }
@@ -6475,6 +6530,7 @@ const std::map<QString, Method>& methodTable()
 		{"add_instrument_track", addInstrumentTrack},
 		{"remove_track", removeTrack},
 		{"rename_track", renameTrack},
+		{"edit_track", editTrack},
 		{"load_file", loadFile},
 		{"add_midi_clip", addMidiClip},
 		{"duplicate_clip", duplicateClip},

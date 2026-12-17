@@ -34,6 +34,7 @@
 
 #include "AutomatableButton.h"
 #include "AutomationClip.h"
+#include "AutomationTrack.h"
 #include "AutomationTrackView.h"
 #include "ColorChooser.h"
 #include "ConfigManager.h"
@@ -269,6 +270,16 @@ void TrackOperationsWidget::updateMenu()
 	{
 		toMenu->addAction( tr( "Turn all recording on" ), this, SLOT(recordingOn()));
 		toMenu->addAction( tr( "Turn all recording off" ), this, SLOT(recordingOff()));
+		// Clips in the Pattern Editor always hold
+		if (!m_trackView->trackContainerView()->fixedClips())
+		{
+			auto* track = static_cast<AutomationTrack*>(m_trackView->getTrack());
+			auto* hold = toMenu->addAction(tr("Hold after clip end"));
+			hold->setCheckable(true);
+			hold->setChecked(track->holdAfterClipEnd());
+			hold->setToolTip(tr("Off: in a gap between clips, the knobs go back to their controllers"));
+			connect(hold, &QAction::toggled, this, &TrackOperationsWidget::setHoldAfterClipEnd);
+		}
 	}
 
 	toMenu->addSeparator();
@@ -295,6 +306,17 @@ void TrackOperationsWidget::toggleRecording( bool on )
 		}
 		atv->update();
 	}
+}
+
+
+void TrackOperationsWidget::setHoldAfterClipEnd(bool hold)
+{
+	auto* track = dynamic_cast<AutomationTrack*>(m_trackView->getTrack());
+	if (!track || track->holdAfterClipEnd() == hold) { return; }
+	// One undo step
+	track->addJournalCheckPoint();
+	track->setHoldAfterClipEnd(hold);
+	Engine::getSong()->setModified();
 }
 
 
