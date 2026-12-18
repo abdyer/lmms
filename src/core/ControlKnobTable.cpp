@@ -367,8 +367,9 @@ std::vector<Entry> makeTable()
 		// user-defined wave, so it refuses both.
 		{.plugin = "lfocontroller", .text = "Oscillator waveform",
 			.options = {"Sine", "Triangle", "Saw", "Square", "Moog saw", "Exponential", "White noise"}},
-		{.plugin = "lfocontroller", .text = "Frequency Multiplier", .options = {"1x", "100x", "1/100x"},
-			.description = "100x divides the period of \"Oscillator speed\" by 100. 1/100x multiplies it by 100."},
+		{.plugin = "lfocontroller", .text = "Frequency Multiplier",
+			.description = "100x divides the period of \"Oscillator speed\" by 100. 1/100x multiplies it by 100.",
+			.options = {"1x", "100x", "1/100x"}},
 
 		// --- Macros of the Controller Rack ---------------------------------------
 		{.plugin = "macrocontroller", .text = "Value",
