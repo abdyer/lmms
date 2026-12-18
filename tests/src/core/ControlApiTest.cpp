@@ -565,7 +565,7 @@ private:
 			ok("add_controller", {{"name", "Wobble"}});
 		}
 		auto* lfo = dynamic_cast<LfoController*>(Engine::getSong()->controllers().back());
-		for (auto* knob : lfo->findChildren<AutomatableModel*>(Qt::FindDirectChildrenOnly))
+		for (auto* knob : lfo->findChildren<AutomatableModel*>(QString{}, Qt::FindDirectChildrenOnly))
 		{
 			if (knob->displayName() == name) { return knob; }
 		}
