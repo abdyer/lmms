@@ -2250,6 +2250,18 @@ private slots:
 	// open_project
 	// -----------------------------------------------------------------------
 
+	//! True if TripleOscillator loads (see hasTripleOscillator). If it does not
+	//! load, a saved track has the plugin "dummy", and the load of the song gives
+	//! the error "Plugin not found: dummy".
+	bool hasInstruments()
+	{
+		auto* track = addInstrumentTrack("Probe");
+		const auto loaded = hasTripleOscillator(track);
+		delete track;
+		Engine::projectJournal()->clearJournal();
+		return loaded;
+	}
+
 	//! Saves a song with the tracks "Bass" and "Lead" to @p file and makes an
 	//! unmodified current song in the same folder. See currentSong().
 	QString saveSongAndMakeAnother(const QString& file)
@@ -2315,6 +2327,7 @@ private slots:
 	//! undo step, and stops the playback
 	void openProjectLoadsSavedSong()
 	{
+		if (!hasInstruments()) { QSKIP("TripleOscillator cannot load in this test executable"); }
 		QTemporaryDir dir;
 		const auto file = dir.filePath("song.mmp");
 		saveSongAndMakeAnother(file);
@@ -2454,7 +2467,11 @@ private slots:
 		writeBytes(dir.filePath("text.mmp"), "This is not a song.");
 		writeBytes(dir.filePath("text.mmpz"), qCompress(QByteArray("This is not a song.")));
 		QVERIFY(QFile::copy(good, dir.filePath("locked.mmp")));
+		// On Windows, setPermissions() cannot remove the read permission. Then the
+		// file stays readable, and the "not readable" row skips below.
+#ifndef LMMS_BUILD_WIN32
 		QVERIFY(QFile::setPermissions(dir.filePath("locked.mmp"), QFileDevice::Permissions{}));
+#endif
 		QVERIFY(QFile::copy(good, dir.filePath("preset.mmp")));
 		editSavedSong(dir.filePath("preset.mmp"), [](QDomDocument& doc) {
 			doc.documentElement().setAttribute("type", "instrumenttracksettings");
@@ -2491,6 +2508,7 @@ private slots:
 	//! the reply gives it in 'load_errors'.
 	void openProjectGivesMissingPluginInLoadErrors()
 	{
+		if (!hasInstruments()) { QSKIP("TripleOscillator cannot load in this test executable"); }
 		QTemporaryDir dir;
 		const auto file = dir.filePath("song.mmp");
 		saveSongAndMakeAnother(file);
@@ -2510,6 +2528,7 @@ private slots:
 	//! The warning about old LADSPA controls goes to 'load_errors', not to a message box
 	void openProjectGivesLadspaWarningInLoadErrors()
 	{
+		if (!hasInstruments()) { QSKIP("TripleOscillator cannot load in this test executable"); }
 		QTemporaryDir dir;
 		const auto file = dir.filePath("song.mmp");
 		saveSongAndMakeAnother(file);
